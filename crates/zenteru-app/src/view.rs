@@ -259,6 +259,9 @@ define_class!(
         // never reaches the views or AppKit's own, much thinner, band.
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
+            if matches!(event.r#type(), NSEventType::LeftMouseDown | NSEventType::KeyDown) {
+                MOVING.set(None);
+            }
             if event.r#type() == NSEventType::LeftMouseDown {
                 let edges = window_edges(self, event);
                 if edges != 0 {
@@ -268,8 +271,39 @@ define_class!(
             }
             unsafe { msg_send![super(self), sendEvent: event] }
         }
+
+        // When a window-server move ends on another display, AppKit
+        // "adjusts" the window to the frame it last had on that display,
+        // resizing it unasked. Keep the size it was dragged with instead.
+        // (Edge tiling resizes by another path and is unaffected.)
+        #[unsafe(method(setFrame:display:animate:))]
+        fn set_frame_animate(&self, frame: NSRect, display: bool, animate: bool) {
+            let mut frame = frame;
+            let me = self as *const Self as usize;
+            if let Some((_, size)) = MOVING.get().filter(|(w, _)| *w == me)
+                && NSEvent::pressedMouseButtons() & 1 == 0
+            {
+                MOVING.set(None);
+                if frame.size != size {
+                    let cur = self.frame();
+                    frame = NSRect::new(NSPoint::new(cur.origin.x, cur.origin.y + cur.size.height - size.height), size);
+                }
+            }
+            unsafe { msg_send![super(self), setFrame: frame, display: display, animate: animate] }
+        }
     }
 );
+
+thread_local! {
+    /// The window being moved by the window server, and its size then.
+    static MOVING: Cell<Option<(usize, NSSize)>> = const { Cell::new(None) };
+}
+
+/// Note the size of a window about to be moved by `performWindowDrag`, so
+/// the adjustment at the end of the move can't change it.
+fn begin_window_move(window: &NSWindow) {
+    MOVING.set(Some((window as *const NSWindow as usize, window.frame().size)));
+}
 
 // ---------------------------------------------------------------------
 // Resizing by the window's edges
@@ -917,6 +951,7 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
                 _ => a.windows[wi].handle.window.zoom(None),
             }
         } else {
+            begin_window_move(&a.windows[wi].handle.window);
             a.windows[wi].handle.window.performWindowDragWithEvent(event);
         }
         return;

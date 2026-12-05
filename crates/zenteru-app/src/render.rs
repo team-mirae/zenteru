@@ -296,8 +296,14 @@ impl Renderer {
 
     pub fn set_font_size(&mut self, pt: f64) {
         self.font_size = pt.clamp(6.0, 72.0);
+        self.reset();
+    }
+
+    /// Forget every font, glyph and image, so all are rasterized afresh.
+    pub fn reset(&mut self) {
         self.fonts.clear();
         self.glyphs.clear();
+        self.images.clear();
         self.shelf_x = 0;
         self.shelf_y = 0;
         self.shelf_h = 0;

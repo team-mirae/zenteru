@@ -1566,6 +1566,8 @@ fn build_menu(d: &AppDelegate) {
             b("Smaller", "-", cmd, "smaller"),
             b("Actual Size", "0", cmd, "reset_font"),
             sep(),
+            b("Re-render Window", "r", cmd, "rerender"),
+            sep(),
             b("Focus Side Panel", "`", NSEventModifierFlags::Control, "focus_panel"),
             b("Line Numbers (ゼロ / codes)", "l", NSEventModifierFlags::Command | NSEventModifierFlags::Shift, "toggle_gutter"),
             b("⌘ + ⌘, ⌥ + ⌘ and ⌥ + ⌥ Open Black Magic", "", NSEventModifierFlags::empty(), "command_to_black_magic"),

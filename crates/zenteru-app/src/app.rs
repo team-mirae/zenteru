@@ -799,6 +799,21 @@ impl App {
         }
     }
 
+    /// Draw a window again from scratch: fresh fonts and glyphs, a fresh
+    /// layout and drawable, and every row repainted, now. The terminal
+    /// contents and the programs in it are left as they are.
+    pub fn rerender(&mut self, wid: &str) {
+        self.renderer.reset();
+        // The atlas is shared: every window's glyphs must be redrawn.
+        self.windows.iter_mut().for_each(|w| w.dirty = true);
+        self.relayout(wid);
+        let sids: Vec<String> = self.win(wid).map(|w| w.tabs.iter().map(|t| t.session.clone()).collect()).unwrap_or_default();
+        for sid in sids {
+            self.mark_session_dirty(&sid);
+        }
+        crate::ui::draw(self, wid);
+    }
+
     // ---- the main loop ------------------------------------------------
 
     pub fn tick(&mut self) {
@@ -1973,6 +1988,7 @@ impl App {
                 self.set_font_size(s)
             }
             "reset_font" => self.set_font_size(13.0),
+            "rerender" => self.rerender(wid),
             "info" | "version" | "zenteru" => self.show_splash(wid),
             "music" | "music_focus" | "play" | "pause" | "mute" | "unmute" | "volume" => self.music(wid, name, ""),
             n if n.starts_with("rain_") => {

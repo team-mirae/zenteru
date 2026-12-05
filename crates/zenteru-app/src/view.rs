@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
     NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSResponder,
     NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWindowButton, NSWindowCollectionBehavior, NSAutoresizingMaskOptions,
+    NSWindowTabbingMode, NSWindowButton, NSWindowOrderingMode, NSWindowCollectionBehavior, NSAutoresizingMaskOptions,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -84,6 +84,9 @@ pub struct WinHandle {
     pub window: Retained<NSWindow>,
     pub view: Retained<TermView>,
     pub layer: Retained<CAMetalLayer>,
+    /// The invisible band around the window that catches presses just
+    /// outside its edges (see `create_ring`).
+    ring: Retained<NSWindow>,
     _delegate: Retained<WinDelegate>,
 }
 
@@ -112,6 +115,9 @@ impl WinHandle {
 
     pub fn close(&self) {
         self.window.setDelegate(None);
+        self.window.removeChildWindow(&self.ring);
+        self.ring.orderOut(None);
+        self.ring.close();
         self.window.orderOut(None);
         self.window.close();
     }
@@ -231,10 +237,11 @@ pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObje
     let delegate = WinDelegate::new(mtm, id);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     window.makeFirstResponder(Some(&view));
+    let ring = create_ring(&window);
     if std::env::var_os("ZENTERU_DEBUG").is_some() {
         eprintln!("zenteru: window {id} number {}", window.windowNumber());
     }
-    WinHandle { window, view, layer, _delegate: delegate }
+    WinHandle { window, view, layer, ring, _delegate: delegate }
 }
 
 define_class!(
@@ -265,7 +272,7 @@ define_class!(
             if event.r#type() == NSEventType::LeftMouseDown {
                 let edges = window_edges(self, event);
                 if edges != 0 {
-                    resize_drag(self, edges);
+                    resize_drag(self, edges, event);
                     return;
                 }
             }
@@ -321,8 +328,8 @@ const EDGE_T: u8 = 8;
 const EDGE_PT: f64 = 6.0;
 /// How far along an edge its corner reaches, in points.
 const CORNER_PT: f64 = 18.0;
-/// Presses just outside the frame (if the system delivers any) count too.
-const EDGE_OUT_PT: f64 = 8.0;
+/// Presses this far outside the frame count too (they reach the ring).
+const EDGE_OUT_PT: f64 = 6.0;
 
 thread_local! {
     /// The edges whose resize cursor is showing (0: none).
@@ -363,15 +370,24 @@ fn edges_at(x: f64, y: f64, w: f64, h: f64) -> u8 {
     e
 }
 
-/// The edges under a mouse event; none in full screen.
+/// The edges of `window` under a mouse event (which may be the ring's);
+/// none in full screen.
 fn window_edges(window: &NSWindow, event: &NSEvent) -> u8 {
     let mask = window.styleMask();
     if mask.contains(NSWindowStyleMask::FullScreen) || !mask.contains(NSWindowStyleMask::Resizable) {
         return 0;
     }
-    let p = event.locationInWindow();
+    let p = screen_point(event);
     let f = window.frame();
-    edges_at(p.x, p.y, f.size.width, f.size.height)
+    edges_at(p.x - f.origin.x, p.y - f.origin.y, f.size.width, f.size.height)
+}
+
+/// Where a mouse event happened, in screen points.
+fn screen_point(event: &NSEvent) -> NSPoint {
+    match event.window(mtm()) {
+        Some(w) => w.convertPointToScreen(event.locationInWindow()),
+        None => event.locationInWindow(),
+    }
 }
 
 /// `f0` with `edges` moved by the pointer's travel, no smaller than `min`
@@ -397,15 +413,21 @@ fn resized_frame(f0: NSRect, edges: u8, (dx, dy): (f64, f64), min: NSSize, top_m
 
 /// Follow the pointer until the button is released, like AppKit's own live
 /// resize: a nested loop, with the tick timer (common modes) still drawing.
-fn resize_drag(window: &NSWindow, edges: u8) {
+fn resize_drag(window: &NSWindow, edges: u8, down: &NSEvent) {
     let mtm = mtm();
     let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
     if !window.isKeyWindow() {
         window.makeKeyAndOrderFront(None);
     }
     edge_cursor(edges).set();
     EDGE_CURSOR.with(|c| c.set(edges));
-    let start = NSEvent::mouseLocation();
+    // Measure from the press itself: by now the pointer may have moved on
+    // (activating the app takes a moment), and that travel must count.
+    let start = screen_point(down);
     let f0 = window.frame();
     let min = window.minSize();
     // Keep the bar (the only handle to move the window by) below the menu bar.
@@ -420,10 +442,101 @@ fn resize_drag(window: &NSWindow, edges: u8) {
         if event.r#type() == NSEventType::LeftMouseUp {
             break;
         }
-        let m = NSEvent::mouseLocation();
+        let m = screen_point(&event);
         let f = resized_frame(f0, edges, (m.x - start.x, m.y - start.y), min, top_max);
         if f != window.frame() {
             window.setFrame_display(f, true);
+        }
+    }
+}
+
+// The window server sends a press to whichever window's frame it falls in,
+// so a press a point outside a borderless window's square corner went to
+// the window below. The ring is a transparent child window ordered just
+// below ours and `EDGE_OUT_PT` larger on every side: it is the only thing
+// under that margin, and turns presses there into a resize of its parent.
+
+define_class!(
+    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ZenteruEdgeWindow"]
+    pub struct EdgeWindow;
+
+    impl EdgeWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            let Some(parent) = self.parentWindow() else { return };
+            match event.r#type() {
+                NSEventType::LeftMouseDown => {
+                    MOVING.set(None);
+                    let edges = window_edges(&parent, event);
+                    if edges != 0 {
+                        resize_drag(&parent, edges, event);
+                    }
+                }
+                NSEventType::MouseMoved | NSEventType::MouseEntered => {
+                    edge_hover(&parent, event);
+                }
+                NSEventType::MouseExited => edge_leave(),
+                // Anything else (a right click, a scroll) in the margin
+                // is not ours to handle.
+                _ => {}
+            }
+        }
+    }
+);
+
+fn create_ring(window: &NSWindow) -> Retained<NSWindow> {
+    let mtm = mtm();
+    let ring: Retained<EdgeWindow> = unsafe {
+        msg_send![EdgeWindow::alloc(mtm), initWithContentRect: ring_frame(window.frame()), styleMask: NSWindowStyleMask::Borderless, backing: NSBackingStoreType::Buffered, defer: false]
+    };
+    let ring: Retained<NSWindow> = Retained::into_super(ring);
+    unsafe { ring.setReleasedWhenClosed(false) };
+    ring.setOpaque(false);
+    ring.setHasShadow(false);
+    // Invisible, yet hit by the window server: an explicit `false` makes
+    // even fully transparent pixels take presses, and the faint colour
+    // makes sure of it on systems that go by alpha alone.
+    ring.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 2.0 / 255.0)));
+    ring.setIgnoresMouseEvents(false);
+    ring.setExcludedFromWindowsMenu(true);
+    ring.setCollectionBehavior(NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle | NSWindowCollectionBehavior::FullScreenAuxiliary);
+    if let Some(content) = ring.contentView() {
+        let opts = NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveInActiveApp | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, opts, Some(AsRef::<AnyObject>::as_ref(&*ring)), None) };
+        content.addTrackingArea(&area);
+    }
+    unsafe { window.addChildWindow_ordered(&ring, NSWindowOrderingMode::Below) };
+    ring
+}
+
+fn ring_frame(f: NSRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f.origin.x - EDGE_OUT_PT, f.origin.y - EDGE_OUT_PT),
+        NSSize::new(f.size.width + 2.0 * EDGE_OUT_PT, f.size.height + 2.0 * EDGE_OUT_PT),
+    )
+}
+
+/// Keep a window's ring around it, and out of the way in full screen.
+fn sync_ring(window: &NSWindow) {
+    let Some(children) = window.childWindows() else { return };
+    let full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+    for ring in children.iter().filter(|c| c.isKindOfClass(EdgeWindow::class())) {
+        ring.setIgnoresMouseEvents(full);
+        let f = ring_frame(window.frame());
+        if ring.frame() != f {
+            ring.setFrame_display(f, false);
         }
     }
 }
@@ -1122,12 +1235,28 @@ define_class!(
 
     unsafe impl NSWindowDelegate for WinDelegate {
         #[unsafe(method(windowDidResize:))]
-        fn did_resize(&self, _n: &NSNotification) {
+        fn did_resize(&self, n: &NSNotification) {
+            ring_of(n);
             let id = self.ivars().window_id.clone();
             with_app_or_later(move |a| {
                 a.relayout(&id);
                 crate::ui::draw(a, &id);
             });
+        }
+
+        #[unsafe(method(windowDidMove:))]
+        fn did_move(&self, n: &NSNotification) {
+            ring_of(n);
+        }
+
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn did_enter_full_screen(&self, n: &NSNotification) {
+            ring_of(n);
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn did_exit_full_screen(&self, n: &NSNotification) {
+            ring_of(n);
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
@@ -1168,6 +1297,13 @@ define_class!(
         }
     }
 );
+
+/// Sync the ring of the window a notification is about.
+fn ring_of(n: &NSNotification) {
+    if let Some(w) = n.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
+        sync_ring(&w);
+    }
+}
 
 impl WinDelegate {
     fn new(mtm: MainThreadMarker, id: &str) -> Retained<Self> {

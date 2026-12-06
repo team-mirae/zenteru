@@ -226,7 +226,7 @@ fn focus_music_tab(browser: &str) -> bool {
 pub fn focus() -> Result<String, String> {
     let apps = playing_apps();
     let Some(app) = apps.first() else {
-        return Err("nothing is playing audio".into());
+        return Err("couldn't find a player: nothing is playing audio. start one, then retry.".into());
     };
     let id = bundle_id(app);
     if BROWSERS.contains(&id.as_str()) {
@@ -326,7 +326,7 @@ fn default_output() -> Result<Output, String> {
 }
 
 fn no_gain(out: &Output) -> String {
-    format!("{} doesn't support software gain — it's a fixed-level (analog) output, so set the volume on the DAC / amp itself", out.name)
+    format!("{} doesn't support software gain — it's a fixed-level (analog) output, so set the volume on the dac / amp itself", out.name)
 }
 
 fn volume_settable(out: &Output) -> bool {
@@ -355,7 +355,7 @@ fn set_volume(out: &Output, v: u32) -> Result<String, String> {
     let f = v.min(100) as f32 / 100.0;
     let r = unsafe { AudioHardwareServiceSetPropertyData(out.id, &out_addr(VIRTUAL_MAIN_VOLUME), 0, std::ptr::null(), 4, (&f as *const f32).cast()) };
     if r != 0 {
-        return Err(format!("{}: setting the volume failed (CoreAudio error {r})", out.name));
+        return Err(format!("{}: setting the volume failed (coreaudio error {r})", out.name));
     }
     if v > 0 {
         let _ = set_mute(out, false);
@@ -368,12 +368,12 @@ fn set_mute(out: &Output, mute: bool) -> Result<String, String> {
     let mut settable = 0u8;
     let ok = unsafe { AudioObjectHasProperty(out.id, &a) != 0 && AudioObjectIsPropertySettable(out.id, &a, &mut settable) == 0 && settable != 0 };
     if !ok {
-        return Err(format!("{} can't be muted from software — use the DAC / amp", out.name));
+        return Err(format!("{} can't be muted from software — use the dac / amp", out.name));
     }
     let v: u32 = mute as u32;
     let r = unsafe { AudioObjectSetPropertyData(out.id, &a, 0, std::ptr::null(), 4, (&v as *const u32).cast()) };
     if r != 0 {
-        return Err(format!("{}: {} failed (CoreAudio error {r})", out.name, if mute { "mute" } else { "unmute" }));
+        return Err(format!("{}: {} failed (coreaudio error {r})", out.name, if mute { "mute" } else { "unmute" }));
     }
     Ok(if mute { format!("🔇 muted · {}", out.name) } else { format!("🔊 unmuted · {}", out.name) })
 }
@@ -388,23 +388,38 @@ pub fn parse_volume(arg: &str, now: u32) -> Result<u32, String> {
         "min" | "mute" => 0,
         "max" => 100,
         s if s.contains('.') => {
-            let f: f32 = s.trim_end_matches('f').parse().map_err(|_| format!("bad volume {arg:?}"))?;
+            let f: f32 = s.trim_end_matches('f').parse().map_err(|_| usage_volume(arg))?;
             if !(0.0..=1.0).contains(&f) {
-                return Err("a fractional volume is 0.00–1.00".into());
+                return Err(usage_volume(arg));
             }
             (f * 100.0).round() as u32
         }
         s => {
-            let n: i64 = s.parse().map_err(|_| format!("volume: up, down, min, max, 0–100 or 0.00–1.00 (got {arg:?})"))?;
+            let n: i64 = s.parse().map_err(|_| usage_volume(arg))?;
             if !(0..=100).contains(&n) {
-                return Err("volume is 0–100".into());
+                return Err(usage_volume(arg));
             }
             n as u32
         }
     })
 }
 
-/// Run a music command line: `focus` (default), `play`, `pause`, `toggle`,
+/// A mistyped `@volume`: says what it takes. Starts with `@` (see
+/// `is_usage`).
+fn usage_volume(arg: &str) -> String {
+    format!("@volume takes up, down, min, max, 0–100 or 0.00–1.00, not {arg:?}")
+}
+
+/// The line itself was wrong (retrying it won't help).
+pub fn is_usage(err: &str) -> bool {
+    err.starts_with('@')
+}
+
+fn media_failed(verb: &str) -> String {
+    format!("couldn't {verb}: no player answered. start one, then retry.")
+}
+
+/// Run a music command line: `focus` (default), `play`, `pause`, `playpause`,
 /// `mute`, `unmute`, `volume <arg>`, `next`, `prev`.
 pub fn run(line: &str) -> Result<String, String> {
     let mut it = line.split_whitespace();
@@ -412,11 +427,11 @@ pub fn run(line: &str) -> Result<String, String> {
     let rest: Vec<&str> = it.collect();
     match sub.as_str() {
         "focus" | "" => focus(),
-        "play" => media(MediaCommand::Play).then(|| "▶ play".to_string()).ok_or_else(|| "play failed".into()),
-        "pause" => media(MediaCommand::Pause).then(|| "⏸ pause".to_string()).ok_or_else(|| "pause failed".into()),
-        "toggle" | "playpause" => media(MediaCommand::Toggle).then(|| "⏯".to_string()).ok_or_else(|| "toggle failed".into()),
-        "next" | "skip" => media(MediaCommand::Next).then(|| "⏭ next".to_string()).ok_or_else(|| "next failed".into()),
-        "prev" | "previous" | "back" => media(MediaCommand::Previous).then(|| "⏮ previous".to_string()).ok_or_else(|| "previous failed".into()),
+        "play" => media(MediaCommand::Play).then(|| "▶ play".to_string()).ok_or_else(|| media_failed("play")),
+        "pause" => media(MediaCommand::Pause).then(|| "⏸ pause".to_string()).ok_or_else(|| media_failed("pause")),
+        "playpause" => media(MediaCommand::Toggle).then(|| "⏯".to_string()).ok_or_else(|| media_failed("play or pause")),
+        "next" | "skip" => media(MediaCommand::Next).then(|| "⏭ next".to_string()).ok_or_else(|| media_failed("skip")),
+        "prev" | "previous" | "back" => media(MediaCommand::Previous).then(|| "⏮ previous".to_string()).ok_or_else(|| media_failed("go back")),
         "mute" => set_mute(&default_output()?, true),
         "unmute" => set_mute(&default_output()?, false),
         "volume" | "vol" => {
@@ -427,7 +442,7 @@ pub fn run(line: &str) -> Result<String, String> {
                 Some(arg) => set_volume(&out, parse_volume(arg, now)?),
             }
         }
-        other => Err(format!("music: unknown subcommand {other:?} (focus, play, pause, mute, unmute, volume, next, prev)")),
+        other => Err(format!("@music takes focus, play, pause, mute, unmute, volume, next or prev, not {other:?}")),
     }
 }
 

@@ -113,21 +113,21 @@ pub fn render(info: &Info) -> String {
     right.push(format!("{muted}version {}\x1b[0m", info.version));
     right.push(format!("{muted}젠테루 · ゼンテール\x1b[0m"));
     right.push(format!("{}{}\x1b[0m", fg(pal::MUTED), "─".repeat(24)));
-    let os = cmd("/usr/bin/sw_vers", &["-productVersion"]).map(|v| format!("macOS {v} ({})", std::env::consts::ARCH));
+    let os = cmd("/usr/bin/sw_vers", &["-productVersion"]).map(|v| format!("macos {v} ({})", std::env::consts::ARCH));
     if let Some(os) = os {
-        right.push(format!("{}{os}", label("OS")));
+        right.push(format!("{}{os}", label("os")));
     }
     if let Some(host) = cmd("/bin/hostname", &["-s"]) {
-        right.push(format!("{}{host}", label("Host")));
+        right.push(format!("{}{host}", label("host")));
     }
     if let Some(sh) = &info.shell {
-        right.push(format!("{}{sh}", label("Shell")));
+        right.push(format!("{}{sh}", label("shell")));
     }
     if let Some(font) = &info.font {
-        right.push(format!("{}{font}", label("Font")));
+        right.push(format!("{}{font}", label("font")));
     }
     if !info.plugins.is_empty() {
-        right.push(format!("{}{}", label("Plugins"), info.plugins.join(", ")));
+        right.push(format!("{}{}", label("plugins"), info.plugins.join(", ")));
     }
     // Palette strip.
     let mut strip = String::new();

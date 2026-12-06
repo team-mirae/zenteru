@@ -67,10 +67,15 @@ IDs: windows `w<N>`, tabs `t<N>`, sessions `s<N>`, panels `p<N>`.
 
 ```
 Window  = {window_id, frame: {x,y,w,h}, current_tab_id, tabs: [Tab]}
-Tab     = {tab_id, title, current_session_id, sessions: [Session]}
+Tab     = {tab_id, kind: "terminal"|"settings", title, current_session_id|null,
+           sessions: [Session]}
 Session = {session_id, title, cols, rows, pid, cwd|null, tty, alt_screen: bool,
            password_mode: bool}
 ```
+
+The settings tab (⌘,) has `kind: "settings"`, no session
+(`current_session_id: null`, `sessions: []`). Commands run while it is
+active get `session_id: null`.
 
 ### sessions
 | method | params | result |
@@ -79,7 +84,7 @@ Session = {session_id, title, cols, rows, pid, cwd|null, tty, alt_screen: bool,
 | `session.send_text` | `{session_id, text, as_user?: bool=false}` | `{}` — bytes to the pty as if typed. `as_user:false` (default for plugins) marks the next command as *not* user-sent, so setenvvar variables are not applied to it. |
 | `session.inject` | `{session_id, data}` | `{}` — as if the program printed `data` |
 | `session.get_screen` | `{session_id, first_line?, count?}` | `ScreenContents` |
-| `session.resolve_line` | `{session_id, ref}` | `{ambiguous, matches: [Line]}` — `ref` is `ゼロ`/`0`, `-N`, a 3-character code (O/0 and I/1 look-alikes tolerated) or a line UUID; most recent first |
+| `session.resolve_line` | `{session_id, ref}` | `{ambiguous, matches: [Line]}` — `ref` is `0`, `-N` or a line UUID (see [Line references](#line-references)) |
 | `session.get_line_info` | `{session_id}` | `{scrollback_lines, rows, cols, first_visible_line}` |
 | `session.get_prompt` | `{session_id}` | `Prompt` (needs shell integration, else `{state:"unknown"}`) |
 | `session.get_selection` | `{session_id}` | `{text}` |
@@ -94,7 +99,7 @@ Session = {session_id, title, cols, rows, pid, cwd|null, tty, alt_screen: bool,
 ```
 ScreenContents = {cols, rows, cursor: {x, y}, first_line, alt_screen,
                   lines: [Line & {hard_eol: bool, password: bool}]}
-Line = {line, rel, rel_label, code|null, id|null, landed_ms|null, text}
+Line = {line, rel, id|null, landed_ms|null, text}
 ```
 `password` marks the line holding a password prompt that is currently
 being answered (echo off): plugins must not send its text anywhere.
@@ -107,35 +112,14 @@ Prompt = {state: "editing"|"running"|"finished"|"unknown",
           command|null, cwd|null, exit_status|null, prompt_line|null}
 ```
 
-### Line references (the shell-mode gutter)
-In shell mode (not in the alternate screen) zenteru shows a gutter:
-* `rel` — relative index: `ゼロ` (0) is the cursor's line, then -1, -2, …
-  upward, into scrollback.
-* `code` — 3 characters `[0-9A-Z]` from the line's `id`, a UUIDv7 minted
-  when the line first got content (48-bit Unix ms landing time + random
-  salt; times are never adjusted). `code = base36(FNV-1a64(uuid bytes, big
-  endian) mod 36^3)`, zero-padded, uppercase — `zenteru.line_code(id)` in
-  Python. Codes can repeat across a long scrollback; `rel` never does.
-
-### Gutter rain (custom drivers)
-While a non-shell program has the terminal the gutter shows "rain" in one of
-five styles: `drops` (default), `blocks` (a fixed matrix whose block colours
-change), `heatmap` (a contribution-graph style grid, seven squares across,
-whose activity levels rise and fall), `custom` (driven by a plugin) or `off`.
-Built-ins `@rain-drops`, `@rain-blocks`, `@rain-heatmap`, `@rain-custom`,
-`@rain-off` switch it (saved in
-`~/Library/Application Support/zenteru/settings.json`; `ZENTERU_RAIN`
-overrides).
-
-| method | params | result |
-|---|---|---|
-| `gutter.get_size` | – | `{width, height, active, block_px, style}` — the block matrix of the key window |
-| `gutter.set_style` | `{style}` | `{}` |
-| `gutter.set_frame` | `{width, height, rgba?: base64, cells?: [[cell]]}` | `{}` — `rgba` is width×height×4 bytes, row-major; a `cell` is `"#rrggbb[aa]"`, `[r,g,b(,a)]` or null. Scaled to the matrix if sizes differ. |
-
-Subscription kind `gutter` sends `{width, height, active, style}` when the
-size or `active` changes; drivers should only send frames while `active`.
-A `custom` gutter with no frame for 3 s falls back to `blocks`.
+### Line references
+* `rel` — relative index: 0 is the cursor's line, then -1, -2, … upward,
+  into scrollback. Agentic helpers get these from lines like
+  `@why did -3 fail?`.
+* `id` — the line's UUIDv7, minted when the line first got content (48-bit
+  Unix ms landing time + random salt; times are never adjusted), so a line
+  can be found again after more output has arrived. `landed_ms` is its
+  timestamp.
 
 ### setenvvar store
 Each session has a private env store. Its file lives at
@@ -181,8 +165,8 @@ Kinds:
 * `agent` — an **agentic helper** (Consumer<String>): Black Magic lines that
   match no command go to the registered helper with the highest `priority`,
   as `args: {text, session_id, window_id, tab_id, source: "black_magic"}`.
-  Left ⌥ + right ⌥ calls one helper (the default from
-  `@option-to-agent set-helper NAME`, else the most recently used, else
+  Left ⌥ + right ⌥ calls one helper (the default from settings → helper
+  or `@option-to-agent set-helper NAME`, else the most recently used, else
   the one with the highest `priority`) with `text: ""` and
   `source: "open"`: show and focus your UI, ask nothing. Answer at once and work in the background. Guide:
   [AGENTIC_HELPERS.md](AGENTIC_HELPERS.md).
@@ -232,9 +216,9 @@ Images are decoded by macOS (PNG, JPEG, GIF, HEIC, TIFF, WebP, PDF …, up to
 block that can't be read or decoded fails the call with `bad_request`.
 
 **Scratchpads** (`kind: "scratchpad"`) show no transcript or input box:
-`pads` (1–4, default `[{label:"Plaintext"}, {label:"Secrets", secret:true}]`)
-are stacked multi-line text areas, each with **Append all to terminal** and
-**Append selection to terminal** buttons. zenteru handles those itself: the
+`pads` (1–4, default `[{label:"plaintext"}, {label:"secrets", secret:true}]`)
+are stacked multi-line text areas, each with **append all to terminal** and
+**append selection to terminal** buttons. zenteru handles those itself: the
 text goes to the focused tab's command line as a paste (bracketed when the
 program asked for it, so nothing runs), without Enter; into a password
 field, only the first line is typed. Enter in a pad is a newline, ⇥ / ⇧⇥
@@ -296,7 +280,7 @@ own keyboard path (for tests); they don't exist otherwise.
 
 A plugin is a directory with `plugin.json`:
 ```json
-{"name": "fileholder", "title": "File holder", "entry": "main.py", "autostart": true}
+{"name": "fileholder", "title": "file holder", "entry": "main.py", "autostart": true}
 ```
 Bundled plugins live in `zenteru.app/Contents/Resources/plugins/`; user
 plugins in `~/Library/Application Support/zenteru/plugins/`. iTerm2-style
@@ -346,7 +330,7 @@ CompletionResponse =
 Item = {text,               # what replaces the deleted span
         delete_before: int, # graphemes before the cursor to remove (after the preedit is discarded)
         display?: str,      # menu label (default: text)
-        annotation?: str,   # dim right-hand note, e.g. "dir", "漢字", "English reading"
+        annotation?: str,   # dim right-hand note, e.g. "dir", "漢字", "english reading"
         source: "shell"|"ime"|"history"|"other",
         score?: number}     # informational; order of `items` is the ranking
 ```

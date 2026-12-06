@@ -31,8 +31,21 @@ pub fn prompt_asks_for_secret(line: &str) -> bool {
         return false;
     }
     let tail: String = l.chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
-    PROMPT_WORDS.iter().any(|w| tail.contains(w))
+    PROMPT_WORDS.iter().any(|w| contains_word(&tail, w))
         && (tail.ends_with(':') || tail.ends_with('：') || tail.ends_with('?') || tail.ends_with('>'))
+}
+
+/// `word` in `hay`, not inside a longer Latin word ("otp" is not in
+/// "hotpatch", "pin:" is not in "mapping:"). CJK words match anywhere.
+fn contains_word(hay: &str, word: &str) -> bool {
+    let latin = |c: char| c.is_ascii_alphanumeric();
+    hay.match_indices(word).any(|(i, w)| {
+        let before = hay[..i].chars().next_back();
+        let after = hay[i + w.len()..].chars().next();
+        let starts = word.chars().next().is_some_and(latin);
+        let ends = word.chars().next_back().is_some_and(latin);
+        !(starts && before.is_some_and(latin)) && !(ends && after.is_some_and(latin))
+    })
 }
 
 /// FNV-1a over salt + text. Not cryptographic; only used to compare in
@@ -95,6 +108,11 @@ mod tests {
         assert!(prompt_asks_for_secret("パスワード："));
         assert!(!prompt_asks_for_secret("~/src/password-manager %"));
         assert!(!prompt_asks_for_secret("$ "));
+        assert!(prompt_asks_for_secret("? Paste your authentication token:"));
+        assert!(prompt_asks_for_secret("Enter OTP:"));
+        assert!(!prompt_asks_for_secret("~/Projects/hotpatch>"));
+        assert!(!prompt_asks_for_secret("key mapping:"));
+        assert!(!prompt_asks_for_secret("~/src/passwords-ui >"));
     }
 
     #[test]

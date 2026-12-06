@@ -16,13 +16,27 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   two cells everywhere: in the grid, the cursor, reflow on resize,
   selection, IME preedit and every piece of UI chrome. 全角スペース is
   tinted so you can see it.
-- **Sino characters in your region's forms.** `SINO_DISPLAY=JA` (the
-  default, 新字体) picks Hiragino; `KO` picks Apple SD Gothic Neo; `SG`
-  picks PingFang SC. Everything else falls back through the macOS font
-  cascade.
+- **Sino characters in your region's forms.** Settings → sino characters:
+  `ja` (the default, 新字体) picks Hiragino; `ko` picks Apple SD Gothic
+  Neo; `sg` picks PingFang SC. Everything else falls back through the
+  macOS font cascade. Without a saved choice, `SINO_DISPLAY=JA|KO|SG`
+  decides.
 - **A monospaced font that covers CJK.** SF Mono for Latin, with CJK
-  glyphs centred in exactly two cells. `ZENTERU_FONT`,
-  `ZENTERU_CJK_FONT` and `ZENTERU_FONT_SIZE` override the defaults.
+  glyphs centred in exactly two cells. Settings → font size and latin
+  font change them live; `ZENTERU_FONT`, `ZENTERU_FONT_SIZE` (used until
+  you save one) and `ZENTERU_CJK_FONT` set them from the environment.
+- **Settings on one page.** ⌘, (or the header's `settings` button, or
+  `@settings`) opens a settings tab: every setting is on screen with all
+  its values named, changes apply to every window at once, and they are
+  saved as you make them (`saved 14:05` at the top) to
+  `~/Library/Application Support/zenteru/settings.json`. It's a normal
+  tab: drag it, move it to another window, close it. There is one at most.
+- **Feedback next to its cause.** Messages (an `@music` that found nothing
+  playing, a file that wouldn't open) appear as a row just above the
+  status bar of the tab they're about, with a button to retry where that
+  makes sense. They stay until you click × or, in a shell with zenteru's
+  integration, until the prompt after your next command. A mistyped
+  Black Magic line is explained right under the bar, which stays open.
 - **Natural text editing.**
   - ⌥←/⌥→/⌥⌫/⌥⌦ move and delete by zencode **letterblocks**:
     한국어를 is 한국어 | 를, and あなたのギター is あなたの | ギター.
@@ -33,7 +47,7 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   (relative to the shell's folder; `file.rs:12:3` and git's `a/`, `b/`
   work). Links open in the default browser, folders in a new tab, files in
   their default app. Scripts open in a new tab in their folder and run
-  after `Executing shell script in 3 seconds. Press any key or abort to
+  after `executing shell script in 3 seconds. press any key or abort to
   cancel.` It works while a program tracks the mouse, too.
 - **Tabs, Chrome-style.**
   - A single session still shows a tab.
@@ -43,50 +57,45 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   - ⌘[ / ⌘] (or ⌘⇧[ / ⌘⇧], ⌃⇧⇥ / ⌃⇥) and a mouse's back / forward side
     buttons switch to the previous / next tab.
   - Closing is guarded by which ⌘ you hold. Left ⌘W closes the tab at
-    once; right ⌘W closes it after 1.5 s, and ⌘Q (either ⌘) quits after
-    3 s. Press ⌘W / ⌘Q again to go now, or any other key or click to cancel.
+    once. Right ⌘W on a tab running something other than an idle shell
+    turns that tab into `close <title>? [close] [keep]`, with keep
+    focused: ⌘W again closes, Esc or any other key keeps it (an idle shell
+    closes at once; settings → right ⌘W → `close now` makes right ⌘W
+    behave like left). ⌘Q (either ⌘) puts a bar under the tabs in every
+    window, `quit zenteru? 5 tabs · claude and cargo are running [quit]
+    [keep open]`: ⌘Q again quits, Esc keeps it open. Nothing counts down.
     Both ⌘ held closes or quits at once.
+  - Every header button, tab ×, status-bar item and setting has a tooltip
+    with its shortcut.
   - The whole top bar uses the zencode gradient, and the window corners are
     square.
 - **Black Magic.** Type `@` at an empty prompt (local or over ssh), or in
   vim's normal mode, or press ⌘⇧P. Known commands run (`@new-tab`,
-  `@line-numbers`, plugin commands), and anything else goes to an agentic
-  helper if you have one installed: `@why did -3 fail?`. `@@` types a
+  `@info`, plugin commands), and anything else goes to an agentic
+  helper if you have one installed: `@why did -3 fail?` (-3 is the
+  third line above the cursor). `@@` types a
   literal `@`. `@trim` (⌘⇧P while typing) strips the
   spaces around the command you're typing. Holding left ⌘ and right ⌘
   together, then letting go with no other key in between, opens or closes
   Black Magic anywhere (not a double tap: both keys have to be down at
   once). ⌥ + ⌘ held and released the same way does it too, for keyboards
-  with one ⌘, and so does left ⌥ + right ⌥ unless you have an agentic
-  helper. The chords are on by default; turn them off with
-  `@command-to-black-magic off` (`on`, or `toggle` with no argument) or
-  View → ⌘ + ⌘, ⌥ + ⌘ and ⌥ + ⌥ Open Black Magic.
+  with one ⌘. These chords are on by default; settings → ⌘ + ⌘, ⌥ + ⌘
+  open black magic → `on | off`, or `@command-to-black-magic on` / `off`.
 - **Agentic helpers.** Left ⌥ + right ⌥ (held together, then released)
-  opens your agentic helper: the default you set with
-  `@option-to-agent set-helper NAME`, else the one you used last, else
+  opens your agentic helper: the one chosen in settings → helper (or with
+  `@option-to-agent set-helper NAME`), else the one you used last, else
   the one with the highest priority. Pressed with a side panel focused, it
-  goes back to the terminal. `@option-to-agent on|off|toggle` and a View
-  menu item switch it (on by default). With it off, or with no helper
-  installed, the chord opens Black Magic instead. zenteru doesn't bundle a
-  helper: build your own with
+  goes back to the terminal. With no helper installed it opens Black
+  Magic. Settings → ⌥ + ⌥ opens → `agentic helper | black magic |
+  nothing` changes that; `@option-to-agent on` / `off` picks the first
+  two. zenteru doesn't bundle a helper: build your own with
   [docs/AGENTIC_HELPERS.md](docs/AGENTIC_HELPERS.md).
-- **Line references.** In shell mode a gutter shows ゼロ, -1, -2 … counting
-  up from the cursor's line, plus a 3-character code per line taken from a
-  UUIDv7 stamped when the line arrived. You can cite either one to plugins.
-  While another program has the terminal (Claude Code, vim, a build), the
-  gutter shows zencode-gradient rain instead, which becomes a still gradient
-  with Reduce Motion on. A 24-hour clock and the date sit at the bottom.
-  The rain has five styles: `@rain-drops`, `@rain-blocks` (a fixed matrix of
-  blocks that change colour), `@rain-heatmap` (squares seven across, like a
-  GitHub contribution graph, whose activity levels rise and fall in the
-  gradient), `@rain-custom` (a Python `GutterDriver` paints the matrix, see
-  [docs/PYTHON_API.md](docs/PYTHON_API.md)) and `@rain-off`.
 - **ゼ splash.** At launch, and on `@info`, `@version` or `@zenteru`,
   zenteru prints ゼ in the gradient as half-block art, with its version and
   a few system facts beside it (fastfetch style). The shell integration
   prints it above your prompt without touching your history. `zenteru info`
-  prints it from any terminal, and `ZENTERU_SPLASH=0` turns off the
-  launch splash.
+  prints it from any terminal. Settings → launch splash → `off` (or
+  `ZENTERU_SPLASH=0`) leaves it out at launch.
 - **Music from the command line.** `@music` (or `@music-focus`) brings
   whatever is playing audio to the front, such as a YouTube Music PWA or a
   Spotify window. Music players outrank games and other noise, and it fails
@@ -106,12 +115,14 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   - When the tty turns echo off (sudo, ssh, `read -s`), the input shows a
     gradient frame with one ● per key.
   - If you type a password you used recently into a normal field, a red
-    banner appears and Enter is held back.
+    banner appears and Enter is held back. Its buttons are the ways out:
+    `clear line` (or Esc) and `send anyway` (or Enter again).
   - A prompt that asks for a password while echo is still on gets a
     warning.
 - **Touch ID / YubiKey for sudo.** `zenteru sudo-auth [--yubikey]` sets up
   `/etc/pam.d/sudo_local` (`pam_tid`, `pam_u2f`) after showing the file
-  and asking first.
+  and asking first. Settings → touch id for sudo shows whether it's on
+  and runs it in a new tab.
 - **Minimal dependencies.**
   - The core (`crates/zenteru-term`) is self-engineered Rust: VT parser,
     grid, pty, JSON and the API server.
@@ -160,14 +171,15 @@ Bundled plugins:
 |---|---|
 | **fileholder** | Holds dropped or pasted screenshots and files in a per-launch 0700 directory that is removed when zenteru quits, and types their paths. Claude Code can use a screenshot without it ever being saved. |
 | **setenvvar** | Session environment variables that apply to every command you type, but never to the prompt's own environment, your shell history, or commands sent by plugins. |
-| **holdmytext** | A scratchpad on the right (`@holdmytext`): plaintext on top, secrets (shown as ●, never copied) below, each with *Append all to terminal* and *Append selection to terminal*. Text is kept in memory only, shared by all windows, and gone when zenteru quits. |
-| **complete** | Tab completion. Off by default: Tab goes to your shell as usual. You can turn on a ranked menu, and the JIS Korean IME integration, which merges IME readings with shell candidates. See [docs/IME_CONTRACT.md](docs/IME_CONTRACT.md). |
+| **holdmytext** | A scratchpad on the right (`@holdmytext` opens it, its × hides it): plaintext on top, secrets (shown as ●, never copied) below, each with *append all to terminal* and *append selection to terminal*. Text is kept in memory only, shared by all windows, and gone when zenteru quits. |
+| **complete** | Tab completion. Off by default: Tab goes to your shell as usual. Settings → tab completion → `shell's own | menu | menu + jis ime` turns on a ranked menu, and the JIS Korean IME integration, which merges IME readings with shell candidates. See [docs/IME_CONTRACT.md](docs/IME_CONTRACT.md). |
 
 Side panels can show images (any format macOS decodes), styled text, code,
 progress bars and dividers, not only plain text. Drag a panel's left edge
 to resize it; the width is remembered.
 
 User plugins go in `~/Library/Application Support/zenteru/plugins/<name>/`
+(settings → user plugins → `show in finder`)
 (with a `plugin.json`). iTerm2-style scripts go in `…/zenteru/Scripts/AutoLaunch/`.
 Plugin logs are written to `~/Library/Logs/zenteru/`.
 
@@ -176,6 +188,8 @@ Plugin logs are written to `~/Library/Logs/zenteru/`.
 ```sh
 cargo run -p zenteru-app          # straight from the source tree
 scripts/bundle.sh                 # dist/zenteru.app, signed with your Apple Development identity
+scripts/vm/zvm up && scripts/vm/zvm deploy && scripts/vm/zvm launch   # zenteru in a throwaway macOS VM (Tart)
+scripts/vm/zvm screenshot /tmp/shot.png                               # real pixels; see scripts/vm/README.md
 cargo test --workspace            # Rust tests (including a real zsh end-to-end test)
 python3 -m unittest discover -s python/tests
 python3 -m unittest discover -s plugins/complete/tests
@@ -201,6 +215,7 @@ python/zenteru        plugin client package       python/iterm2   iTerm2 compati
 plugins/              fileholder, setenvvar, holdmytext, complete
 shell/                zsh / bash integration
 docs/                 PROTOCOL, PYTHON_API, AGENTIC_HELPERS, IME_CONTRACT
+scripts/vm/           zvm: test zenteru end to end in a disposable macOS VM (agents use this, never the host)
 ```
 
 ## License

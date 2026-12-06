@@ -6,7 +6,7 @@ from .shell import ShellProvider
 #: name -> (class, palette title)
 PROVIDERS = {
     "shell": (ShellProvider, "zenteru completion menu (shell + history)"),
-    "jiskorean": (JisKoreanProvider, "JIS Korean IME integration"),
+    "jiskorean": (JisKoreanProvider, "jis korean ime integration"),
 }
 
 __all__ = ["JisKoreanProvider", "ShellProvider", "PROVIDERS"]

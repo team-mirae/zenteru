@@ -9,10 +9,6 @@ impl Rgb {
         let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
         Rgb(mix(self.0, other.0), mix(self.1, other.1), mix(self.2, other.2))
     }
-
-    pub fn to_f32(self) -> [f32; 4] {
-        [self.0 as f32 / 255.0, self.1 as f32 / 255.0, self.2 as f32 / 255.0, 1.0]
-    }
 }
 
 pub const BG: Rgb = Rgb(24, 22, 34);

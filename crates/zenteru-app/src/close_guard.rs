@@ -1,22 +1,22 @@
-//! ⌘W / ⌘Q on a timer (issue #1), decided by which ⌘ is held:
+//! ⌘W / ⌘Q, decided by which ⌘ is held (issue #1). Nothing runs on a
+//! timer: a close that needs asking asks in place and waits.
 //!
 //! - left ⌘W: closes the tab at once
-//! - right ⌘W: closes it after a countdown; ⌘W again (either ⌘) forces it
-//! - left or right ⌘Q: quits after a countdown; ⌘Q again forces it
+//! - right ⌘W: with the setting `right ⌘W: ask in the tab` and a tab
+//!   running something other than an idle shell, the tab turns into
+//!   `close <title>? [close] [keep]`; an idle shell (or `close now`)
+//!   closes at once
+//! - ⌘Q (either ⌘): a bar under the tabs in every window asks
+//!   `quit zenteru? … [quit] [keep open]`
 //! - both ⌘ held: closes / quits at once
 //!
-//! Any other key or click cancels a countdown. Letting go of ⌘ doesn't, and
-//! nor does key repeat from holding ⌘W / ⌘Q. Nothing is paused meanwhile:
-//! the tab keeps running until the timer runs out.
-
-use std::time::{Duration, Instant};
+//! While asking, the same key again goes ahead; any other key keeps (and is
+//! spent on it), and so does a click anywhere but the buttons. Key repeat
+//! from holding ⌘W / ⌘Q does nothing.
 
 /// Device-dependent bits of NSEvent.modifierFlags (see src/chord.rs).
 const LEFT_CMD: u64 = 0x08;
 const RIGHT_CMD: u64 = 0x10;
-
-pub const TAB_DELAY: Duration = Duration::from_millis(1500);
-pub const QUIT_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -44,18 +44,26 @@ impl Side {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pending {
-    pub kind: Kind,
-    /// The tab ⌘W was pressed on (`Kind::Tab`).
-    pub tab: Option<String>,
-    pub deadline: Instant,
-    pub total: Duration,
+/// What right ⌘W does (settings: `right ⌘W`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightW {
+    /// Ask in the tab when something runs there.
+    #[default]
+    Ask,
+    /// Close at once, like left ⌘W.
+    Close,
 }
 
-impl Pending {
-    pub fn left(&self, now: Instant) -> Duration {
-        self.deadline.saturating_duration_since(now)
+impl RightW {
+    pub fn parse(s: &str) -> RightW {
+        if s == "close" { RightW::Close } else { RightW::Ask }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RightW::Ask => "ask",
+            RightW::Close => "close",
+        }
     }
 }
 
@@ -63,60 +71,97 @@ impl Pending {
 pub enum Action {
     /// Close / quit now.
     Now,
-    /// Start (or keep) a countdown.
-    Wait,
-    /// Key repeat while counting down: nothing.
+    /// Ask in place (the guard now holds the question).
+    Ask,
+    /// Key repeat: nothing.
     Ignore,
 }
 
 #[derive(Debug, Default)]
 pub struct Guard {
-    pub pending: Option<Pending>,
+    /// The tab that asks `close <title>?`.
+    pub tab: Option<String>,
+    /// The quit bar is up in every window.
+    pub quit: bool,
 }
 
 impl Guard {
-    /// ⌘W / ⌘Q pressed on tab `tab`.
-    pub fn press(&mut self, kind: Kind, side: Side, repeat: bool, tab: Option<&str>, now: Instant) -> Action {
+    /// ⌘W / ⌘Q pressed on tab `tab`; `busy`: something other than an idle
+    /// shell runs in it.
+    pub fn press(&mut self, kind: Kind, side: Side, repeat: bool, tab: Option<&str>, busy: bool, right_w: RightW) -> Action {
         if repeat {
-            // Held down: repeats never force, and never start one either.
             return Action::Ignore;
         }
-        // The same key again forces it; the other close key cancels the
-        // countdown and is judged afresh.
-        if self.pending.take().is_some_and(|p| p.kind == kind) {
-            return Action::Now;
+        // The same key again goes ahead; the other close key drops the
+        // question and is judged afresh.
+        match kind {
+            Kind::Quit if self.quit => {
+                self.quit = false;
+                return Action::Now;
+            }
+            Kind::Tab if self.tab.is_some() => {
+                self.tab = None;
+                return Action::Now;
+            }
+            _ => {}
         }
+        self.tab = None;
+        self.quit = false;
         match (kind, side) {
             (_, Side::Both) | (Kind::Tab, Side::Left) => Action::Now,
-            _ => {
-                let total = if kind == Kind::Tab { TAB_DELAY } else { QUIT_DELAY };
-                self.pending = Some(Pending { kind, tab: tab.map(String::from), deadline: now + total, total });
-                Action::Wait
+            (Kind::Tab, _) if right_w == RightW::Close || !busy || tab.is_none() => Action::Now,
+            (Kind::Tab, _) => {
+                self.tab = tab.map(String::from);
+                Action::Ask
+            }
+            (Kind::Quit, _) => {
+                self.quit = true;
+                Action::Ask
             }
         }
     }
 
-    /// Any other key or click. True when it cancelled a countdown.
-    pub fn cancel(&mut self) -> bool {
-        self.pending.take().is_some()
+    /// Keep: any other key or click, Esc, or a `keep` button. True when
+    /// something was being asked.
+    pub fn keep(&mut self) -> bool {
+        let was = self.asking();
+        self.tab = None;
+        self.quit = false;
+        was
     }
 
-    /// The countdown ran out: what to do now.
-    pub fn expired(&mut self, now: Instant) -> Option<Pending> {
-        if self.pending.as_ref().is_some_and(|p| now >= p.deadline) {
-            return self.pending.take();
+    pub fn asking(&self) -> bool {
+        self.tab.is_some() || self.quit
+    }
+
+    /// The tab went away (closed by other means).
+    pub fn forget_tab(&mut self, tid: &str) {
+        if self.tab.as_deref() == Some(tid) {
+            self.tab = None;
         }
-        None
     }
 }
 
-/// The overlay text.
-pub fn message(p: &Pending, now: Instant) -> String {
-    let secs = p.left(now).as_secs_f32();
-    match p.kind {
-        Kind::Tab => format!("Closing tab in {secs:.1} s · ⌘W closes now · any key cancels"),
-        Kind::Quit => format!("Quitting in {secs:.1} s · ⌘Q quits now · any key cancels"),
+/// "claude and cargo are running", from the jobs of busy tabs (in tab
+/// order, each name once).
+pub fn running_summary(jobs: &[String]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for j in jobs {
+        if !j.is_empty() && !names.contains(&j.as_str()) {
+            names.push(j);
+        }
     }
+    match names.as_slice() {
+        [] => "nothing is running".to_string(),
+        [one] => format!("{one} is running"),
+        [rest @ .., last] => format!("{} and {last} are running", rest.join(", ")),
+    }
+}
+
+/// The quit bar's detail: "5 tabs · claude and cargo are running".
+pub fn quit_detail(tabs: usize, jobs: &[String]) -> String {
+    let n = if tabs == 1 { "1 tab".to_string() } else { format!("{tabs} tabs") };
+    format!("{n} · {}", running_summary(jobs))
 }
 
 #[cfg(test)]
@@ -128,10 +173,6 @@ mod tests {
     const R: u64 = CMD | RIGHT_CMD;
     const B: u64 = CMD | LEFT_CMD | RIGHT_CMD;
 
-    fn now() -> Instant {
-        Instant::now()
-    }
-
     #[test]
     fn sides() {
         assert_eq!(Side::of(L), Side::Left);
@@ -141,91 +182,93 @@ mod tests {
     }
 
     #[test]
-    fn left_w_closes_at_once() {
+    fn left_w_closes_at_once_even_when_busy() {
         let mut g = Guard::default();
-        assert_eq!(g.press(Kind::Tab, Side::Left, false, Some("t1"), now()), Action::Now);
-        assert!(g.pending.is_none());
+        assert_eq!(g.press(Kind::Tab, Side::Left, false, Some("t1"), true, RightW::Ask), Action::Now);
+        assert!(!g.asking());
     }
 
     #[test]
-    fn right_w_waits_and_either_w_forces() {
+    fn right_w_asks_only_for_a_busy_tab() {
+        let mut g = Guard::default();
+        assert_eq!(g.press(Kind::Tab, Side::Right, false, Some("t1"), false, RightW::Ask), Action::Now);
+        assert_eq!(g.press(Kind::Tab, Side::Right, false, Some("t1"), true, RightW::Close), Action::Now);
+        assert_eq!(g.press(Kind::Tab, Side::Right, false, Some("t1"), true, RightW::Ask), Action::Ask);
+        assert_eq!(g.tab.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn w_again_closes_from_either_side() {
         for again in [Side::Left, Side::Right, Side::Both] {
             let mut g = Guard::default();
-            let t = now();
-            assert_eq!(g.press(Kind::Tab, Side::Right, false, Some("t1"), t), Action::Wait);
-            let p = g.pending.clone().unwrap();
-            assert_eq!(p.tab.as_deref(), Some("t1"));
-            assert_eq!(p.deadline, t + TAB_DELAY);
-            assert_eq!(g.press(Kind::Tab, again, false, Some("t1"), t), Action::Now);
-            assert!(g.pending.is_none());
+            g.press(Kind::Tab, Side::Right, false, Some("t1"), true, RightW::Ask);
+            assert_eq!(g.press(Kind::Tab, again, false, Some("t1"), true, RightW::Ask), Action::Now);
+            assert!(!g.asking());
         }
     }
 
     #[test]
-    fn q_waits_on_either_side_and_forces_on_again() {
+    fn q_asks_and_q_again_quits() {
         for side in [Side::Left, Side::Right] {
             let mut g = Guard::default();
-            let t = now();
-            assert_eq!(g.press(Kind::Quit, side, false, None, t), Action::Wait);
-            assert_eq!(g.pending.as_ref().unwrap().deadline, t + QUIT_DELAY);
-            assert_eq!(g.press(Kind::Quit, Side::Left, false, None, t), Action::Now);
+            assert_eq!(g.press(Kind::Quit, side, false, None, false, RightW::Ask), Action::Ask);
+            assert!(g.quit);
+            assert_eq!(g.press(Kind::Quit, Side::Left, false, None, false, RightW::Ask), Action::Now);
+            assert!(!g.asking());
         }
     }
 
     #[test]
     fn both_cmds_act_at_once() {
         let mut g = Guard::default();
-        assert_eq!(g.press(Kind::Tab, Side::Both, false, Some("t1"), now()), Action::Now);
-        assert_eq!(g.press(Kind::Quit, Side::Both, false, None, now()), Action::Now);
-        assert!(g.pending.is_none());
+        assert_eq!(g.press(Kind::Tab, Side::Both, false, Some("t1"), true, RightW::Ask), Action::Now);
+        assert_eq!(g.press(Kind::Quit, Side::Both, false, None, true, RightW::Ask), Action::Now);
+        assert!(!g.asking());
     }
 
     #[test]
-    fn repeat_neither_forces_nor_starts() {
+    fn repeat_does_nothing() {
         let mut g = Guard::default();
-        assert_eq!(g.press(Kind::Tab, Side::Right, true, Some("t1"), now()), Action::Ignore);
-        assert!(g.pending.is_none());
-        g.press(Kind::Quit, Side::Right, false, None, now());
-        assert_eq!(g.press(Kind::Quit, Side::Right, true, None, now()), Action::Ignore);
-        assert!(g.pending.is_some());
+        assert_eq!(g.press(Kind::Tab, Side::Right, true, Some("t1"), true, RightW::Ask), Action::Ignore);
+        assert!(!g.asking());
+        g.press(Kind::Quit, Side::Right, false, None, false, RightW::Ask);
+        assert_eq!(g.press(Kind::Quit, Side::Right, true, None, false, RightW::Ask), Action::Ignore);
+        assert!(g.quit);
     }
 
     #[test]
-    fn other_close_key_replaces_the_countdown() {
+    fn other_close_key_replaces_the_question() {
         let mut g = Guard::default();
-        g.press(Kind::Quit, Side::Left, false, None, now());
-        // Left ⌘W during a ⌘Q countdown: the quit is off, the tab closes.
-        assert_eq!(g.press(Kind::Tab, Side::Left, false, Some("t1"), now()), Action::Now);
-        assert!(g.pending.is_none());
-        g.press(Kind::Tab, Side::Right, false, Some("t1"), now());
-        assert_eq!(g.press(Kind::Quit, Side::Right, false, None, now()), Action::Wait);
-        assert_eq!(g.pending.as_ref().unwrap().kind, Kind::Quit);
+        g.press(Kind::Quit, Side::Left, false, None, false, RightW::Ask);
+        assert_eq!(g.press(Kind::Tab, Side::Left, false, Some("t1"), true, RightW::Ask), Action::Now);
+        assert!(!g.asking());
+        g.press(Kind::Tab, Side::Right, false, Some("t1"), true, RightW::Ask);
+        assert_eq!(g.press(Kind::Quit, Side::Right, false, None, false, RightW::Ask), Action::Ask);
+        assert!(g.quit && g.tab.is_none());
     }
 
     #[test]
-    fn cancel_and_expiry() {
+    fn keep_and_forget() {
         let mut g = Guard::default();
-        assert!(!g.cancel());
-        let t = now();
-        g.press(Kind::Tab, Side::Right, false, Some("t1"), t);
-        assert!(g.cancel());
-        assert!(g.pending.is_none());
-        g.press(Kind::Tab, Side::Right, false, Some("t1"), t);
-        assert!(g.expired(t + TAB_DELAY / 2).is_none());
-        let p = g.expired(t + TAB_DELAY).unwrap();
-        assert_eq!(p.tab.as_deref(), Some("t1"));
-        assert!(g.pending.is_none());
-        // After a cancel, ⌘W starts afresh rather than forcing.
-        g.press(Kind::Tab, Side::Right, false, Some("t1"), t);
-        g.cancel();
-        assert_eq!(g.press(Kind::Tab, Side::Right, false, Some("t1"), t), Action::Wait);
+        assert!(!g.keep());
+        g.press(Kind::Tab, Side::Right, false, Some("t1"), true, RightW::Ask);
+        assert!(g.keep());
+        assert!(!g.asking());
+        // After keep, right ⌘W asks afresh rather than closing.
+        assert_eq!(g.press(Kind::Tab, Side::Right, false, Some("t1"), true, RightW::Ask), Action::Ask);
+        g.forget_tab("t2");
+        assert!(g.asking());
+        g.forget_tab("t1");
+        assert!(!g.asking());
     }
 
     #[test]
-    fn message_counts_down() {
-        let t = now();
-        let p = Pending { kind: Kind::Quit, tab: None, deadline: t + QUIT_DELAY, total: QUIT_DELAY };
-        assert!(message(&p, t).starts_with("Quitting in 3.0 s"));
-        assert!(message(&p, t + QUIT_DELAY * 2).starts_with("Quitting in 0.0 s"));
+    fn summaries() {
+        assert_eq!(running_summary(&[]), "nothing is running");
+        assert_eq!(running_summary(&["claude".into()]), "claude is running");
+        assert_eq!(running_summary(&["claude".into(), "cargo".into(), "claude".into()]), "claude and cargo are running");
+        assert_eq!(running_summary(&["a".into(), "b".into(), "c".into()]), "a, b and c are running");
+        assert_eq!(quit_detail(5, &["claude".into(), "cargo".into()]), "5 tabs · claude and cargo are running");
+        assert_eq!(quit_detail(1, &[]), "1 tab · nothing is running");
     }
 }

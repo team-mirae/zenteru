@@ -1,24 +1,13 @@
-//! Line references for the shell-mode gutter, so people and plugins can
-//! point at lines:
+//! Line references, so plugins (and agentic helpers handed `@why did -3
+//! fail?`) can point at lines:
 //!
-//! * **Relative index**: the cursor's line is `ゼロ` (0); lines above it are
-//!   -1, -2, -3, … counting upward, into scrollback.
-//! * **Line code**: three characters `[0-9A-Z]`, derived from the line's
-//!   UUIDv7 — minted when the line first got content: 48 bits of Unix
-//!   milliseconds (the real landing time, never adjusted) plus 74 random
-//!   bits of salt, so lines landing in the same millisecond still differ.
-//!
-//! The code is reproducible from the UUID:
-//!
-//! ```text
-//! h    = FNV-1a 64 over the UUID's 16 bytes, big-endian
-//!        (offset 0xcbf29ce484222325, prime 0x100000001b3)
-//! code = base36(h mod 36^3), uppercase, zero-padded to 3 characters
-//! ```
-//!
-//! 3 characters give 46,656 codes, so in a long scrollback two lines can
-//! share one; resolving a code then prefers the most recent line and says
-//! it was ambiguous. Relative indices are always unique.
+//! * **Relative index**: the cursor's line is 0; lines above it are -1, -2,
+//!   -3, … counting upward, into scrollback.
+//! * **Line id**: the line's UUIDv7, minted when the line first got content:
+//!   48 bits of Unix milliseconds (the real landing time, never adjusted)
+//!   plus 74 random bits of salt, so lines landing in the same millisecond
+//!   still differ. zenteru also uses it to find a line again after it has
+//!   scrolled.
 
 use crate::term::Terminal;
 
@@ -72,45 +61,17 @@ pub fn parse_uuid(s: &str) -> Option<u128> {
     (h.len() == 32).then(|| u128::from_str_radix(&h, 16).ok()).flatten()
 }
 
-/// The 3-character line code of a line id.
-pub fn code(id: u128) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in id.to_be_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let mut n = h % 46_656;
-    let digits = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut out = [b'0'; 3];
-    for i in (0..3).rev() {
-        out[i] = digits[(n % 36) as usize];
-        n /= 36;
-    }
-    String::from_utf8(out.to_vec()).unwrap()
-}
-
-/// Gutter label for a relative index: `ゼロ`, `-1`, `-2`, …
-pub fn rel_label(rel: i64) -> String {
-    match rel {
-        0 => "ゼロ".to_string(),
-        r if r < 0 => r.to_string(),
-        r => format!("+{r}"),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineRef {
-    /// Relative to the cursor's line (0 = ゼロ, negative = above).
+    /// Relative to the cursor's line (0 = that line, negative = above).
     Rel(i64),
-    /// A 3-character line code.
-    Code(String),
     /// A full line UUID.
     Id(u128),
 }
 
 impl LineRef {
-    /// Accepts `ゼロ` / `0` / `zero`, `-3`, `3` (taken as -3: only lines
-    /// above the cursor are numbered), `+2`, a code like `K7Q`, or a UUID.
+    /// Accepts `0` (also `ゼロ` / `zero`), `-3`, `3` (taken as -3: only
+    /// lines above the cursor are counted), `+2`, or a UUID.
     pub fn parse(s: &str) -> Option<LineRef> {
         let t = s.trim().trim_start_matches('#');
         if t.is_empty() {
@@ -128,9 +89,6 @@ impl LineRef {
         if let Ok(n) = t.parse::<i64>() {
             return Some(LineRef::Rel(-n.abs()));
         }
-        if t.len() == 3 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Some(LineRef::Code(t.to_ascii_uppercase()));
-        }
         parse_uuid(t).map(LineRef::Id)
     }
 }
@@ -144,7 +102,7 @@ pub fn rel_of(t: &Terminal, abs: u64) -> i64 {
     abs as i64 - anchor(t) as i64
 }
 
-/// Absolute lines matching a reference, best (most recent) first.
+/// Absolute lines matching a reference.
 pub fn resolve(t: &Terminal, r: &LineRef) -> Vec<u64> {
     let first = t.dropped;
     let last = anchor(t);
@@ -156,29 +114,6 @@ pub fn resolve(t: &Terminal, r: &LineRef) -> Vec<u64> {
             } else {
                 Vec::new()
             }
-        }
-        LineRef::Code(c) => {
-            let find = |c: &str| -> Vec<u64> { (first..=last).rev().filter(|&l| t.line(l).is_some_and(|row| row.id != 0 && code(row.id) == c)).collect() };
-            let hits = find(c);
-            if !hits.is_empty() {
-                return hits;
-            }
-            // Typed O for 0 or I for 1 (or the reverse)? Try the look-alikes.
-            let swap = |ch: char| match ch {
-                'O' => '0',
-                '0' => 'O',
-                'I' => '1',
-                '1' => 'I',
-                c => c,
-            };
-            let alts: Vec<String> = (0..8u8)
-                .map(|mask| c.chars().enumerate().map(|(i, ch)| if mask & (1 << i) != 0 { swap(ch) } else { ch }).collect())
-                .filter(|a: &String| a != c)
-                .collect();
-            let mut out: Vec<u64> = alts.iter().flat_map(|a| find(a)).collect();
-            out.sort_unstable_by(|a, b| b.cmp(a));
-            out.dedup();
-            out
         }
         LineRef::Id(id) => (first..t.abs_end()).filter(|&l| t.line(l).is_some_and(|row| row.id == *id)).collect(),
     }
@@ -199,27 +134,12 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_reproducible_and_salted() {
-        let a = uuid7_at(1_793_448_301_985, 1, 2);
-        let b = uuid7_at(1_793_448_301_985, 1, 3);
-        assert_eq!(code(a), code(a));
-        assert_eq!(code(a).len(), 3);
-        assert!(code(a).chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()));
-        // Same millisecond, different salt → (almost always) different code.
-        assert_ne!(code(a), code(b));
-        // Fixed vector, shared with the Python helper.
-        assert_eq!(code(0x0190_0000_0000_7000_8000_0000_0000_0000), code(parse_uuid("01900000-0000-7000-8000-000000000000").unwrap()));
-    }
-
-    #[test]
     fn parse_refs() {
         assert_eq!(LineRef::parse("ゼロ"), Some(LineRef::Rel(0)));
         assert_eq!(LineRef::parse("-3"), Some(LineRef::Rel(-3)));
         assert_eq!(LineRef::parse("3"), Some(LineRef::Rel(-3)));
-        assert_eq!(LineRef::parse("k7q"), Some(LineRef::Code("K7Q".into())));
-        assert_eq!(LineRef::parse("#K7Q"), Some(LineRef::Code("K7Q".into())));
-        assert_eq!(rel_label(0), "ゼロ");
-        assert_eq!(rel_label(-12), "-12");
+        assert_eq!(LineRef::parse("#-3"), Some(LineRef::Rel(-3)));
+        assert_eq!(LineRef::parse("k7q"), None);
     }
 
     #[test]
@@ -230,14 +150,7 @@ mod tests {
         assert_eq!(t.line(resolve(&t, &LineRef::Rel(-2))[0]).unwrap().text(), "two");
         let id = t.line(1).unwrap().id;
         assert_ne!(id, 0);
-        let c = code(id);
-        assert!(resolve(&t, &LineRef::Code(c)).contains(&1));
         assert_eq!(resolve(&t, &LineRef::Id(id)), vec![1]);
-        // Look-alike tolerant: a code typed with O/0 or I/1 swapped still resolves.
-        let typo: String = code(id).chars().map(|ch| match ch { '0' => 'O', 'O' => '0', '1' => 'I', 'I' => '1', c => c }).collect();
-        if typo != code(id) {
-            assert!(resolve(&t, &LineRef::Code(typo)).contains(&1));
-        }
         // Each line got its own id even within the same millisecond.
         let ids: Vec<u128> = (0..4).map(|l| t.line(l).unwrap().id).collect();
         assert!(ids.iter().all(|&i| i != 0));

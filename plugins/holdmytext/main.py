@@ -1,13 +1,13 @@
 """holdmytext — a scratchpad on the right for text you want at hand.
 
-``@holdmytext`` (or "Hold my text" in ⌘⇧P) opens or closes a side panel
+``@holdmytext`` (or "hold my text" in ⌘⇧P) opens or closes a side panel
 with two pads:
 
-* **Plaintext** (top) — notes, commands, snippets.
-* **Secrets** (bottom) — shown as ●, never copied with ⌘C/⌘X, never sent
+* **plaintext** (top) — notes, commands, snippets.
+* **secrets** (bottom) — shown as ●, never copied with ⌘C/⌘X, never sent
   to plugins (this one included).
 
-Each pad has *Append all to terminal* and *Append selection to terminal*.
+Each pad has *append all to terminal* and *append selection to terminal*.
 zenteru itself appends the text to the focused tab's command line, as a
 paste and without pressing Enter (into a password prompt: the first line,
 typed into the hidden field).
@@ -34,9 +34,9 @@ from zenteru import Command, CommandInvocation, Connection, Panel
 
 log = logging.getLogger("holdmytext")
 
-PANEL_TITLE = "Hold my text"
-PADS = [{"label": "Plaintext", "secret": False}, {"label": "Secrets", "secret": True}]
-STATUS = "Enter: new line · ⇥: other pad · Esc: terminal"
+PANEL_TITLE = "hold my text"
+PADS = [{"label": "plaintext", "secret": False}, {"label": "secrets", "secret": True}]
+STATUS = "enter: new line · ⇥: other pad · esc: terminal"
 
 
 class HoldMyTextPlugin:
@@ -44,7 +44,7 @@ class HoldMyTextPlugin:
         self.connection = connection
         self.panel: Optional[Panel] = None
         self.commands = [
-            Command("Hold my text", self.cmd_toggle, identifier="holdmytext.toggle", name="holdmytext"),
+            Command("hold my text", self.cmd_open, identifier="holdmytext.open", name="holdmytext"),
         ]
 
     async def async_register(self) -> None:
@@ -61,13 +61,10 @@ class HoldMyTextPlugin:
         await self.panel.async_set_status(STATUS)
         return self.panel, True
 
-    async def cmd_toggle(self, inv: CommandInvocation) -> None:
-        panel, new = await self._ensure_panel(inv.window_id)
-        if new:
-            await panel.async_show()
-        else:
-            # Shows it in the invoking window, or hides it if it's already there.
-            await panel.async_toggle()
+    async def cmd_open(self, inv: CommandInvocation) -> None:
+        """Show the scratchpad in the invoking window (its × hides it)."""
+        panel, _new = await self._ensure_panel(inv.window_id)
+        await panel.async_show()
 
 
 async def main(connection: Connection) -> None:

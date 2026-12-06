@@ -4,9 +4,9 @@ Adds three command palette (⌘⇧P) entries:
 
 | Command | What it does |
 |---|---|
-| **Set session env var…** | Opens the "Session env vars" side panel and asks for `NAME=value`. |
-| **Unset session env var…** | Lists the names set in the session as buttons; click one or type a name. |
-| **List session env vars** | Shows the names set in the session. Values are never shown. |
+| **set session env var…** | Opens the "session env vars" side panel and asks for `NAME=value`. |
+| **unset session env var…** | Lists the names set in the session as buttons; click one or type a name. |
+| **list session env vars** | Shows the names set in the session. Values are never shown. |
 
 ## Where the variables apply
 

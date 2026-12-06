@@ -64,8 +64,7 @@ from .registration import (
 )
 from .runner import run_forever, run_until_complete
 from . import blocks
-from .gutter import GutterDriver, async_get_gutter_size, async_set_gutter_style, encode_matrix
-from .screen import LineContents, LineInfo, Point, ScreenContents, Size, line_code, rel_label
+from .screen import LineContents, LineInfo, Point, ScreenContents, Size
 from .session import Session, SessionEnv
 from .tab import Tab
 from .ui import Alert
@@ -76,12 +75,6 @@ __version__ = "0.1.0"
 
 __all__ = [
     "blocks",
-    "GutterDriver",
-    "async_get_gutter_size",
-    "async_set_gutter_style",
-    "encode_matrix",
-    "line_code",
-    "rel_label",
     "AgentHelper", "AgentRequest", "Alert", "App", "async_register_agent", "AuthenticationError", "Command", "CommandInvocation", "Connection",
     "ConnectionClosed", "DropEvent", "DropHandler", "DropItem", "EachSessionOnceMonitor",
     "FocusMonitor", "FocusUpdate", "Frame", "Keystroke", "KeystrokeMonitor",

@@ -377,7 +377,7 @@ def load(config: dict | None = None) -> JisKoreanEngine:
     dylib = find_dylib(config.get("engine"))
     if not dylib:
         raise EngineUnavailable(
-            "JIS Korean engine library not found. Build it with "
+            "jis korean engine library not found. build it with "
             "`cd ~/Projects/jis-korean/engine && cargo build --release`, or set "
             "JIS_KOREAN_ENGINE to libjis_korean.dylib.")
     predict, hanja = find_resources(config.get("resources"))

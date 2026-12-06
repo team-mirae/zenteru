@@ -21,7 +21,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use crate::font::{Fonts, Style};
+use crate::font::{Fonts, Style, UiWeight};
 
 const SHADER: &str = r#"
 #include <metal_stdlib>
@@ -113,11 +113,6 @@ fragment float4 fmain(VOut v [[stage_in]], texture2d<float> atlas [[texture(0)]]
             float4 g = grad(v, t);
             return float4(g.rgb * g.a, g.a) * mask;
         }
-        case 5: { // vertical gradient across the rect (top → bottom)
-            float t = (v.local.y + v.half_size.y) / max(v.half_size.y * 2.0, 1.0);
-            float4 g = mix(v.color, v.color2, clamp(t, 0.0, 1.0));
-            return float4(g.rgb * g.a, g.a) * mask;
-        }
         default:
             return float4(c.rgb * c.a, c.a) * mask;
     }
@@ -185,13 +180,6 @@ impl Frame {
         self.insts.push(Inst { rect: [x, y, w, h], color: from, color2: to, kind: 3, radius: r, ..Default::default() });
     }
 
-    /// Vertical gradient (top colour → bottom colour, alpha included).
-    pub fn vgradient_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Rgba, bottom: Rgba) {
-        if w > 0.0 && h > 0.0 {
-            self.insts.push(Inst { rect: [x, y, w, h], color: top, color2: bottom, kind: 5, radius: r, ..Default::default() });
-        }
-    }
-
     /// A square of side `size` minus a circle of that radius centred on its
     /// top-left corner (or top-right, with `right`): the outward curve at
     /// the foot of the active tab. Nothing is painted inside the circle.
@@ -227,8 +215,18 @@ pub struct Renderer {
     /// Panel images scaled to a size: (image key, w px, h px).
     images: HashMap<(u64, u32, u32), Option<GlyphEntry>>,
     fonts: HashMap<u32, Fonts>,
+    /// SF Pro UI lines: (text, weight, size, max width, colour, scale).
+    ui: HashMap<(String, UiWeight, u32, u32, [u8; 4], u32), Option<(GlyphEntry, f32)>>,
+    /// UI font (ascent, descent) by size in tenths of a pixel.
+    ui_metrics: HashMap<u32, (f32, f32)>,
     pub font_size: f64,
+    /// The Latin font by name (settings: `latin font`); None: SF Mono.
+    pub latin_font: Option<String>,
 }
+
+/// Point size of UI text (tab titles, the window header, Settings). It
+/// doesn't follow the terminal's font size.
+pub const UI_PT: f64 = 13.0;
 
 impl Renderer {
     pub fn new(font_size: f64) -> Renderer {
@@ -263,7 +261,10 @@ impl Renderer {
             glyphs: HashMap::new(),
             images: HashMap::new(),
             fonts: HashMap::new(),
+            ui: HashMap::new(),
+            ui_metrics: HashMap::new(),
             font_size,
+            latin_font: None,
         }
     }
 
@@ -291,7 +292,8 @@ impl Renderer {
     /// Fonts (and cell metrics) for a backing scale factor.
     pub fn fonts(&mut self, scale: f64) -> &Fonts {
         let size = self.font_size;
-        self.fonts.entry(Self::key(scale)).or_insert_with(|| Fonts::new(size, scale))
+        let latin = self.latin_font.clone();
+        self.fonts.entry(Self::key(scale)).or_insert_with(|| Fonts::new(size, scale, latin.as_deref()))
     }
 
     pub fn set_font_size(&mut self, pt: f64) {
@@ -304,6 +306,7 @@ impl Renderer {
         self.fonts.clear();
         self.glyphs.clear();
         self.images.clear();
+        self.ui.clear();
         self.shelf_x = 0;
         self.shelf_y = 0;
         self.shelf_h = 0;
@@ -359,6 +362,7 @@ impl Renderer {
         if self.shelf_y + h > self.atlas_size {
             self.glyphs.clear();
             self.images.clear();
+            self.ui.clear();
             self.shelf_x = 0;
             self.shelf_y = 0;
             self.shelf_h = 0;
@@ -443,6 +447,57 @@ impl Renderer {
             col += w;
         }
         col
+    }
+
+    /// Width in pixels of `s` as SF Pro UI text.
+    pub fn ui_width(&mut self, s: &str, weight: UiWeight, scale: f64) -> f32 {
+        self.ui_width_pt(s, weight, UI_PT, scale)
+    }
+
+    /// `ui_width` at another point size (the settings page's headings).
+    pub fn ui_width_pt(&mut self, s: &str, weight: UiWeight, pt: f64, scale: f64) -> f32 {
+        self.fonts(scale).ui_width(s, weight, pt * scale)
+    }
+
+    /// Draw one line of SF Pro UI text, vertically centred in the band
+    /// `top..top + band_h`, starting at `x` and cut with "…" at `max_w`
+    /// (pixels). Returns the drawn width in pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui_text(&mut self, f: &mut Frame, s: &str, x: f32, top: f32, band_h: f32, max_w: f32, color: Rgba, weight: UiWeight, scale: f64) -> f32 {
+        self.ui_text_pt(f, s, x, top, band_h, max_w, color, weight, UI_PT, scale)
+    }
+
+    /// `ui_text` at another point size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui_text_pt(&mut self, f: &mut Frame, s: &str, x: f32, top: f32, band_h: f32, max_w: f32, color: Rgba, weight: UiWeight, pt: f64, scale: f64) -> f32 {
+        let size_px = pt * scale;
+        let c8 = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let key = (s.to_string(), weight, (size_px * 10.0) as u32, max_w.max(0.0) as u32, c8, Self::key(scale));
+        let entry = match self.ui.get(&key) {
+            Some(e) => *e,
+            None => {
+                let r = self.fonts(scale).rasterize_ui(s, weight, size_px, max_w as f64, color);
+                let e = r.and_then(|u| {
+                    let r = u.raster;
+                    if r.w == 0 || r.h == 0 {
+                        return None;
+                    }
+                    let (ax, ay) = self.alloc(r.w + 1, r.h + 1)?;
+                    let region = MTLRegion { origin: MTLOrigin { x: ax as usize, y: ay as usize, z: 0 }, size: MTLSize { width: r.w as usize, height: r.h as usize, depth: 1 } };
+                    unsafe { self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(r.data.as_ptr() as *mut _).unwrap(), r.w as usize * 4) };
+                    let sz = self.atlas_size as f32;
+                    let g = GlyphEntry { uv: [ax as f32 / sz, ay as f32 / sz, (ax + r.w) as f32 / sz, (ay + r.h) as f32 / sz], w: r.w as f32, h: r.h as f32, left: r.left as f32, top: r.top as f32, color: true };
+                    Some((g, u.width))
+                });
+                self.ui.insert(key, e);
+                e
+            }
+        };
+        let Some((g, width)) = entry else { return 0.0 };
+        let (asc, desc) = *self.ui_metrics.entry((size_px * 10.0) as u32).or_insert_with(|| Fonts::ui_metrics(size_px));
+        let line_top = (top + (band_h - (asc + desc)) / 2.0).round();
+        f.insts.push(Inst { rect: [x + g.left, line_top + g.top, g.w, g.h], uv: g.uv, color: [1.0, 1.0, 1.0, 1.0], kind: 2, ..Default::default() });
+        width
     }
 
     pub fn render(&mut self, layer: &CAMetalLayer, frame: &Frame, size: (f32, f32)) {

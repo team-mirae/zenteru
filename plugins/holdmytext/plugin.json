@@ -1,6 +1,6 @@
 {
   "name": "holdmytext",
-  "title": "Hold my text",
+  "title": "hold my text",
   "entry": "main.py",
   "autostart": true
 }

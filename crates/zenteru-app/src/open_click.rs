@@ -241,11 +241,11 @@ pub struct Countdown {
 
 pub fn countdown_text(secs: u64) -> String {
     let unit = if secs == 1 { "second" } else { "seconds" };
-    format!("Executing shell script in {secs} {unit}. Press any key or abort to cancel.")
+    format!("executing shell script in {secs} {unit}. press any key or abort to cancel.")
 }
 
-pub const CANCELLED: &str = "Cancelled: the shell script was not executed.";
-pub const EXECUTING: &str = "Executing shell script.";
+pub const CANCELLED: &str = "cancelled: the shell script was not executed.";
+pub const EXECUTING: &str = "executing shell script.";
 
 /// Print the notice (dim) and return the id of the row it starts on.
 pub fn print_notice(t: &mut Terminal) -> u128 {

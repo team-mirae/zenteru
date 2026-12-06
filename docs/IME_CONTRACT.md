@@ -87,7 +87,7 @@ Semantics an IME MUST respect:
   completes to a file name; an item that came from `session.complete_shell`
   is `"shell"`; whole-line history is `"history"`.
 * `annotation` SHOULD say why the item is there, short and in the user's
-  terms: `"Korean reading"`, `"English reading"`, `"dir · Korean reading"`,
+  terms: `"korean reading"`, `"english reading"`, `"dir · korean reading"`,
   `"漢字 집 가"`, `"かな漢字"`, `"拼音"`, the shell's description.
 * `shift: true` (⇧Tab) SHOULD select the last item (`selected = len-1`).
 * `insert` SHOULD only be used for what a shell would apply without asking:

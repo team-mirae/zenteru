@@ -17,7 +17,7 @@ use zenteru_term::json::Json;
 use crate::app::{App, Palette};
 
 /// zenteru's own command names: no plugin may claim them.
-const RESERVED: &[&str] = &["info", "trim", "command-to-black-magic", "option-to-agent", "version", "zenteru", "music", "play", "pause", "mute", "unmute", "volume"];
+const RESERVED: &[&str] = &["settings", "info", "trim", "command-to-black-magic", "option-to-agent", "version", "zenteru", "music", "play", "pause", "mute", "unmute", "volume"];
 
 pub const SHELLS: &[&str] = &["zsh", "bash", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish", "pwsh", "-zsh", "-bash"];
 pub const REMOTES: &[&str] = &["ssh", "mosh-client", "mosh", "et", "autossh", "tsh"];
@@ -200,10 +200,19 @@ impl App {
                 if matches!(b.as_str(), "music" | "music_focus" | "play" | "pause" | "mute" | "unmute" | "volume") {
                     // These take arguments: `@volume 40`, `@music pause`.
                     self.music(wid, &b, rest);
-                } else if b == "command_to_black_magic" {
-                    self.set_cmd_chord(wid, rest);
-                } else if b == "option_to_agent" {
-                    self.set_opt_chord(wid, rest);
+                } else if b == "command_to_black_magic" || b == "option_to_agent" {
+                    // A switch without on / off: say so under the bar and
+                    // keep it open to fix the line.
+                    let r = if b == "command_to_black_magic" { self.set_cmd_chord(wid, rest) } else { self.set_opt_chord(wid, rest) };
+                    if let Err(msg) = r {
+                        if let Some(w) = self.win(wid) {
+                            if let Some(p) = &mut w.palette {
+                                p.message = Some(msg);
+                            }
+                            w.dirty = true;
+                        }
+                        return false;
+                    }
                 } else {
                     self.builtin(wid, &b);
                 }
@@ -227,7 +236,7 @@ impl App {
         }
         if let Some(w) = self.win(wid) {
             if let Some(p) = &mut w.palette {
-                p.message = Some(format!("unknown command: {tok}"));
+                p.message = Some(format!("unknown command: @{tok} · pick one from the list, or install an agentic helper to ask it anything"));
             }
             w.dirty = true;
         }

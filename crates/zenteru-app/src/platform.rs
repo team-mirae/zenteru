@@ -8,7 +8,7 @@ use std::process::Command;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
 use objc2_core_foundation::CFString;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSString, NSURL};
 
 use zenteru_term::base64;
 use zenteru_term::json::Json;
@@ -160,10 +160,6 @@ pub fn find_python() -> Option<PathBuf> {
                 .status()
                 .is_ok_and(|s| s.success())
     })
-}
-
-pub fn ns_array_strings(a: &NSArray<NSString>) -> Vec<String> {
-    a.iter().map(|s| s.to_string()).collect()
 }
 
 /// The enclosing `.app` bundle of the running binary, if any.

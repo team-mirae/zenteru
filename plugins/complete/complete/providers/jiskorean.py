@@ -22,7 +22,6 @@ Without the engine library it degrades to shell + history only.
 
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 import unicodedata
@@ -115,7 +114,7 @@ class JisKoreanProvider(Provider):
             except jk_engine.EngineUnavailable as exc:
                 self.error = str(exc)
             except Exception as exc:  # a broken library must not break Tab
-                self.error = f"JIS Korean engine failed to load: {exc!r}"
+                self.error = f"jis korean engine failed to load: {exc!r}"
         if self.error:
             print(f"complete: {self.error}", file=sys.stderr)
         # Without the engine there is no IME part: be a merging shell + history menu.
@@ -312,5 +311,5 @@ class JisKoreanProvider(Provider):
 
 
 def _label(kind: str) -> str:
-    return {"korean": "Korean reading", "korean-alt": "Korean reading", "mixed": "English + Korean",
-            "english": "English reading", "hanja": "Hanja"}.get(kind, kind)
+    return {"korean": "korean reading", "korean-alt": "korean reading", "mixed": "english + korean",
+            "english": "english reading", "hanja": "hanja"}.get(kind, kind)

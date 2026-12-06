@@ -8,7 +8,8 @@
 //! through CoreText's own cascade (with the same language hint), so macOS
 //! fonts take over smoothly for emoji, symbols and other scripts.
 //!
-//! `ZENTERU_FONT` / `ZENTERU_FONT_SIZE` override the primary font and size;
+//! The settings page (or `ZENTERU_FONT` / `ZENTERU_FONT_SIZE`) picks the
+//! primary font and size;
 //! `ZENTERU_CJK_FONT` overrides the CJK font for every script.
 
 use std::collections::HashMap;
@@ -62,7 +63,6 @@ pub struct Fonts {
     pub cell_w: f32,
     pub cell_h: f32,
     pub ascent: f32,
-    pub descent: f32,
     lang: CFRetained<CFString>,
     colorspace: CFRetained<CGColorSpace>,
 }
@@ -92,6 +92,11 @@ fn bold_cjk(name: &str) -> String {
 
 /// Create a font by name, returning `None` if CoreText substituted a
 /// different family (it never fails, it falls back to Helvetica).
+/// Is a font of this name (PostScript or family) installed?
+pub fn font_exists(name: &str) -> bool {
+    !name.trim().is_empty() && named(name.trim(), 13.0).is_some()
+}
+
 fn named(name: &str, size: f64) -> Option<CFRetained<CTFont>> {
     let n = CFString::from_str(name);
     let f = unsafe { CTFont::with_name(&n, size as CGFloat, std::ptr::null()) };
@@ -124,9 +129,10 @@ fn with_traits(f: &CTFont, style: Style) -> CFRetained<CTFont> {
 }
 
 impl Fonts {
-    pub fn new(size_pt: f64, scale: f64) -> Self {
+    /// `latin`: the font to try first (settings, else `ZENTERU_FONT`).
+    pub fn new(size_pt: f64, scale: f64, latin: Option<&str>) -> Self {
         let size_px = size_pt * scale;
-        let user = std::env::var("ZENTERU_FONT").ok();
+        let user = latin.map(String::from).or_else(|| std::env::var("ZENTERU_FONT").ok()).filter(|s| !s.trim().is_empty());
         let mut names: Vec<&str> = Vec::new();
         if let Some(u) = user.as_deref() {
             names.push(u);
@@ -182,7 +188,6 @@ impl Fonts {
             cell_w,
             cell_h,
             ascent,
-            descent: descent as f32,
             lang: CFString::from_str(sino.language_tag()),
             colorspace: CGColorSpace::new_device_rgb().expect("device RGB colour space"),
         }
@@ -337,6 +342,101 @@ impl Fonts {
             }
         }
         Raster { w: w as u32, h: h as u32, left: 0, top: 0, data, color: false }
+    }
+}
+
+/// Weight of proportional UI text.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UiWeight {
+    Regular,
+    Semibold,
+}
+
+/// Proportional UI text (tab titles, the window header, Settings): one
+/// line of SF Pro, already coloured, cut with "…" at `max_w`.
+pub struct UiRaster {
+    pub raster: Raster,
+    /// Advance width of the drawn line, in pixels.
+    pub width: f32,
+}
+
+/// SF Pro (the system UI font) at `size_px`.
+fn system_ui(size_px: f64, weight: UiWeight) -> CFRetained<CTFont> {
+    use objc2_app_kit::{NSFont, NSFontWeightRegular, NSFontWeightSemibold};
+    let w = unsafe {
+        match weight {
+            UiWeight::Regular => NSFontWeightRegular,
+            UiWeight::Semibold => NSFontWeightSemibold,
+        }
+    };
+    let f = NSFont::systemFontOfSize_weight(size_px, w);
+    let ptr = objc2::rc::Retained::into_raw(f) as *mut CTFont;
+    unsafe { CFRetained::from_raw(NonNull::new(ptr).expect("system font")) }
+}
+
+impl Fonts {
+    /// Line metrics of UI text at `size_px`: (ascent, descent).
+    pub fn ui_metrics(size_px: f64) -> (f32, f32) {
+        let f = system_ui(size_px, UiWeight::Regular);
+        unsafe { (f.ascent() as f32, f.descent() as f32) }
+    }
+
+    /// Advance width of `text` as one line of SF Pro, in pixels.
+    pub fn ui_width(&self, text: &str, weight: UiWeight, size_px: f64) -> f32 {
+        let font = system_ui(size_px, weight);
+        let keys: [&CFString; 2] = unsafe { [kCTFontAttributeName, kCTLanguageAttributeName] };
+        let vals: [&CFType; 2] = [font.as_ref(), self.lang.as_ref()];
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals);
+        let s = CFString::from_str(text);
+        let Some(a) = (unsafe { objc2_core_foundation::CFAttributedString::new(None, Some(&s), Some(attrs.as_opaque())) }) else { return 0.0 };
+        let line = unsafe { CTLine::with_attributed_string(&a) };
+        unsafe { line.typographic_bounds(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) as f32 }
+    }
+
+    /// Rasterize `text` as one line of SF Pro in `rgba` (straight alpha).
+    /// The raster's `top` is relative to the line's top (ascent above the
+    /// baseline). Korean, Japanese and Sino characters fall back through
+    /// CoreText's cascade with the `SINO_DISPLAY` language hint.
+    pub fn rasterize_ui(&self, text: &str, weight: UiWeight, size_px: f64, max_w: f64, rgba: [f32; 4]) -> Option<UiRaster> {
+        if text.trim().is_empty() || max_w < 1.0 {
+            return None;
+        }
+        let font = system_ui(size_px, weight);
+        let yes = objc2_core_foundation::CFBoolean::new(true);
+        let keys: [&CFString; 3] = unsafe { [kCTFontAttributeName, kCTLanguageAttributeName, kCTForegroundColorFromContextAttributeName] };
+        let vals: [&CFType; 3] = [font.as_ref(), self.lang.as_ref(), yes.as_ref()];
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals);
+        let mk = |t: &str| {
+            let s = CFString::from_str(t);
+            unsafe { objc2_core_foundation::CFAttributedString::new(None, Some(&s), Some(attrs.as_opaque())) }
+                .map(|a| unsafe { CTLine::with_attributed_string(&a) })
+        };
+        let full = mk(text)?;
+        let token = mk("…");
+        let line = unsafe { full.truncated_line(max_w, objc2_core_text::CTLineTruncationType::End, token.as_deref()) }.unwrap_or(full);
+        let (mut asc, mut desc, mut lead): (CGFloat, CGFloat, CGFloat) = (0.0, 0.0, 0.0);
+        let width = unsafe { line.typographic_bounds(&mut asc, &mut desc, &mut lead) };
+        let (asc, desc) = unsafe { (font.ascent(), font.descent()) };
+        let pad = (size_px * 0.5).ceil() as usize;
+        let w = width.ceil() as usize + 2 * pad;
+        let h = (asc + desc).ceil() as usize + 2 * pad;
+        let mut data = vec![0u8; w * h * 4];
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        let ctx: CFRetained<CGContext> = unsafe {
+            CGBitmapContextCreate(data.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, Some(&self.colorspace), info)
+        }?;
+        CGContext::set_should_antialias(Some(&ctx), true);
+        CGContext::set_allows_font_smoothing(Some(&ctx), false);
+        CGContext::set_should_smooth_fonts(Some(&ctx), false);
+        let [r, g, b, a] = rgba.map(|v| v as f64);
+        CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, a);
+        // Bottom-left origin: the baseline is `desc` above the bottom pad.
+        CGContext::translate_ctm(Some(&ctx), pad as f64, pad as f64 + desc);
+        CGContext::set_text_position(Some(&ctx), 0.0, 0.0);
+        unsafe { line.draw(&ctx) };
+        drop(ctx);
+        let raster = trim(Raster { w: w as u32, h: h as u32, left: -(pad as i32), top: -(pad as i32), data, color: true });
+        Some(UiRaster { raster, width: width as f32 })
     }
 }
 

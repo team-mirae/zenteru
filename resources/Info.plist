@@ -28,7 +28,7 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>Shell Script</string>
+			<string>shell script</string>
 			<key>CFBundleTypeRole</key>
 			<string>Shell</string>
 			<key>LSHandlerRank</key>
@@ -44,7 +44,7 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>Folder</string>
+			<string>folder</string>
 			<key>CFBundleTypeRole</key>
 			<string>Shell</string>
 			<key>LSHandlerRank</key>
@@ -64,6 +64,6 @@
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 Mirae Research. MIT License.</string>
+	<string>© 2026 mirae research. mit license.</string>
 </dict>
 </plist>

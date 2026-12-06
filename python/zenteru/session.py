@@ -143,10 +143,8 @@ class Session:
         )
 
     async def async_resolve_line(self, ref: str) -> list[LineContents]:
-        """Lines matching a gutter reference: ``"ゼロ"``/``"0"`` (the cursor's
-        line), ``"-3"`` (three lines above it), a 3-character code like
-        ``"K7Q"`` or a line UUID. Codes can repeat in long scrollback; the
-        most recent line comes first."""
+        """Lines matching a reference: ``"0"`` (the cursor's line), ``"-3"``
+        (three lines above it) or a line UUID."""
         r = await self._call("session.resolve_line", ref=ref) or {}
         return [line_from_dict(m) for m in r.get("matches", [])]
 

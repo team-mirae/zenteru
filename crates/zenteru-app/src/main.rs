@@ -3,14 +3,16 @@
 
 mod app;
 mod chord;
+mod clock;
 mod close_guard;
 mod font;
 mod blocks;
-mod gutter;
 mod settings;
+mod settings_page;
 mod splash;
 mod magic;
 mod music;
+mod notices;
 mod open_click;
 mod platform;
 mod render;
@@ -31,7 +33,7 @@ fn main() {
         }
         Some("--help" | "-h") => {
             println!(
-                "{}\n\nUSAGE:\n  zenteru              open zenteru (or focus it)\n  zenteru FILE|DIR…    run scripts in new tabs; open shells in folders\n  zenteru sudo-auth    set up Touch ID / YubiKey for sudo\n  zenteru update       install the latest release (update VERSION for another)\n  zenteru info         the ゼ splash with version and system facts\n  zenteru --version",
+                "{}\n\nusage:\n  zenteru              open zenteru (or focus it)\n  zenteru FILE|DIR…    run scripts in new tabs; open shells in folders\n  zenteru sudo-auth    set up touch id / yubikey for sudo\n  zenteru update       install the latest release (update VERSION for another)\n  zenteru info         the ゼ splash with version and system facts\n  zenteru --version",
                 zenteru_text::brand::full_name()
             );
         }

@@ -43,7 +43,7 @@ from zenteru import Command, CommandInvocation, Connection, DropEvent, DropHandl
 log = logging.getLogger("fileholder")
 
 DEFAULT_CAP_BYTES = 512 * 1024 * 1024
-PANEL_TITLE = "File holder"
+PANEL_TITLE = "file holder"
 HOLDER_DIRNAME = "fileholder"
 
 UTI_EXTENSIONS = {
@@ -349,8 +349,8 @@ class FileHolderPlugin:
         self.panels: dict[Optional[str], Panel] = {}
         self.drop_handler = DropHandler(self.on_drop, "fileholder.drop", title=PANEL_TITLE, timeout_ms=10000)
         self.commands = [
-            Command("File holder: list held files", self.cmd_list, identifier="fileholder.list"),
-            Command("File holder: clear", self.cmd_clear, identifier="fileholder.clear"),
+            Command("file holder: list held files", self.cmd_list, identifier="fileholder.list"),
+            Command("file holder: clear", self.cmd_clear, identifier="fileholder.clear"),
         ]
 
     async def async_setup(self) -> FileHolder:
@@ -388,7 +388,7 @@ class FileHolderPlugin:
         panel = await self._panel(inv)
         held = [h for h in self.holder.held if os.path.lexists(h.path)]
         if not held:
-            await panel.async_append("assistant", "No files are held.")
+            await panel.async_append("assistant", "no files are held.")
             return
         lines = [f"• {shlex.quote(h.path)}  ({_human(h.size)})" for h in held]
         await panel.async_append(
@@ -401,10 +401,10 @@ class FileHolderPlugin:
     async def cmd_clear(self, inv: CommandInvocation) -> None:
         assert self.holder is not None
         n = await asyncio.to_thread(self.holder.clear)
-        await zenteru.ui.async_notify(self.connection, PANEL_TITLE, f"Removed {n} held file(s).")
+        await zenteru.ui.async_notify(self.connection, PANEL_TITLE, f"removed {n} held file(s).")
         panel = self.panels.get(inv.window_id)
         if panel is not None and not panel.closed:
-            await panel.async_append("assistant", f"Removed {n} held file(s).")
+            await panel.async_append("assistant", f"removed {n} held file(s).")
             await panel.async_set_status("0 files held")
 
     def cleanup(self) -> None:

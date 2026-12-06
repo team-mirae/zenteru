@@ -19,13 +19,12 @@ use crate::render::Renderer;
 use crate::view::WinHandle;
 
 pub const TAB_BAR_PT: f64 = 38.0;
+/// The status bar under the terminal: shell, folder, date and time.
+pub const STATUS_BAR_PT: f64 = 28.0;
 pub const PAD_PT: f64 = 6.0;
 pub const PANEL_PT: f64 = 400.0;
 pub const PANEL_MIN_PT: f64 = 240.0;
 pub const TRAFFIC_LIGHTS_PT: f64 = 78.0;
-/// Gutter: relative index (6 cells, fits ゼロ and -99999), a space, the
-/// 3-character line code, a space.
-pub const GUTTER_CELLS: usize = 11;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -39,6 +38,7 @@ pub struct Layout {
     pub w: f32,
     pub h: f32,
     pub tabbar_h: f32,
+    pub status_h: f32,
     pub term_x: f32,
     pub term_y: f32,
     pub cols: usize,
@@ -47,15 +47,34 @@ pub struct Layout {
     pub cell_h: f32,
     pub panel_x: f32,
     pub panel_w: f32,
-    /// Gutter left edge and width in pixels (0 when off).
-    pub gutter_x: f32,
-    pub gutter_w: f32,
+}
+
+/// What a tab shows: a terminal session, or the settings page
+/// (settings_page.rs). At most one settings tab exists per app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabKind {
+    Term(String),
+    Settings,
 }
 
 pub struct Tab {
     pub id: String,
-    pub session: String,
+    pub kind: TabKind,
     pub title: Option<String>,
+}
+
+impl Tab {
+    /// The tab's session, if it is a terminal tab.
+    pub fn session(&self) -> Option<&str> {
+        match &self.kind {
+            TabKind::Term(s) => Some(s),
+            TabKind::Settings => None,
+        }
+    }
+
+    pub fn is_settings(&self) -> bool {
+        self.kind == TabKind::Settings
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +95,9 @@ pub struct Hits {
     pub tabs: Vec<(String, f32, f32)>,
     pub close: Vec<(String, f32, f32, f32, f32)>,
     pub new_tab: (f32, f32, f32, f32),
+    /// Header buttons: `@ black magic` and `settings`.
+    pub magic: [f32; 4],
+    pub settings: [f32; 4],
     /// Panel buttons: (panel id, message id, action id, rect).
     pub actions: Vec<(String, u64, String, [f32; 4])>,
     pub modes: Vec<(String, String, [f32; 4])>,
@@ -94,6 +116,25 @@ pub struct Hits {
     pub pad_buttons: Vec<(String, usize, bool, [f32; 4])>,
     /// Where the IME candidate window should appear (pixels).
     pub ime: [f32; 4],
+    /// The settings page (settings_page.rs).
+    pub page: crate::settings_page::PageHits,
+    /// Buttons of the close / quit questions (close_guard.rs).
+    pub confirm: Vec<(Confirm, [f32; 4])>,
+    /// Notice buttons: (notice id, its action? else ×, rect).
+    pub notices: Vec<(u64, bool, [f32; 4])>,
+    /// The password banner's buttons: (send anyway?, rect).
+    pub secret: Vec<(bool, [f32; 4])>,
+    /// Tooltips: (rect in pixels, text). Shown natively (view.rs).
+    pub tips: Vec<([f32; 4], String)>,
+}
+
+/// A button of an in-place question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    CloseTab(String),
+    KeepTab,
+    Quit,
+    KeepOpen,
 }
 
 /// Where a scratchpad pad was drawn: its box, laid-out lines, the first
@@ -131,17 +172,8 @@ pub struct Win {
     pub layout: Layout,
     pub hits: Hits,
     pub dirty: bool,
-    /// The gutter is raining: redraw at a gentle frame rate.
-    pub rain: bool,
-    pub last_frame: Option<Instant>,
-    /// Block-matrix size of the gutter rain area (columns, rows).
-    pub matrix: (u32, u32),
-    /// The gutter is showing rain (a custom driver should send frames).
-    pub rain_shown: bool,
     /// A selection drag in the panel input is in progress.
     pub panel_drag: bool,
-    /// A short message in the corner (text, is_error, since).
-    pub toast: Option<(String, bool, Instant)>,
     /// Dragging the panel's edge: (pointer x at press in px, width pt at press).
     pub panel_resize: Option<(f32, f64)>,
     /// The pointer is over the panel's edge (resize cursor shown).
@@ -150,7 +182,16 @@ pub struct Win {
 
 impl Win {
     pub fn active_session(&self) -> Option<&str> {
-        self.tabs.get(self.active).map(|t| t.session.as_str())
+        self.tabs.get(self.active).and_then(|t| t.session())
+    }
+
+    /// The active tab is the settings page.
+    pub fn on_settings(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.is_settings())
+    }
+
+    pub fn active_tab_id(&self) -> Option<String> {
+        self.tabs.get(self.active).map(|t| t.id.clone())
     }
 }
 
@@ -164,8 +205,6 @@ pub struct Pos {
 pub struct Selection {
     pub anchor: Pos,
     pub head: Pos,
-    /// Extend by letterblocks (double click) or lines (triple click).
-    pub unit: u8,
 }
 
 impl Selection {
@@ -225,6 +264,10 @@ pub struct Sess {
     pub raw_pw: bool,
     /// Absolute line of the raw secret prompt; leaving it ends the field.
     pub raw_pw_line: u64,
+    /// Absolute line the cursor was on when the user last typed. A line
+    /// the user typed on is their text, not a program's prompt, so it
+    /// never starts a raw secret field.
+    pub typed_line: Option<u64>,
     /// The command line contains a remembered password.
     pub secret_in_line: bool,
     pub confirm_enter: bool,
@@ -237,8 +280,6 @@ pub struct Sess {
     pub line_typed: bool,
     /// Rough length of what's been typed on the line (backspace counts down).
     pub line_len: usize,
-    /// Since when a non-shell program has had the terminal (gutter rain).
-    pub app_since: Option<Instant>,
     pub vars: HashMap<String, String>,
     pub scroll_accum: f64,
     pub bell: Option<Instant>,
@@ -249,6 +290,19 @@ pub struct Sess {
     pub open_click: bool,
     /// A clicked script waiting to run in this (new) tab.
     pub countdown: Option<crate::open_click::Countdown>,
+}
+
+impl Sess {
+    /// Something other than an idle shell runs in it.
+    pub fn busy(&self) -> bool {
+        !self.s.is_shell_foreground()
+    }
+
+    /// The foreground program's short name: `cargo`, `claude`.
+    pub fn job_label(&self) -> String {
+        let job = self.s.job_name().unwrap_or_default();
+        job.rsplit('/').next().unwrap_or("").trim_start_matches('-').to_string()
+    }
 }
 
 #[derive(Clone)]
@@ -311,7 +365,6 @@ impl Pad {
 enum PendingCall {
     Completion { session: String },
     Drop { session: String, items: Json, source: String, rest: Vec<String> },
-    TitleProvider,
     Command,
     /// `rpc.call` from another plugin: relay the answer.
     Relay { conn: ConnId, id: Json },
@@ -331,6 +384,8 @@ struct CallWait {
 
 pub struct App {
     pub renderer: Renderer,
+    /// Minutes since the epoch at the last status-bar clock draw.
+    last_minute: i64,
     pub windows: Vec<Win>,
     pub sessions: HashMap<String, Sess>,
     pub panels: HashMap<String, Panel>,
@@ -346,10 +401,6 @@ pub struct App {
     pub resources: PathBuf,
     pub key_window: Option<String>,
     pending_alerts: Vec<(ConnId, Json, String, String, Vec<String>)>,
-    /// Shell-mode line gutter (relative index + line code).
-    pub gutter: bool,
-    last_minute: i64,
-    pub rain_style: crate::gutter::RainStyle,
     /// Left ⌘ + right ⌘ opens Black Magic (`@command-to-black-magic`).
     pub cmd_chord: crate::chord::Chord,
     pub cmd_chord_on: bool,
@@ -358,27 +409,42 @@ pub struct App {
     /// Left ⌥ + right ⌥ opens the agentic helper (`@option-to-agent`), or
     /// Black Magic when there is none.
     pub opt_chord: crate::chord::Chord,
-    pub opt_chord_on: bool,
-    /// ⌘W / ⌘Q countdowns (src/close_guard.rs).
+    /// What left ⌥ + right ⌥ opens (settings).
+    pub opt_chord_to: crate::settings::OptChord,
+    /// ⌘W / ⌘Q questions (src/close_guard.rs).
     pub close_guard: crate::close_guard::Guard,
+    /// What right ⌘W does (settings).
+    pub right_w: crate::close_guard::RightW,
+    /// Notices next to their cause (src/notices.rs).
+    pub notices: crate::notices::Board,
+    /// The settings tab's state (src/settings_page.rs).
+    pub settings_ui: crate::settings_page::SettingsUi,
+    /// Launch splash (settings).
+    pub splash_on: bool,
     /// Quit at the next chance outside the app borrow (the view does it).
     pub quit_requested: bool,
     /// `@option-to-agent set-helper NAME`: the helper it prefers.
     pub default_agent: Option<String>,
     /// The helper last opened or handed a Black Magic line.
     pub recent_agent: Option<String>,
-    /// Latest frame from a custom gutter driver: (width, height, RGBA, when).
-    pub gutter_frame: Option<(u32, u32, std::rc::Rc<Vec<u8>>, Instant)>,
-    last_gutter_event: (u32, u32, bool, &'static str),
     /// Show the ゼ splash in the first session at launch.
     splash_pending: bool,
     /// Side-panel width in points (dragging its edge changes it; saved).
     pub panel_width_pt: f64,
-    /// Results of background jobs (music commands): (window, result).
-    jobs_tx: std::sync::mpsc::Sender<(String, Result<String, String>)>,
-    jobs_rx: std::sync::mpsc::Receiver<(String, Result<String, String>)>,
+    /// Results of background jobs (music, open): they become notices.
+    jobs_tx: std::sync::mpsc::Sender<JobDone>,
+    jobs_rx: std::sync::mpsc::Receiver<JobDone>,
     last_screen_emit: Instant,
     screen_emit_due: Vec<String>,
+}
+
+/// A background job finished: where it was started, what came of it, and
+/// what retrying it would run.
+pub struct JobDone {
+    pub window: String,
+    pub tab: Option<String>,
+    pub result: Result<String, String>,
+    pub retry: Option<crate::notices::NoticeAction>,
 }
 
 fn rand_u64() -> u64 {
@@ -406,8 +472,23 @@ impl App {
                 None
             }
         };
+        let saved = crate::settings::load();
+        // Settings win over the environment; the environment over defaults.
+        let font_size = saved
+            .get("font_size")
+            .as_f64()
+            .or_else(|| std::env::var("ZENTERU_FONT_SIZE").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(crate::settings::FONT_DEFAULT)
+            .clamp(crate::settings::FONT_MIN, crate::settings::FONT_MAX);
+        if let Some(v) = saved.get("sino_display").as_str() {
+            zenteru_text::sino::SinoDisplay::set(zenteru_text::sino::SinoDisplay::parse(v));
+        }
+        let mut renderer = Renderer::new(font_size);
+        renderer.latin_font = saved.get("font").as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let splash_on = saved.get("splash").as_bool().unwrap_or(true);
         App {
-            renderer: Renderer::new(std::env::var("ZENTERU_FONT_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(13.0)),
+            last_minute: 0,
+            renderer,
             windows: Vec::new(),
             sessions: HashMap::new(),
             panels: HashMap::new(),
@@ -423,34 +504,38 @@ impl App {
             resources,
             key_window: None,
             pending_alerts: Vec::new(),
-            gutter: std::env::var("ZENTERU_GUTTER").map_or(true, |v| v != "0"),
-            last_minute: 0,
-            rain_style: std::env::var("ZENTERU_RAIN")
-                .ok()
-                .or_else(|| crate::settings::load().get("rain").as_str().map(String::from))
-                .and_then(|v| crate::gutter::RainStyle::parse(&v))
-                .unwrap_or(crate::gutter::RainStyle::Drops),
             cmd_chord: crate::chord::Chord::command(),
             opt_chord: crate::chord::Chord::option(),
             alt_chord: crate::chord::Chord::option_command(),
             close_guard: Default::default(),
+            right_w: crate::close_guard::RightW::parse(saved.get("right_cmd_w").as_str().unwrap_or("ask")),
+            notices: Default::default(),
+            settings_ui: Default::default(),
+            splash_on,
             quit_requested: false,
-            opt_chord_on: crate::settings::load().get("option_to_agent").as_bool().unwrap_or(true),
-            default_agent: crate::settings::load().get("default_agent").as_str().map(String::from),
-            recent_agent: crate::settings::load().get("recent_agent").as_str().map(String::from),
-            cmd_chord_on: crate::settings::load().get("command_to_black_magic").as_bool().unwrap_or(true),
-            gutter_frame: None,
-            last_gutter_event: (0, 0, false, ""),
+            opt_chord_to: crate::settings::OptChord::from_settings(&saved),
+            default_agent: saved.get("default_agent").as_str().map(String::from),
+            recent_agent: saved.get("recent_agent").as_str().map(String::from),
+            cmd_chord_on: saved.get("command_to_black_magic").as_bool().unwrap_or(true),
             jobs_tx: jobs.0,
             jobs_rx: jobs.1,
-            panel_width_pt: crate::settings::load().get("panel_width").as_f64().unwrap_or(PANEL_PT).max(PANEL_MIN_PT),
-            splash_pending: std::env::var("ZENTERU_SPLASH").map_or_else(
-                |_| crate::settings::load().get("splash").as_bool().unwrap_or(true),
-                |v| v != "0",
-            ),
+            panel_width_pt: saved.get("panel_width").as_f64().unwrap_or(PANEL_PT).max(PANEL_MIN_PT),
+            splash_pending: std::env::var("ZENTERU_SPLASH").map_or(splash_on, |v| v != "0"),
             last_screen_emit: Instant::now(),
             screen_emit_due: Vec::new(),
         }
+    }
+
+    pub fn new_id(&mut self, prefix: char) -> String {
+        self.id(prefix)
+    }
+
+    pub fn emit_layout(&self) {
+        self.emit("layout", None, Json::obj());
+    }
+
+    pub fn mark_dirty(&mut self, sid: &str) {
+        self.mark_session_dirty(sid);
     }
 
     fn id(&mut self, prefix: char) -> String {
@@ -493,12 +578,7 @@ impl App {
             layout: Layout::default(),
             hits: Hits::default(),
             dirty: true,
-            rain: false,
-            last_frame: None,
-            matrix: (0, 0),
-            rain_shown: false,
             panel_drag: false,
-            toast: None,
             panel_resize: None,
             edge_hover: false,
         };
@@ -540,7 +620,7 @@ impl App {
         let session = match session {
             Ok(s) => s,
             Err(e) => {
-                platform::notify("zenteru", &format!("Could not start a shell: {e}"));
+                platform::notify("zenteru", &format!("could not start a shell: {e}"));
                 return None;
             }
         };
@@ -555,6 +635,7 @@ impl App {
                 echo_warning: false,
                 raw_pw: false,
                 raw_pw_line: 0,
+                typed_line: None,
                 secret_in_line: false,
                 confirm_enter: false,
                 selection: None,
@@ -564,7 +645,6 @@ impl App {
                 queued: Vec::new(),
                 line_typed: false,
                 line_len: 0,
-                app_since: None,
                 vars: HashMap::new(),
                 scroll_accum: 0.0,
                 bell: None,
@@ -581,7 +661,7 @@ impl App {
         }
         let w = &mut self.windows[wi];
         let at = index.unwrap_or(if w.tabs.is_empty() { 0 } else { w.active + 1 }).min(w.tabs.len());
-        w.tabs.insert(at, Tab { id: tid.clone(), session: sid.clone(), title: None });
+        w.tabs.insert(at, Tab { id: tid.clone(), kind: TabKind::Term(sid.clone()), title: None });
         w.active = at;
         w.dirty = true;
         self.emit("new_session", Some(&sid), Json::obj().with("session_id", sid.as_str()).with("tab_id", tid.as_str()).with("window_id", wid));
@@ -597,7 +677,7 @@ impl App {
         let mut wid = wid.filter(|w| self.win_index(w).is_some()).map(String::from);
         for path in paths {
             let Some(OpenPlan { cwd, line }) = open_plan(path) else {
-                platform::notify("zenteru", &format!("Can't open {}", path.display()));
+                platform::notify("zenteru", &format!("can't open {}", path.display()));
                 continue;
             };
             let cwd = cwd.to_string_lossy().into_owned();
@@ -626,13 +706,20 @@ impl App {
     pub fn close_tab(&mut self, tid: &str) {
         let Some((wi, ti)) = self.find_tab(tid) else { return };
         let tab = self.windows[wi].tabs.remove(ti);
-        if let Some(s) = self.sessions.remove(&tab.session) {
+        self.close_guard.forget_tab(tid);
+        self.notices.forget_tab(tid);
+        if tab.is_settings() {
+            self.settings_ui = Default::default();
+        }
+        if let Some(s) = tab.session().and_then(|sid| self.sessions.remove(sid)) {
             s.s.hangup();
-            self.emit("terminate_session", Some(&tab.session), Json::obj().with("session_id", tab.session.as_str()));
+            let sid = tab.session().unwrap_or_default();
+            self.emit("terminate_session", Some(sid), Json::obj().with("session_id", sid));
         }
         let w = &mut self.windows[wi];
         if w.tabs.is_empty() {
             let w = self.windows.remove(wi);
+            self.notices.forget_window(&w.id);
             w.handle.close();
         } else {
             if w.active >= ti && w.active > 0 {
@@ -657,8 +744,8 @@ impl App {
         w.active = ti;
         w.dirty = true;
         w.handle.focus();
-        let sid = w.tabs[ti].session.clone();
-        self.emit("focus", Some(&sid), Json::obj().with("tab_id", tid).with("session_id", sid.as_str()).with("active", true));
+        let sid = w.tabs[ti].session().map(String::from);
+        self.emit("focus", sid.as_deref(), Json::obj().with("tab_id", tid).with("session_id", sid.clone()).with("active", true));
     }
 
     /// Move a tab to `to_win` at `index` ("new" window when `to_win` is None).
@@ -696,13 +783,8 @@ impl App {
                     layout: Layout::default(),
                     hits: Hits::default(),
                     dirty: true,
-                    rain: false,
-                    last_frame: None,
-                    matrix: (0, 0),
-                    rain_shown: false,
                     panel_drag: false,
-                    toast: None,
-                    panel_resize: None,
+                            panel_resize: None,
                     edge_hover: false,
                 });
                 wid
@@ -710,7 +792,7 @@ impl App {
         };
         let Some(wi) = self.windows.iter().position(|w| w.id == from_id) else { return };
         let tab = self.windows[wi].tabs.remove(ti);
-        let sid = tab.session.clone();
+        let sid = tab.session().map(String::from).unwrap_or_default();
         if self.windows[wi].tabs.is_empty() {
             let w = self.windows.remove(wi);
             w.handle.close();
@@ -729,6 +811,7 @@ impl App {
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.window_id = target.clone();
         }
+        self.notices.moved_tab(tid, &target);
         self.relayout(&target);
         // `relayout` resizes sessions only when the window's own grid
         // changes; a tab arriving from a window of another size has to be
@@ -754,15 +837,16 @@ impl App {
         let tabbar_h = (TAB_BAR_PT as f32 * s).round();
         let pad = (PAD_PT as f32 * s).round();
         let panel_w = if panel_visible { (self.panel_width_pt as f32 * s).clamp(PANEL_MIN_PT as f32 * s, (w * 0.75).max(PANEL_MIN_PT as f32 * s)).round() } else { 0.0 };
-        let gutter_w = if self.gutter { GUTTER_CELLS as f32 * cw } else { 0.0 };
-        let cols = (((w - panel_w - 2.0 * pad - gutter_w) / cw).floor() as usize).max(10);
-        let rows = (((h - tabbar_h - 2.0 * pad) / ch).floor() as usize).max(3);
+        let cols = (((w - panel_w - 2.0 * pad) / cw).floor() as usize).max(10);
+        let status_h = (STATUS_BAR_PT as f32 * s).round();
+        let rows = (((h - tabbar_h - status_h - 2.0 * pad) / ch).floor() as usize).max(3);
         let layout = Layout {
             scale,
             w,
             h,
             tabbar_h,
-            term_x: pad + gutter_w,
+            status_h,
+            term_x: pad,
             term_y: tabbar_h + pad,
             cols,
             rows,
@@ -770,8 +854,6 @@ impl App {
             cell_h: ch,
             panel_x: w - panel_w,
             panel_w,
-            gutter_x: pad,
-            gutter_w,
         };
         let win = &mut self.windows[wi];
         win.handle.set_drawable_size(w, h, scale);
@@ -779,7 +861,7 @@ impl App {
         win.layout = layout;
         win.dirty = true;
         if changed {
-            let sids: Vec<String> = win.tabs.iter().map(|t| t.session.clone()).collect();
+            let sids: Vec<String> = win.tabs.iter().filter_map(|t| t.session().map(String::from)).collect();
             for sid in sids {
                 if let Some(s) = self.sessions.get(&sid) {
                     s.s.resize(cols as u16, rows as u16, (cw as u16, ch as u16));
@@ -789,7 +871,7 @@ impl App {
     }
 
     pub fn set_font_size(&mut self, pt: f64) {
-        self.renderer.set_font_size(pt);
+        self.renderer.set_font_size(pt.clamp(crate::settings::FONT_MIN, crate::settings::FONT_MAX));
         let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
         for id in ids {
             if let Some(w) = self.win(&id) {
@@ -807,7 +889,7 @@ impl App {
         // The atlas is shared: every window's glyphs must be redrawn.
         self.windows.iter_mut().for_each(|w| w.dirty = true);
         self.relayout(wid);
-        let sids: Vec<String> = self.win(wid).map(|w| w.tabs.iter().map(|t| t.session.clone()).collect()).unwrap_or_default();
+        let sids: Vec<String> = self.win(wid).map(|w| w.tabs.iter().filter_map(|t| t.session().map(String::from)).collect()).unwrap_or_default();
         for sid in sids {
             self.mark_session_dirty(&sid);
         }
@@ -821,51 +903,32 @@ impl App {
         self.poll_sessions();
         self.expire_waits();
         self.run_countdowns();
-        self.run_close_guard();
-        // The gutter clock: redraw when the minute turns.
-        if self.gutter {
-            let (_, _, minute) = crate::gutter::local_clock();
-            if minute != self.last_minute {
-                self.last_minute = minute;
-                self.windows.iter_mut().for_each(|w| w.dirty = true);
-            }
-        }
-        // Rain: ~30 fps in the key window, ~10 fps elsewhere (the heatmap
-        // fades slowly and takes fewer).
-        for w in &mut self.windows {
-            if w.rain {
-                let every = self.rain_style.frame_ms(w.handle.is_key());
-                if w.last_frame.is_none_or(|t| t.elapsed().as_millis() >= every) {
-                    w.dirty = true;
-                }
-            }
+        // The status bar clock: redraw when the minute turns.
+        let (_, minute) = crate::clock::now();
+        if minute != self.last_minute {
+            self.last_minute = minute;
+            self.windows.iter_mut().for_each(|w| w.dirty = true);
         }
         let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
         for id in ids {
             let needs = {
                 let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
-                w.dirty || w.tabs.iter().any(|t| self.sessions.get(&t.session).is_some_and(|s| s.s.dirty.load(Ordering::Acquire)))
+                w.dirty || w.tabs.iter().any(|t| t.session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire)))
             };
             if needs {
                 crate::ui::draw(self, &id);
             }
         }
-        // Tell custom gutter drivers about size / activity changes.
-        let key = self.key_window.clone().and_then(|k| self.windows.iter().find(|w| w.id == k)).or(self.windows.first());
-        if let Some(w) = key {
-            let now = (w.matrix.0, w.matrix.1, w.rain_shown, self.rain_style.name());
-            if now != self.last_gutter_event {
-                self.last_gutter_event = now;
-                self.emit("gutter", None, Json::obj().with("width", now.0).with("height", now.1).with("active", now.2).with("style", now.3));
-            }
-        }
-        // Background job results → toasts.
-        while let Ok((wid, r)) = self.jobs_rx.try_recv() {
-            let (msg, err) = match r {
-                Ok(m) => (m, false),
-                Err(e) => (e, true),
+        // Background job results → notices next to where they started.
+        while let Ok(j) = self.jobs_rx.try_recv() {
+            let (msg, err, action) = match j.result {
+                Ok(m) => (m, false, None),
+                Err(e) => (e, true, j.retry),
             };
-            self.toast(&wid, &msg, err);
+            self.notices.push(&j.window, j.tab.as_deref(), &msg, err, action);
+            if let Some(w) = self.win(&j.window) {
+                w.dirty = true;
+            }
         }
         if !self.pending_alerts.is_empty() {
             let alerts = std::mem::take(&mut self.pending_alerts);
@@ -883,8 +946,8 @@ impl App {
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
         let mut background_changed: Vec<String> = Vec::new();
+        let mut notices_changed: Vec<String> = Vec::new();
         for sid in sids {
-            let on_show = self.windows.iter().any(|w| w.active_session() == Some(sid.as_str()));
             let Some(s) = self.sessions.get_mut(&sid) else { continue };
             if s.s.exited.load(Ordering::Acquire) {
                 exited.push(s.tab_id.clone());
@@ -910,12 +973,12 @@ impl App {
                     win.dirty = true;
                 }
             }
-            // Drawing clears the flag of the tab on show. A tab in the
-            // background is never drawn, so its flag is taken here: its
-            // window is redrawn once (title, bell) instead of on every tick
-            // for as long as the tab stays in the background.
-            let changed = if on_show { s.s.dirty.load(Ordering::Acquire) } else { s.s.dirty.swap(false, Ordering::AcqRel) };
-            if changed && !on_show {
+            // The flag is taken here for every tab, and the window marked
+            // for a redraw instead: output that lands between this check and
+            // the draw would otherwise be drawn but never checked (the
+            // password warnings below would miss the last keystroke).
+            let changed = s.s.dirty.swap(false, Ordering::AcqRel);
+            if changed {
                 background_changed.push(s.window_id.clone());
             }
             if changed {
@@ -940,7 +1003,12 @@ impl App {
                 };
                 if echo || alt || (s.raw_pw && (cur_line != s.raw_pw_line || (editing && s.last_phase != PromptPhase::Editing))) {
                     s.raw_pw = false;
-                } else if !s.raw_pw && prompt_asks_for_secret(&line_before_cursor) {
+                } else if !s.raw_pw
+                    && !editing
+                    && s.typed_line != Some(cur_line)
+                    && !s.s.is_shell_foreground()
+                    && prompt_asks_for_secret(&line_before_cursor)
+                {
                     s.raw_pw_line = cur_line;
                     // Echo off, not canonical (else password_mode() caught it):
                     // a TUI prompt asking for a secret. It draws its own
@@ -977,6 +1045,9 @@ impl App {
                         }
                     }
                     Event::Prompt(p) => {
+                        if self.notices.on_prompt(&s.tab_id, p) {
+                            notices_changed.push(s.window_id.clone());
+                        }
                         if p == PromptPhase::Running {
                             if let Some(c) = &cmd {
                                 if !c.is_empty() {
@@ -1031,7 +1102,7 @@ impl App {
             self.last_screen_emit = Instant::now();
         }
         for w in &mut self.windows {
-            if background_changed.contains(&w.id) {
+            if background_changed.contains(&w.id) || notices_changed.contains(&w.id) {
                 w.dirty = true;
             }
         }
@@ -1067,7 +1138,8 @@ impl App {
         self.chord_input();
         let Some(wi) = self.win_index(wid) else { return true };
         self.windows[wi].dirty = true;
-        // Any key calls off a ⌘W / ⌘Q countdown (and is spent on it).
+        // Any key answers a close / quit question with keep (and is spent
+        // on it).
         if self.close_cancel() {
             return true;
         }
@@ -1085,6 +1157,12 @@ impl App {
         }
         if self.windows[wi].focus == Focus::Panel {
             return self.panel_key(wid, &key, mods, has_marked);
+        }
+        if self.windows[wi].on_settings() {
+            if has_marked {
+                return false;
+            }
+            return self.settings_key(wid, &key, mods);
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return true };
 
@@ -1116,9 +1194,7 @@ impl App {
                         return true;
                     }
                     Key::Escape => {
-                        s.s.write(&[0x15]);
-                        s.secret_in_line = false;
-                        s.confirm_enter = false;
+                        self.secret_choice(&sid, false);
                         return true;
                     }
                     _ => {}
@@ -1260,8 +1336,9 @@ impl App {
     pub fn close_key(&mut self, wid: &str, kind: crate::close_guard::Kind, flags: u64, repeat: bool) {
         use crate::close_guard::{Action, Kind, Side};
         self.chord_input();
-        let tab = self.win(wid).and_then(|w| w.tabs.get(w.active)).map(|t| t.id.clone());
-        let action = self.close_guard.press(kind, Side::of(flags), repeat, tab.as_deref(), Instant::now());
+        let tab = self.win(wid).and_then(|w| w.active_tab_id());
+        let busy = self.win_index(wid).and_then(|i| self.windows[i].active_session()).and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.busy());
+        let action = self.close_guard.press(kind, Side::of(flags), repeat, tab.as_deref(), busy, self.right_w);
         if std::env::var_os("ZENTERU_DEBUG").is_some() {
             let tabs = self.win(wid).map(|w| w.tabs.len()).unwrap_or(0);
             eprintln!("zenteru: close_key {kind:?} flags={flags:#x} side={:?} repeat={repeat} -> {action:?} (tabs {tabs})", Side::of(flags));
@@ -1279,28 +1356,72 @@ impl App {
         }
     }
 
-    /// Any other key or click: call off a ⌘W / ⌘Q countdown. True when one
-    /// was running (the key is then spent on it).
+    /// A button of a close / quit question.
+    pub fn confirm(&mut self, c: Confirm) {
+        self.close_guard.keep();
+        self.windows.iter_mut().for_each(|w| w.dirty = true);
+        match c {
+            Confirm::CloseTab(t) => self.close_tab(&t),
+            Confirm::Quit => self.quit_requested = true,
+            Confirm::KeepTab | Confirm::KeepOpen => {}
+        }
+    }
+
+    /// A press in window `wid` at (x, y) pixels: a question's button acts;
+    /// anywhere else answers keep (and the click goes on as usual). True
+    /// when a button took it.
+    pub fn confirm_click(&mut self, wid: &str, x: f32, y: f32) -> bool {
+        let hit = self.win(wid).and_then(|w| w.hits.confirm.iter().find(|(_, r)| inside(*r, x, y)).map(|(c, _)| c.clone()));
+        match hit {
+            Some(c) => {
+                self.confirm(c);
+                true
+            }
+            None => {
+                self.close_cancel();
+                false
+            }
+        }
+    }
+
+    /// Jobs running in busy tabs (for the quit bar), in window and tab order.
+    pub fn running_jobs(&self) -> (usize, Vec<String>) {
+        let mut tabs = 0;
+        let mut jobs = Vec::new();
+        for w in &self.windows {
+            for t in &w.tabs {
+                tabs += 1;
+                if let Some(s) = t.session().and_then(|sid| self.sessions.get(sid)).filter(|s| s.busy()) {
+                    jobs.push(s.job_label());
+                }
+            }
+        }
+        (tabs, jobs)
+    }
+
+    /// The password banner's buttons (and Esc / a second Enter): clear the
+    /// line, or send it once.
+    pub fn secret_choice(&mut self, sid: &str, send: bool) {
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        s.secret_in_line = false;
+        s.confirm_enter = false;
+        s.s.dirty.store(true, Ordering::Release);
+        if send {
+            self.send_user(sid, b"\r");
+        } else {
+            self.send_user(sid, &[0x15]);
+        }
+        self.mark_session_dirty(sid);
+    }
+
+    /// Any other key or click: keep, if a close / quit question is up. True
+    /// when one was (the key is then spent on it).
     pub fn close_cancel(&mut self) -> bool {
-        let cancelled = self.close_guard.cancel();
+        let cancelled = self.close_guard.keep();
         if cancelled {
             self.windows.iter_mut().for_each(|w| w.dirty = true);
         }
         cancelled
-    }
-
-    fn run_close_guard(&mut self) {
-        use crate::close_guard::Kind;
-        let Some(p) = self.close_guard.expired(Instant::now()) else { return };
-        self.windows.iter_mut().for_each(|w| w.dirty = true);
-        match p.kind {
-            Kind::Tab => {
-                if let Some(t) = p.tab {
-                    self.close_tab(&t);
-                }
-            }
-            Kind::Quit => self.quit_requested = true,
-        }
     }
 
     /// Focus left the window.
@@ -1322,15 +1443,16 @@ impl App {
         }
     }
 
-    /// Left ⌥ + right ⌥: the agentic helper when that's switched on and
-    /// there is one (or a side panel has focus: back to the terminal),
-    /// otherwise Black Magic, like the ⌘ chords.
+    /// Left ⌥ + right ⌥, per the setting: the agentic helper (with a side
+    /// panel focused: back to the terminal; with no helper: Black Magic),
+    /// Black Magic, or nothing.
     fn opt_chord_fire(&mut self, wid: &str) {
+        use crate::settings::OptChord;
         let Some((magic_open, panel)) = self.win(wid).map(|w| (w.palette.is_some(), w.focus == Focus::Panel)) else { return };
-        if self.opt_chord_on && !magic_open && (panel || self.pick_agent().is_some()) {
-            self.open_agent(wid);
-        } else if self.cmd_chord_on {
-            self.cmd_chord_fire(wid);
+        match self.opt_chord_to {
+            OptChord::Nothing => {}
+            OptChord::Agent if !magic_open && (panel || self.pick_agent().is_some()) => self.open_agent(wid),
+            OptChord::Agent | OptChord::Magic => self.cmd_chord_fire(wid),
         }
     }
 
@@ -1346,26 +1468,47 @@ impl App {
         }
     }
 
-    /// `@command-to-black-magic on | off | toggle` (no argument: toggle):
-    /// every chord that opens Black Magic.
-    pub fn set_cmd_chord(&mut self, wid: &str, arg: &str) {
-        let on = match arg.trim().to_lowercase().as_str() {
-            "on" | "true" | "1" => true,
-            "off" | "false" | "0" => false,
-            "" | "toggle" => !self.cmd_chord_on,
-            other => {
-                self.toast(wid, &format!("command-to-black-magic: expected on, off or toggle, not {other:?}"), true);
-                return;
-            }
+    /// `@command-to-black-magic on | off`: ⌘ + ⌘ and ⌥ + ⌘. Err: what to
+    /// type instead (shown under the Black Magic bar).
+    pub fn set_cmd_chord(&mut self, wid: &str, arg: &str) -> Result<(), String> {
+        let Some(on) = crate::settings::on_off(arg) else {
+            return Err(cmd_chord_usage(arg));
         };
         self.cmd_chord_on = on;
-        crate::settings::set("command_to_black_magic", on);
-        self.toast(wid, if on { "⌘ + ⌘, ⌥ + ⌘ and ⌥ + ⌥ open Black Magic: on" } else { "⌘ + ⌘, ⌥ + ⌘ and ⌥ + ⌥ open Black Magic: off" }, false);
+        self.save_setting("command_to_black_magic", on);
+        let msg = if on { "⌘ + ⌘ and ⌥ + ⌘ now open black magic" } else { "⌘ + ⌘ and ⌥ + ⌘ now do nothing" };
+        self.notice(wid, msg, false, None);
+        Ok(())
+    }
+
+    /// A notice in window `wid`, on its active tab.
+    pub fn notice(&mut self, wid: &str, text: &str, error: bool, action: Option<crate::notices::NoticeAction>) {
+        let tab = self.win(wid).and_then(|w| w.active_tab_id());
+        self.notices.push(wid, tab.as_deref(), text, error, action);
+        if let Some(w) = self.win(wid) {
+            w.dirty = true;
+        }
+    }
+
+    /// A notice's button: its action, or × (dismiss).
+    pub fn notice_click(&mut self, wid: &str, id: u64, action: bool) {
+        let Some(n) = self.notices.dismiss(id) else { return };
+        if let Some(w) = self.win(wid) {
+            w.dirty = true;
+        }
+        if !action {
+            return;
+        }
+        match n.action {
+            Some(crate::notices::NoticeAction::RetryMusic(line)) => self.music(wid, "music", &line),
+            Some(crate::notices::NoticeAction::OpenSettings) => self.open_settings(wid),
+            None => {}
+        }
     }
 
     /// A helper's name for `set-helper` and the settings: the plugin's name
     /// (its `hello`), else its handler.
-    fn agent_name(&self, reg: &zenteru_term::api::Registration) -> String {
+    pub fn agent_name(&self, reg: &zenteru_term::api::Registration) -> String {
         let n = self.api.as_ref().map(|a| a.conn_name(reg.conn)).unwrap_or_default();
         if n.is_empty() { reg.handler.clone() } else { n }
     }
@@ -1401,7 +1544,7 @@ impl App {
     pub fn note_agent_used(&mut self, reg: &zenteru_term::api::Registration) {
         let name = self.agent_name(reg);
         if self.recent_agent.as_deref() != Some(name.as_str()) {
-            crate::settings::set("recent_agent", name.as_str());
+            let _ = crate::settings::set("recent_agent", name.as_str());
             self.recent_agent = Some(name);
         }
     }
@@ -1432,41 +1575,41 @@ impl App {
         self.call_handler(&reg, args);
     }
 
-    /// `@option-to-agent on | off | toggle | set-helper [NAME]` (no
-    /// argument: toggle; `set-helper` alone clears the default).
-    pub fn set_opt_chord(&mut self, wid: &str, arg: &str) {
+    /// `@option-to-agent on | off | set-helper [NAME]`: `on`, left ⌥ +
+    /// right ⌥ opens the agentic helper; `off`, Black Magic (the settings
+    /// page also offers nothing). `set-helper` alone clears the default.
+    pub fn set_opt_chord(&mut self, wid: &str, arg: &str) -> Result<(), String> {
+        use crate::settings::OptChord;
         let arg = arg.trim();
         let (verb, rest) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(v, r)| (v, r.trim()));
         let on = match verb.to_lowercase().as_str() {
-            "on" | "true" | "1" => true,
-            "off" | "false" | "0" => false,
-            "" | "toggle" => !self.opt_chord_on,
+            "on" => true,
+            "off" => false,
             "set-helper" => {
                 let msg = if rest.is_empty() || rest.eq_ignore_ascii_case("none") {
                     self.default_agent = None;
-                    crate::settings::set("default_agent", Json::Null);
-                    "Default agentic helper cleared: recently used, then highest priority".to_string()
+                    self.save_setting("default_agent", Json::Null);
+                    "default agentic helper cleared: recently used, then highest priority".to_string()
                 } else {
                     let running = self.find_agent(rest).map(|r| self.agent_name(&r));
                     let name = running.clone().unwrap_or_else(|| rest.to_string());
-                    crate::settings::set("default_agent", name.as_str());
+                    self.save_setting("default_agent", name.as_str());
                     self.default_agent = Some(name.clone());
                     match running {
-                        Some(_) => format!("Default agentic helper: {name}"),
-                        None => format!("Default agentic helper: {name} (not running now)"),
+                        Some(_) => format!("default agentic helper: {name}"),
+                        None => format!("default agentic helper: {name} (not running now)"),
                     }
                 };
-                self.toast(wid, &msg, false);
-                return;
+                self.notice(wid, &msg, false, None);
+                return Ok(());
             }
-            other => {
-                self.toast(wid, &format!("option-to-agent: expected on, off, toggle or set-helper NAME, not {other:?}"), true);
-                return;
-            }
+            _ => return Err(opt_chord_usage(arg)),
         };
-        self.opt_chord_on = on;
-        crate::settings::set("option_to_agent", on);
-        self.toast(wid, if on { "Left ⌥ + right ⌥ opens the agentic helper, if there is one: on" } else { "Left ⌥ + right ⌥ opens the agentic helper: off" }, false);
+        self.opt_chord_to = if on { OptChord::Agent } else { OptChord::Magic };
+        self.save_setting("option_chord", self.opt_chord_to.as_str());
+        let msg = if on { "left ⌥ + right ⌥ now opens the agentic helper (black magic when there is none)" } else { "left ⌥ + right ⌥ now opens black magic" };
+        self.notice(wid, msg, false, None);
+        Ok(())
     }
 
     /// `@trim`: strip whitespace around the command line being typed. zsh
@@ -1519,18 +1662,10 @@ impl App {
     /// Set the side-panel width (points) for every window, and save it.
     pub fn set_panel_width(&mut self, pt: f64) {
         self.panel_width_pt = pt.max(PANEL_MIN_PT).min(4000.0);
-        crate::settings::set("panel_width", self.panel_width_pt);
+        let _ = crate::settings::set("panel_width", self.panel_width_pt);
         let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
         for id in ids {
             self.relayout(&id);
-        }
-    }
-
-    /// A short message in the window's corner (red when `error`).
-    pub fn toast(&mut self, wid: &str, msg: &str, error: bool) {
-        if let Some(w) = self.win(wid) {
-            w.toast = Some((msg.to_string(), error, Instant::now()));
-            w.dirty = true;
         }
     }
 
@@ -1543,17 +1678,13 @@ impl App {
             other => format!("{other} {rest}"),
         };
         let tx = self.jobs_tx.clone();
+        let tab = self.win(wid).and_then(|w| w.active_tab_id());
         let wid = wid.to_string();
         std::thread::spawn(move || {
-            let r = crate::music::run(&line);
-            let _ = tx.send((wid, r));
+            let result = crate::music::run(&line);
+            let retry = result.as_ref().err().filter(|e| !crate::music::is_usage(e)).map(|_| crate::notices::NoticeAction::RetryMusic(line.trim().to_string()));
+            let _ = tx.send(JobDone { window: wid, tab, result, retry });
         });
-    }
-
-    pub fn set_rain_style(&mut self, style: crate::gutter::RainStyle) {
-        self.rain_style = style;
-        crate::settings::set("rain", style.name());
-        self.windows.iter_mut().for_each(|w| w.dirty = true);
     }
 
     /// Quit once the last window is gone (after at least one existed).
@@ -1567,6 +1698,10 @@ impl App {
         self.windows[wi].dirty = true;
         if self.windows[wi].palette.is_some() {
             self.magic_text(wid, text);
+            return;
+        }
+        if self.windows[wi].on_settings() && self.windows[wi].focus == Focus::Terminal {
+            self.settings_text(wid, text);
             return;
         }
         if let Some(sid) = self.windows[wi].active_session().map(String::from) {
@@ -1625,6 +1760,9 @@ impl App {
             return;
         }
         s.selection = None;
+        if bytes.iter().any(|&b| b >= 0x20 && b != 0x7f) {
+            s.typed_line = Some(s.s.term.lock().unwrap().cursor_abs().0);
+        }
         // What's on the line, roughly: printable input counts up, ⌫ down,
         // Enter / ⌃C / ⌃U reset (for the `@` trigger without integration).
         let mut len = s.line_len;
@@ -1826,13 +1964,6 @@ impl App {
         true
     }
 
-    pub fn menu_click(&mut self, sid: &str, idx: usize) {
-        let item = self.sessions.get(sid).and_then(|s| s.menu.as_ref()).and_then(|m| m.items.get(idx)).cloned();
-        if let Some(item) = item {
-            self.apply_item(sid, &item);
-        }
-    }
-
     fn mark_session_dirty(&mut self, sid: &str) {
         if let Some(s) = self.sessions.get(sid) {
             s.s.dirty.store(true, Ordering::Release);
@@ -1866,6 +1997,19 @@ impl App {
                 && (want("alt") || want("opt") || want("option")) == mods.alt)
                 .then(|| r.handler.clone())
         })
+    }
+
+    /// Call a plugin command with these arguments (plus the usual window,
+    /// tab and session).
+    pub fn invoke_command_args(&mut self, wid: &str, handler: &str, mut args: Json) {
+        let Some(api) = &self.api else { return };
+        let Some(reg) = api.registration(handler) else { return };
+        let w = self.windows.iter().find(|w| w.id == wid);
+        args.set("window_id", wid);
+        args.set("tab_id", w.and_then(|w| w.active_tab_id()));
+        args.set("session_id", w.and_then(|w| w.active_session()).map(String::from));
+        let id = api.call(reg.conn, &reg.handler, args);
+        self.calls.insert(id, CallWait { kind: PendingCall::Command, deadline: Instant::now() + Duration::from_secs(5) });
     }
 
     pub fn invoke_command(&mut self, wid: &str, handler: &str) {
@@ -1961,13 +2105,14 @@ impl App {
                         let start = Pos { line: t.dropped, col: 0 };
                         let end = Pos { line: t.abs_end() - 1, col: t.cols };
                         drop(t);
-                        s.selection = Some(Selection { anchor: start, head: end, unit: 0 });
+                        s.selection = Some(Selection { anchor: start, head: end });
                     }
                     self.mark_session_dirty(&sid);
                 }
             }
-            "command_to_black_magic" => self.set_cmd_chord(wid, ""),
-            "option_to_agent" => self.set_opt_chord(wid, ""),
+            "command_to_black_magic" => self.notice(wid, &cmd_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
+            "option_to_agent" => self.notice(wid, &opt_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
+            "settings" => self.open_settings(wid),
             "trim" => {
                 if let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) {
                     self.trim_line(&sid);
@@ -1979,33 +2124,19 @@ impl App {
                     self.send_user(&sid, &[0x0c]);
                 }
             }
+            // Saved like the settings page's font size (they are the same).
             "bigger" => {
                 let s = self.renderer.font_size + 1.0;
-                self.set_font_size(s)
+                self.set_font_size_saved(s)
             }
             "smaller" => {
                 let s = self.renderer.font_size - 1.0;
-                self.set_font_size(s)
+                self.set_font_size_saved(s)
             }
-            "reset_font" => self.set_font_size(13.0),
+            "reset_font" => self.set_font_size_saved(crate::settings::FONT_DEFAULT),
             "rerender" => self.rerender(wid),
             "info" | "version" | "zenteru" => self.show_splash(wid),
             "music" | "music_focus" | "play" | "pause" | "mute" | "unmute" | "volume" => self.music(wid, name, ""),
-            n if n.starts_with("rain_") => {
-                if let Some(style) = crate::gutter::RainStyle::parse(&n[5..]) {
-                    self.set_rain_style(style);
-                }
-            }
-            "toggle_gutter" => {
-                self.gutter = !self.gutter;
-                let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
-                for id in ids {
-                    if let Some(w) = self.win(&id) {
-                        w.layout.cols = 0;
-                    }
-                    self.relayout(&id);
-                }
-            }
             "palette" => {
                 if let Some(w) = self.win(wid) {
                     w.palette = Some(Palette::default());
@@ -2086,6 +2217,11 @@ impl App {
                 self.windows[wi].dirty = true;
                 return;
             }
+            if self.windows[wi].on_settings() {
+                let line = text.lines().next().unwrap_or("").to_string();
+                self.settings_text(wid, &line);
+                return;
+            }
             let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
             let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
             let bytes = input::encode_paste(&text, &modes);
@@ -2146,7 +2282,7 @@ impl App {
                 }
                 None => self.try_drop(&session, items, &source, rest),
             },
-            PendingCall::TitleProvider | PendingCall::Command => {}
+            PendingCall::Command => {}
             PendingCall::Relay { conn, id } => {
                 if let Some(api) = &self.api {
                     api.reply(conn, &id, Ok(v));
@@ -2167,6 +2303,27 @@ impl App {
 
     pub fn terminal_mouse(&mut self, wid: &str, x: f32, y: f32, btn: MouseButton, action: MouseAction, clicks: isize, mods: Mods) {
         let Some(wi) = self.win_index(wid) else { return };
+        if action == MouseAction::Press && btn == MouseButton::Left {
+            // Buttons drawn over the terminal: notices and the password banner.
+            let hits = &self.windows[wi].hits;
+            if let Some((id, act, _)) = hits.notices.iter().find(|(_, _, r)| inside(*r, x, y)).cloned() {
+                self.notice_click(wid, id, act);
+                return;
+            }
+            if let Some((send, _)) = hits.secret.iter().find(|(_, r)| inside(*r, x, y)).cloned() {
+                if let Some(sid) = self.windows[wi].active_session().map(String::from) {
+                    self.secret_choice(&sid, send);
+                }
+                return;
+            }
+        }
+        if self.windows[wi].on_settings() {
+            self.windows[wi].focus = Focus::Terminal;
+            if action == MouseAction::Press && btn == MouseButton::Left {
+                self.settings_mouse(wid, x, y);
+            }
+            return;
+        }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
         let (col, row) = self.cell_at(wi, x, y);
         self.windows[wi].focus = Focus::Terminal;
@@ -2205,13 +2362,13 @@ impl App {
                 s.sel_origin = Some((origin.0, origin.1, unit));
                 // Double / triple click select right away; a single click
                 // only selects once the pointer moves.
-                s.selection = (unit > 0).then(|| Selection { anchor: origin.0, head: origin.1, unit });
+                s.selection = (unit > 0).then(|| Selection { anchor: origin.0, head: origin.1 });
             }
             MouseAction::Motion => {
                 let Some((o0, o1, unit)) = s.sel_origin else { return };
                 let cur = range_at(unit, abs, col);
                 drop(t);
-                s.selection = extend_selection((o0, o1), cur, unit).map(|(a, h)| Selection { anchor: a, head: h, unit });
+                s.selection = extend_selection((o0, o1), cur, unit).map(|(a, h)| Selection { anchor: a, head: h });
             }
             MouseAction::Release => {
                 drop(t);
@@ -2265,17 +2422,18 @@ impl App {
     }
 
     /// `open` a URL or file in its default app, off the main thread; a
-    /// toast says how it went.
+    /// notice says how it went.
     fn open_externally(&mut self, wid: &str, what: String, label: String) {
         let tx = self.jobs_tx.clone();
+        let tab = self.win(wid).and_then(|w| w.active_tab_id());
         let wid = wid.to_string();
         std::thread::spawn(move || {
             let r = match std::process::Command::new("/usr/bin/open").arg(&what).output() {
-                Ok(o) if o.status.success() => Ok(format!("Opened {label}")),
-                Ok(o) => Err(format!("Can't open {label}: {}", String::from_utf8_lossy(&o.stderr).trim())),
-                Err(e) => Err(format!("Can't open {label}: {e}")),
+                Ok(o) if o.status.success() => Ok(format!("opened {label}")),
+                Ok(o) => Err(format!("couldn't open {label}: {} · check that an app can open it (finder → get info → open with)", String::from_utf8_lossy(&o.stderr).trim())),
+                Err(e) => Err(format!("couldn't open {label}: {e}")),
             };
-            let _ = tx.send((wid, r));
+            let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None });
         });
     }
 
@@ -2284,7 +2442,7 @@ impl App {
     fn open_script(&mut self, wid: &str, path: &std::path::Path) {
         use crate::open_click;
         let Some(OpenPlan { cwd, line: Some(line) }) = open_plan(path) else {
-            self.toast(wid, &format!("Can't open {}", path.display()), true);
+            self.notice(wid, &format!("couldn't open {}: it is neither a script, a file nor a folder", path.display()), true, None);
             return;
         };
         let Some((_, sid)) = self.new_tab(wid, None, Some(&cwd.to_string_lossy()), None) else { return };
@@ -2335,6 +2493,10 @@ impl App {
                 }
             }
             self.windows[wi].dirty = true;
+            return;
+        }
+        if self.windows[wi].on_settings() {
+            self.settings_scroll(wid, if precise { dy_px } else { dy_px * 3.0 * l.scale });
             return;
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
@@ -2581,8 +2743,8 @@ impl App {
         let what = if p.pads[pad].label.is_empty() { "the pad".to_string() } else { p.pads[pad].label.clone() };
         let text = p.pad_text(pad, all).unwrap_or_default().replace("\r\n", "\n");
         if text.is_empty() {
-            let msg = if all { format!("{what} is empty") } else { format!("Nothing is selected in {what}") };
-            self.toast(wid, &msg, false);
+            let msg = if all { format!("{what} is empty: type or paste into it first") } else { format!("nothing is selected in {what}: select some text in it first") };
+            self.notice(wid, &msg, true, None);
             return;
         }
         let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
@@ -2607,8 +2769,8 @@ impl App {
             w.dirty = true;
         }
         let n = zenteru_text::text::grapheme_count(&text);
-        let msg = if secret { format!("Appended a secret ({n} characters)") } else { format!("Appended {n} characters") };
-        self.toast(wid, &msg, false);
+        let msg = if secret { format!("appended a secret ({n} characters)") } else { format!("appended {n} characters") };
+        self.notice(wid, &msg, false, None);
     }
 
     pub fn panel_action(&mut self, pid: &str, msg: u64, action: &str) {
@@ -2640,7 +2802,7 @@ impl App {
         let Some(api) = &self.api else { return };
         let sock = api.socket_path.clone();
         let Some(python) = platform::find_python() else {
-            eprintln!("zenteru: no Python 3.11+ found; plugins disabled (set ZENTERU_PYTHON)");
+            eprintln!("zenteru: no python 3.11+ found; plugins disabled (set ZENTERU_PYTHON)");
             return;
         };
         let mut dirs = vec![self.resources.join("plugins"), platform::support_dir().join("plugins")];
@@ -2720,6 +2882,10 @@ impl App {
     fn poll_api(&mut self) {
         let Some(api) = &self.api else { return };
         let incoming = api.poll();
+        if !incoming.is_empty() {
+            // Registrations may have changed: the settings page shows them.
+            self.windows.iter_mut().filter(|w| w.on_settings()).for_each(|w| w.dirty = true);
+        }
         for inc in incoming {
             match inc {
                 Incoming::Request { conn, id, method, params } => {
@@ -2784,12 +2950,16 @@ impl App {
             .tabs
             .iter()
             .map(|t| {
-                let title = t.title.clone().unwrap_or_else(|| self.sessions.get(&t.session).map(|s| s.title.clone()).unwrap_or_default());
+                let title = t.title.clone().unwrap_or_else(|| match t.session() {
+                    Some(sid) => self.sessions.get(sid).map(|s| s.title.clone()).unwrap_or_default(),
+                    None => "settings".to_string(),
+                });
                 Json::obj()
                     .with("tab_id", t.id.as_str())
+                    .with("kind", if t.is_settings() { "settings" } else { "terminal" })
                     .with("title", title)
-                    .with("current_session_id", t.session.as_str())
-                    .with("sessions", Json::Arr(self.session_json(&t.session).into_iter().collect()))
+                    .with("current_session_id", t.session().map(String::from))
+                    .with("sessions", Json::Arr(t.session().and_then(|sid| self.session_json(sid)).into_iter().collect()))
             })
             .collect();
         Json::obj()
@@ -2937,7 +3107,7 @@ impl App {
             "session.resolve_line" => {
                 let s = sess!();
                 let Some(r) = p.get("ref").as_str().and_then(zenteru_term::lineref::LineRef::parse) else {
-                    return Some(Err(("bad_request", "ref must be ゼロ/0, -N, a 3-character code or a line UUID".into())));
+                    return Some(Err(("bad_request", "ref must be 0, -N or a line UUID".into())));
                 };
                 let t = self.sessions[&s].s.term.lock().unwrap();
                 let hits = zenteru_term::lineref::resolve(&t, &r);
@@ -3082,7 +3252,7 @@ impl App {
                             .take(4)
                             .map(|d| Pad::new(d.get("label").as_str().unwrap_or(""), d.get("secret").as_bool().unwrap_or(false)))
                             .collect();
-                        if given.is_empty() { vec![Pad::new("Plaintext", false), Pad::new("Secrets", true)] } else { given }
+                        if given.is_empty() { vec![Pad::new("plaintext", false), Pad::new("secrets", true)] } else { given }
                     }
                     k => return Some(Err(("bad_request", format!("unknown panel kind {k:?} (chat, scratchpad)")))),
                 };
@@ -3312,7 +3482,16 @@ impl App {
                     .with("panel_w", w.map(|w| w.layout.panel_w))
                     .with("window_panel", w.and_then(|w| w.panel.clone()))
                     .with("panel_visible", w.and_then(|w| w.panel.clone()).and_then(|id| self.panels.get(&id)).map(|p| p.visible))
-                    .with("toast", w.and_then(|w| w.toast.as_ref()).map(|t| format!("{}{}", if t.1 { "ERROR " } else { "" }, t.0)))
+                    .with(
+                        "notices",
+                        Json::Arr(
+                            w.map(|w| self.notices.shown(&w.id, w.tabs.get(w.active).map(|t| t.id.as_str())).map(|n| Json::from(format!("{}{}", if n.error { "ERROR " } else { "" }, n.text))).collect())
+                                .unwrap_or_default(),
+                        ),
+                    )
+                    .with("close_asking", self.close_guard.tab.clone())
+                    .with("quit_asking", self.close_guard.quit)
+                    .with("settings_open", w.is_some_and(|w| w.on_settings()))
                     .with("panel_input", panel.map(|p| p.input.clone()))
                     .with("panel_selection", panel.and_then(|p| p.selected_text()))
                     .with(
@@ -3341,48 +3520,6 @@ impl App {
                     .with("magic_open", pal.is_some())
                     .with("magic_text", pal.map(|p| p.text.clone()))
                     .with("magic_message", pal.and_then(|p| p.message.clone())))
-            }
-            "gutter.get_size" => {
-                let key = self.key_window.clone().and_then(|k| self.windows.iter().find(|w| w.id == k)).or(self.windows.first());
-                let (w, h, active, block) = key.map(|w| (w.matrix.0, w.matrix.1, w.rain_shown, (w.layout.cell_w * 0.5).round())).unwrap_or((0, 0, false, 0.0));
-                ok(Json::obj().with("width", w).with("height", h).with("active", active).with("block_px", block).with("style", self.rain_style.name()))
-            }
-            "gutter.set_style" => match p.get("style").as_str().and_then(crate::gutter::RainStyle::parse) {
-                Some(style) => {
-                    self.set_rain_style(style);
-                    empty()
-                }
-                None => Some(Err(("bad_request", "style must be drops, blocks, heatmap, custom or off".into()))),
-            },
-            "gutter.set_frame" => {
-                let (w, h) = (p.get("width").as_i64().unwrap_or(0), p.get("height").as_i64().unwrap_or(0));
-                if !(1..=512).contains(&w) || !(1..=4096).contains(&h) {
-                    return Some(Err(("bad_request", "width 1..512 and height 1..4096 required".into())));
-                }
-                let (w, h) = (w as u32, h as u32);
-                let n = (w * h * 4) as usize;
-                let px = match (p.get("rgba").as_str(), p.get("cells").as_arr()) {
-                    (Some(b64), _) => zenteru_term::base64::decode(b64).filter(|v| v.len() == n),
-                    (None, rows) if !rows.is_empty() => {
-                        let mut v = vec![0u8; n];
-                        for (y, row) in rows.iter().take(h as usize).enumerate() {
-                            for (x, cell) in row.as_arr().iter().take(w as usize).enumerate() {
-                                let i = (y * w as usize + x) * 4;
-                                v[i..i + 4].copy_from_slice(&parse_cell(cell));
-                            }
-                        }
-                        Some(v)
-                    }
-                    _ => None,
-                };
-                let Some(px) = px else { return Some(Err(("bad_request", "rgba must be base64 of width*height*4 bytes, or cells a list of rows".into()))) };
-                self.gutter_frame = Some((w, h, std::rc::Rc::new(px), Instant::now()));
-                for win in &mut self.windows {
-                    if win.rain_shown {
-                        win.dirty = true;
-                    }
-                }
-                empty()
             }
             "ui.notify" => {
                 platform::notify(p.get("title").as_str().unwrap_or(""), p.get("body").as_str().unwrap_or(""));
@@ -3444,37 +3581,48 @@ impl App {
 
 /// (handler, title, Black Magic name)
 pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
-    ("zenteru.new_tab", "New Tab", "new-tab"),
-    ("zenteru.new_window", "New Window", "new-window"),
-    ("zenteru.close_tab", "Close Tab", "close-tab"),
-    ("zenteru.next_tab", "Next Tab", "next-tab"),
-    ("zenteru.prev_tab", "Previous Tab", "prev-tab"),
-    ("zenteru.clear", "Clear Scrollback", "clear"),
-    ("zenteru.trim", "Trim spaces around the typed command", "trim"),
-    ("zenteru.command_to_black_magic", "⌘ + ⌘, ⌥ + ⌘ and ⌥ + ⌥ open Black Magic: on | off | toggle", "command-to-black-magic"),
-    ("zenteru.option_to_agent", "Both ⌥ keys open the agentic helper: on | off | toggle | set-helper NAME", "option-to-agent"),
-    ("zenteru.bigger", "Bigger Text", "bigger"),
-    ("zenteru.smaller", "Smaller Text", "smaller"),
-    ("zenteru.reset_font", "Reset Text Size", "reset-font"),
-    ("zenteru.focus_panel", "Focus Side Panel", "panel"),
-    ("zenteru.toggle_gutter", "Toggle Line Numbers (ゼロ / codes)", "line-numbers"),
-    ("zenteru.sudo_auth", "Set Up Touch ID / YubiKey for sudo…", "sudo-auth"),
+    ("zenteru.new_tab", "new tab", "new-tab"),
+    ("zenteru.new_window", "new window", "new-window"),
+    ("zenteru.close_tab", "close tab", "close-tab"),
+    ("zenteru.next_tab", "next tab", "next-tab"),
+    ("zenteru.prev_tab", "previous tab", "prev-tab"),
+    ("zenteru.clear", "clear scrollback", "clear"),
+    ("zenteru.trim", "trim spaces around the typed command", "trim"),
+    ("zenteru.settings", "settings", "settings"),
+    ("zenteru.command_to_black_magic", "⌘ + ⌘ and ⌥ + ⌘ open black magic: on | off", "command-to-black-magic"),
+    ("zenteru.option_to_agent", "left ⌥ + right ⌥ opens the agentic helper (on) or black magic (off): on | off | set-helper NAME", "option-to-agent"),
+    ("zenteru.bigger", "bigger text", "bigger"),
+    ("zenteru.smaller", "smaller text", "smaller"),
+    ("zenteru.reset_font", "reset text size", "reset-font"),
+    ("zenteru.focus_panel", "focus side panel", "panel"),
+    ("zenteru.sudo_auth", "set up touch id / yubikey for sudo…", "sudo-auth"),
     ("zenteru.info", "zenteru: info (ゼ splash)", "info"),
     ("zenteru.version", "zenteru: version", "version"),
     ("zenteru.zenteru", "zenteru", "zenteru"),
-    ("zenteru.music", "Music: focus what's playing (play, pause, mute, unmute, volume, next, prev)", "music"),
-    ("zenteru.music_focus", "Music: focus the window that's playing audio", "music-focus"),
-    ("zenteru.play", "Music: play", "play"),
-    ("zenteru.pause", "Music: pause", "pause"),
-    ("zenteru.mute", "Music: mute", "mute"),
-    ("zenteru.unmute", "Music: unmute", "unmute"),
-    ("zenteru.volume", "Music: volume up | down | min | max | 0–100 | 0.00–1.00", "volume"),
-    ("zenteru.rain_drops", "Gutter rain: drops (default)", "rain-drops"),
-    ("zenteru.rain_blocks", "Gutter rain: blocks (fixed matrix)", "rain-blocks"),
-    ("zenteru.rain_heatmap", "Gutter rain: heatmap (activity squares)", "rain-heatmap"),
-    ("zenteru.rain_custom", "Gutter rain: custom (plugin driver)", "rain-custom"),
-    ("zenteru.rain_off", "Gutter rain: off", "rain-off"),
+    ("zenteru.music", "music: focus what's playing (play, pause, mute, unmute, volume, next, prev)", "music"),
+    ("zenteru.music_focus", "music: focus the window that's playing audio", "music-focus"),
+    ("zenteru.play", "music: play", "play"),
+    ("zenteru.pause", "music: pause", "pause"),
+    ("zenteru.mute", "music: mute", "mute"),
+    ("zenteru.unmute", "music: unmute", "unmute"),
+    ("zenteru.volume", "music: volume up | down | min | max | 0–100 | 0.00–1.00", "volume"),
 ];
+
+/// What `@command-to-black-magic` wants instead of `arg`.
+pub fn cmd_chord_usage(arg: &str) -> String {
+    let got = if arg.trim().is_empty() { "nothing".to_string() } else { format!("\"{}\"", arg.trim()) };
+    format!("@command-to-black-magic needs on or off, not {got}: type @command-to-black-magic on, or off")
+}
+
+/// What `@option-to-agent` wants instead of `arg`.
+pub fn opt_chord_usage(arg: &str) -> String {
+    let got = if arg.trim().is_empty() { "nothing".to_string() } else { format!("\"{}\"", arg.trim()) };
+    format!("@option-to-agent needs on or off (or set-helper NAME), not {got}")
+}
+
+fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
 
 fn parse_actions(v: &Json) -> Vec<(String, String)> {
     v.as_arr()
@@ -3703,7 +3851,7 @@ mod selection_tests {
     }
 }
 
-/// A line for the API: absolute index, relative index, code, UUIDv7 and text.
+/// A line for the API: absolute index, relative index, UUIDv7 and text.
 fn line_json(t: &zenteru_term::term::Terminal, l: u64) -> Json {
     use zenteru_term::lineref;
     let row = t.line(l);
@@ -3711,32 +3859,9 @@ fn line_json(t: &zenteru_term::term::Terminal, l: u64) -> Json {
     Json::obj()
         .with("line", l)
         .with("rel", lineref::rel_of(t, l))
-        .with("rel_label", lineref::rel_label(lineref::rel_of(t, l)))
-        .with("code", (id != 0).then(|| lineref::code(id)))
         .with("id", (id != 0).then(|| lineref::uuid_string(id)))
         .with("landed_ms", (id != 0).then(|| lineref::landed_ms(id)))
         .with("text", row.map(|r| r.text()).unwrap_or_default())
-}
-
-/// A matrix cell from JSON: "#rrggbb", "#rrggbbaa", [r, g, b] or [r, g, b, a]
-/// (0–255), or null for transparent.
-fn parse_cell(v: &Json) -> [u8; 4] {
-    match v {
-        Json::Str(s) => {
-            let h = s.trim_start_matches('#');
-            let byte = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok());
-            match h.len() {
-                6 => [byte(0).unwrap_or(0), byte(2).unwrap_or(0), byte(4).unwrap_or(0), 255],
-                8 => [byte(0).unwrap_or(0), byte(2).unwrap_or(0), byte(4).unwrap_or(0), byte(6).unwrap_or(0)],
-                _ => [0; 4],
-            }
-        }
-        Json::Arr(a) => {
-            let c = |i: usize, d: f64| a.get(i).and_then(Json::as_f64).unwrap_or(d).clamp(0.0, 255.0) as u8;
-            [c(0, 0.0), c(1, 0.0), c(2, 0.0), c(3, 255.0)]
-        }
-        _ => [0; 4],
-    }
 }
 
 impl App {

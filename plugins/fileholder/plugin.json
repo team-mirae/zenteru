@@ -1,6 +1,6 @@
 {
   "name": "fileholder",
-  "title": "File holder",
+  "title": "file holder",
   "entry": "main.py",
   "autostart": true
 }

@@ -45,7 +45,7 @@ fn u2f_keys_path() -> std::path::PathBuf {
 /// The new file content: existing non-auth lines kept, our lines first.
 pub fn plan(existing: &str, touch_id: bool, u2f: Option<&str>) -> String {
     let mut out = String::from("# sudo_local: local config file which survives system update and is included for sudo\n");
-    out.push_str("# Managed in part by `zenteru sudo-auth`.\n");
+    out.push_str("# managed in part by `zenteru sudo-auth`.\n");
     if touch_id {
         out.push_str("auth       sufficient     pam_tid.so\n");
     }
@@ -78,8 +78,8 @@ pub fn run(args: &[String]) -> i32 {
             "-h" | "--help" => {
                 println!(
                     "zenteru sudo-auth [--yubikey] [--yubikey-only] [--no-touchid] [--dry-run] [--yes]\n\n\
-                     Lets sudo accept Touch ID (pam_tid) and/or a YubiKey (pam_u2f) via {SUDO_LOCAL}.\n\
-                     The password keeps working as a fallback. Nothing is written without confirmation."
+                     lets sudo accept touch id (pam_tid) and/or a yubikey (pam_u2f) via {SUDO_LOCAL}.\n\
+                     the password keeps working as a fallback. nothing is written without confirmation."
                 );
                 return 0;
             }
@@ -90,10 +90,10 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let existing = std::fs::read_to_string(SUDO_LOCAL).unwrap_or_default();
-    println!("zenteru sudo-auth — Touch ID / YubiKey for sudo\n");
-    println!("  Touch ID (pam_tid):  {}", if existing.contains("pam_tid.so") { "already on" } else { "off" });
+    println!("zenteru sudo-auth — touch id / yubikey for sudo\n");
+    println!("  touch id (pam_tid):  {}", if existing.contains("pam_tid.so") { "already on" } else { "off" });
     let u2f = u2f_module();
-    println!("  YubiKey (pam_u2f):   {}", match (existing.contains("pam_u2f.so"), u2f) {
+    println!("  yubikey (pam_u2f):   {}", match (existing.contains("pam_u2f.so"), u2f) {
         (true, _) => "already on".to_string(),
         (false, Some(p)) => format!("available ({p})"),
         (false, None) => "module not installed (brew install pam-u2f)".to_string(),
@@ -106,33 +106,33 @@ pub fn run(args: &[String]) -> i32 {
                 u2f_line = Some(m);
                 let keys = u2f_keys_path();
                 if !keys.exists() {
-                    println!("\nYour YubiKey isn't registered yet ({}).", keys.display());
+                    println!("\nyour yubikey isn't registered yet ({}).", keys.display());
                     let has_cfg = Command::new("/bin/sh").args(["-c", "command -v pamu2fcfg"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success());
-                    if has_cfg && (o.yes || ask("Register it now with pamu2fcfg (touch the key when it blinks)?")) && !o.dry_run {
+                    if has_cfg && (o.yes || ask("register it now with pamu2fcfg (touch the key when it blinks)?")) && !o.dry_run {
                         let _ = std::fs::create_dir_all(keys.parent().unwrap());
                         match Command::new("pamu2fcfg").output() {
                             Ok(out) if out.status.success() => {
                                 let _ = std::fs::write(&keys, &out.stdout);
-                                println!("Registered → {}", keys.display());
+                                println!("registered → {}", keys.display());
                             }
                             _ => {
                                 eprintln!("pamu2fcfg failed; register later with: pamu2fcfg > {}", keys.display());
-                                eprintln!("Not enabling pam_u2f without a registered key (it would just be skipped).");
+                                eprintln!("not enabling pam_u2f without a registered key (it would just be skipped).");
                                 u2f_line = None;
                             }
                         }
                     } else {
-                        println!("Register later with:  mkdir -p {} && pamu2fcfg > {}", keys.parent().unwrap().display(), keys.display());
+                        println!("register later with:  mkdir -p {} && pamu2fcfg > {}", keys.parent().unwrap().display(), keys.display());
                     }
                 }
             }
             None => {
-                println!("\nTo use a YubiKey, first install the PAM module:\n  brew install pam-u2f\n  mkdir -p ~/.config/Yubico && pamu2fcfg > ~/.config/Yubico/u2f_keys\nthen run `zenteru sudo-auth --yubikey` again.");
+                println!("\nto use a yubikey, first install the pam module:\n  brew install pam-u2f\n  mkdir -p ~/.config/Yubico && pamu2fcfg > ~/.config/Yubico/u2f_keys\nthen run `zenteru sudo-auth --yubikey` again.");
             }
         }
     }
     if !o.touch_id && u2f_line.is_none() {
-        println!("\nNothing to enable.");
+        println!("\nnothing to enable.");
         return 0;
     }
     let new = plan(&existing, o.touch_id, u2f_line);
@@ -140,7 +140,7 @@ pub fn run(args: &[String]) -> i32 {
         println!("\n{SUDO_LOCAL} is already set up.");
         return 0;
     }
-    println!("\nProposed {SUDO_LOCAL}:\n");
+    println!("\nproposed {SUDO_LOCAL}:\n");
     for l in new.lines() {
         println!("    {l}");
     }
@@ -148,8 +148,8 @@ pub fn run(args: &[String]) -> i32 {
         println!("\n(dry run — nothing written)");
         return 0;
     }
-    if !o.yes && !ask("\nWrite it? sudo will ask for your password once (zenteru shows it as a password field)") {
-        println!("Cancelled.");
+    if !o.yes && !ask("\nwrite it? sudo will ask for your password once (zenteru shows it as a password field)") {
+        println!("cancelled.");
         return 1;
     }
     if !existing.is_empty() {
@@ -167,11 +167,11 @@ pub fn run(args: &[String]) -> i32 {
     }
     match child.wait() {
         Ok(s) if s.success() => {
-            println!("Done. Try `sudo -k; sudo true` — Touch ID / your YubiKey should be offered.");
+            println!("done. try `sudo -k; sudo true` — touch id / your yubikey should be offered.");
             0
         }
         _ => {
-            eprintln!("Writing {SUDO_LOCAL} failed; nothing changed.");
+            eprintln!("writing {SUDO_LOCAL} failed; nothing changed.");
             1
         }
     }

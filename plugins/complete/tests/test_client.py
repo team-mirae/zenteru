@@ -130,7 +130,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(h for h, k in kinds.items() if k == "command"),
                          ["complete.disable.jiskorean", "complete.disable.shell",
                           "complete.enable.jiskorean", "complete.enable.shell", "complete.status"])
-        self.assertTrue(all(p.get("title", "").startswith("Tab completion") for p in self.server.registered.values()))
+        self.assertTrue(all(p.get("title", "").startswith("tab completion") for p in self.server.registered.values()))
 
     async def test_enable_complete_disable(self):
         r = await self.server.invoke("complete.enable.shell", {"session_id": "s1", "window_id": "w1", "tab_id": "t1"})
@@ -149,6 +149,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.server.invoke("complete.disable.shell", {"session_id": "s1"})
         self.assertNotIn("complete.provider.shell", self.server.registered)
         self.assertFalse(cfgmod.load(self.cfg_path)["providers"]["shell"]["enabled"])
+
+    async def test_settings_page_switches_quietly(self):
+        before = len([m for m, _ in self.server.calls if m == "ui.notify"])
+        await self.server.invoke("complete.enable.shell", {"source": "settings"})
+        self.assertIn("complete.provider.shell", self.server.registered)
+        await self.server.invoke("complete.disable.shell", {"source": "settings"})
+        self.assertNotIn("complete.provider.shell", self.server.registered)
+        after = len([m for m, _ in self.server.calls if m == "ui.notify"])
+        self.assertEqual(before, after)
+        # Run by hand, it still says what it did.
+        await self.server.invoke("complete.enable.shell", {})
+        self.assertGreater(len([m for m, _ in self.server.calls if m == "ui.notify"]), after)
 
     async def test_persisted_enable_on_start(self):
         await self.server.invoke("complete.enable.shell", {})

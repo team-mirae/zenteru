@@ -136,6 +136,29 @@ impl WinHandle {
         r.render(&self.layer, f, size);
     }
 
+    /// Register tooltips for these rects (pixels). Only when they changed:
+    /// re-registering restarts AppKit's hover delay.
+    pub fn set_tooltips(&self, tips: &[([f32; 4], String)], scale: f64) {
+        let rects: Vec<(NSRect, String)> = tips
+            .iter()
+            .filter(|(r, t)| r[2] > 0.0 && r[3] > 0.0 && !t.is_empty())
+            .map(|(r, t)| (NSRect::new(NSPoint::new(r[0] as f64 / scale, r[1] as f64 / scale), NSSize::new(r[2] as f64 / scale, r[3] as f64 / scale)), t.clone()))
+            .collect();
+        let same = {
+            let old = self.view.ivars().tips.borrow();
+            old.len() == rects.len() && old.iter().zip(&rects).all(|(a, b)| a.1 == b.1 && a.0.origin.x == b.0.origin.x && a.0.origin.y == b.0.origin.y && a.0.size.width == b.0.size.width && a.0.size.height == b.0.size.height)
+        };
+        if same {
+            return;
+        }
+        self.view.removeAllToolTips();
+        for (i, (r, _)) in rects.iter().enumerate() {
+            let owner: &AnyObject = &self.view;
+            unsafe { self.view.addToolTipRect_owner_userData(*r, owner, i as *mut std::ffi::c_void) };
+        }
+        *self.view.ivars().tips.borrow_mut() = rects;
+    }
+
     pub fn discard_marked_text(&self) {
         self.view.ivars().marked.borrow_mut().clear();
         if let Some(ctx) = self.view.inputContext() {
@@ -601,7 +624,9 @@ pub fn run_alert(title: &str, body: &str, buttons: &[String]) -> i64 {
     let alert = NSAlert::new(mtm());
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(body));
-    for b in buttons {
+    // AppKit's own default button is "OK"; ours is lowercase like the rest.
+    let default = ["ok".to_string()];
+    for b in if buttons.is_empty() { &default[..] } else { buttons } {
         alert.addButtonWithTitle(&NSString::from_str(b));
     }
     let r = alert.runModal();
@@ -619,6 +644,8 @@ pub struct ViewIvars {
     /// insertText / setMarkedText happened during the current keyDown.
     ime_acted: Cell<bool>,
     redelivering: Cell<bool>,
+    /// Tooltip rects (points) and texts, as last registered with AppKit.
+    tips: RefCell<Vec<(NSRect, String)>>,
 }
 
 define_class!(
@@ -746,6 +773,14 @@ define_class!(
             with_app(|a| a.scroll(&wid, x, y, dy, precise));
         }
 
+        // Native tooltips: AppKit asks for the text of tip number `tag`.
+        #[unsafe(method_id(view:stringForToolTip:point:userData:))]
+        fn tooltip_text(&self, _view: &NSView, _tag: isize, _point: NSPoint, data: *mut std::ffi::c_void) -> Retained<NSString> {
+            let i = data as usize;
+            let text = self.ivars().tips.borrow().get(i).map(|t| t.1.clone()).unwrap_or_default();
+            NSString::from_str(&text)
+        }
+
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn backing_changed(&self) {
             let wid = self.wid();
@@ -850,7 +885,7 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            let pb = unsafe { info.draggingPasteboard() };
+            let pb = info.draggingPasteboard();
             let items = crate::platform::pasteboard_items(&pb);
             let wid = self.wid();
             let text = unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|t| t.to_string());
@@ -876,6 +911,7 @@ impl TermView {
             last_event: RefCell::new(None),
             ime_acted: Cell::new(false),
             redelivering: Cell::new(false),
+            tips: RefCell::new(Vec::new()),
         });
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
     }
@@ -915,10 +951,21 @@ impl TermView {
         let mods = mods_of(event.modifierFlags());
         let clicks = if action == MouseAction::Press { event.clickCount() } else { 0 };
         if action == MouseAction::Press {
-            with_app(|a| {
+            // A close / quit question's buttons take the click; anywhere
+            // else it answers keep and goes on as usual.
+            let taken = with_app(|a| {
                 a.chord_input();
-                a.close_cancel();
+                if btn == MouseButton::Left {
+                    a.confirm_click(&wid, x, y)
+                } else {
+                    a.close_cancel();
+                    false
+                }
             });
+            if taken == Some(true) {
+                quit_if_requested();
+                return;
+            }
         }
         let screen = NSEvent::mouseLocation();
         let view = self.retain();
@@ -1054,6 +1101,14 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
             a.new_tab(wid, None, None, None);
             return;
         }
+        if inside(hits.magic, x, y) {
+            a.open_magic(wid);
+            return;
+        }
+        if inside(hits.settings, x, y) {
+            a.open_settings(wid);
+            return;
+        }
         // Empty bar: move the window; double click zooms.
         if clicks == 2 {
             // System Settings → Desktop & Dock → "Double-click a window's title bar to".
@@ -1098,6 +1153,7 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
             a.windows[wi].edge_hover = over;
             a.windows[wi].dirty = true;
             if over {
+                #[allow(deprecated)]
                 NSCursor::resizeLeftRightCursor().set();
             } else {
                 NSCursor::arrowCursor().set();
@@ -1409,21 +1465,6 @@ define_class!(
             });
         }
 
-        // Checkmarks for settings in the menus.
-        #[unsafe(method(validateMenuItem:))]
-        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            let name = item.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
-            let on = match name.as_deref() {
-                Some("command_to_black_magic") => with_app(|a| a.cmd_chord_on),
-                Some("option_to_agent") => with_app(|a| a.opt_chord_on),
-                _ => None,
-            };
-            if let Some(on) = on {
-                item.setState(if on { 1 } else { 0 });
-            }
-            true
-        }
-
         #[unsafe(method(pluginCommand:))]
         fn plugin_command(&self, sender: &NSMenuItem) {
             let handler = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default();
@@ -1527,72 +1568,71 @@ fn build_menu(d: &AppDelegate) {
     let (app_item, _) = submenu(
         "zenteru",
         vec![
-            item(&format!("About {names}"), Some(sel!(orderFrontStandardAboutPanel:)), "", cmd, d, None),
+            item(&format!("about {names}"), Some(sel!(orderFrontStandardAboutPanel:)), "", cmd, d, None),
             sep(),
-            item("Hide zenteru", Some(sel!(hide:)), "h", cmd, d, None),
-            item("Hide Others", Some(sel!(hideOtherApplications:)), "h", NSEventModifierFlags::Command | NSEventModifierFlags::Option, d, None),
+            b("settings…", ",", cmd, "settings"),
             sep(),
-            item("Quit zenteru", Some(sel!(terminate:)), "q", cmd, d, None),
+            item("hide zenteru", Some(sel!(hide:)), "h", cmd, d, None),
+            item("hide others", Some(sel!(hideOtherApplications:)), "h", NSEventModifierFlags::Command | NSEventModifierFlags::Option, d, None),
+            sep(),
+            item("quit zenteru", Some(sel!(terminate:)), "q", cmd, d, None),
         ],
     );
     main.addItem(&app_item);
     let (shell, _) = submenu(
-        "Shell",
+        "shell",
         vec![
-            b("New Tab", "t", cmd, "new_tab"),
-            b("New Window", "n", cmd, "new_window"),
+            b("new tab", "t", cmd, "new_tab"),
+            b("new window", "n", cmd, "new_window"),
             sep(),
-            b("Close Tab", "w", cmd, "close_tab"),
+            b("close tab", "w", cmd, "close_tab"),
         ],
     );
     main.addItem(&shell);
     let (edit, _) = submenu(
-        "Edit",
+        "edit",
         vec![
-            b("Cut", "x", cmd, "cut"),
-            b("Copy", "c", cmd, "copy"),
-            b("Paste", "v", cmd, "paste"),
-            b("Select All", "a", cmd, "select_all"),
+            b("cut", "x", cmd, "cut"),
+            b("copy", "c", cmd, "copy"),
+            b("paste", "v", cmd, "paste"),
+            b("select all", "a", cmd, "select_all"),
             sep(),
-            b("Clear Scrollback", "k", cmd, "clear"),
+            b("clear scrollback", "k", cmd, "clear"),
         ],
     );
     main.addItem(&edit);
     let (view, _) = submenu(
-        "View",
+        "view",
         vec![
-            b("Bigger", "+", cmd, "bigger"),
-            b("Bigger", "=", cmd, "bigger"),
-            b("Smaller", "-", cmd, "smaller"),
-            b("Actual Size", "0", cmd, "reset_font"),
+            b("bigger", "+", cmd, "bigger"),
+            b("bigger", "=", cmd, "bigger"),
+            b("smaller", "-", cmd, "smaller"),
+            b("actual size", "0", cmd, "reset_font"),
             sep(),
-            b("Re-render Window", "r", cmd, "rerender"),
+            b("re-render window", "r", cmd, "rerender"),
             sep(),
-            b("Focus Side Panel", "`", NSEventModifierFlags::Control, "focus_panel"),
-            b("Line Numbers (ゼロ / codes)", "l", NSEventModifierFlags::Command | NSEventModifierFlags::Shift, "toggle_gutter"),
-            b("⌘ + ⌘, ⌥ + ⌘ and ⌥ + ⌥ Open Black Magic", "", NSEventModifierFlags::empty(), "command_to_black_magic"),
-            b("Left ⌥ + Right ⌥ Opens Agentic Helper (If Any)", "", NSEventModifierFlags::empty(), "option_to_agent"),
-            item("Enter Full Screen", Some(sel!(toggleFullScreen:)), "f", NSEventModifierFlags::Command | NSEventModifierFlags::Control, d, None),
+            b("focus side panel", "`", NSEventModifierFlags::Control, "focus_panel"),
+            item("enter full screen", Some(sel!(toggleFullScreen:)), "f", NSEventModifierFlags::Command | NSEventModifierFlags::Control, d, None),
         ],
     );
     main.addItem(&view);
     let mut win_items = vec![
-        item("Minimize", Some(sel!(performMiniaturize:)), "m", cmd, d, None),
+        item("minimize", Some(sel!(performMiniaturize:)), "m", cmd, d, None),
         sep(),
-        b("Next Tab", "]", cs, "next_tab"),
-        b("Previous Tab", "[", cs, "prev_tab"),
-        b("Next Tab", "]", cmd, "next_tab"),
-        b("Previous Tab", "[", cmd, "prev_tab"),
-        b("Next Tab", "\t", NSEventModifierFlags::Control, "next_tab"),
-        b("Previous Tab", "\t", NSEventModifierFlags::Control | NSEventModifierFlags::Shift, "prev_tab"),
+        b("next tab", "]", cs, "next_tab"),
+        b("previous tab", "[", cs, "prev_tab"),
+        b("next tab", "]", cmd, "next_tab"),
+        b("previous tab", "[", cmd, "prev_tab"),
+        b("next tab", "\t", NSEventModifierFlags::Control, "next_tab"),
+        b("previous tab", "\t", NSEventModifierFlags::Control | NSEventModifierFlags::Shift, "prev_tab"),
         sep(),
     ];
     for i in 1..=9 {
-        win_items.push(b(&format!("Tab {i}"), &i.to_string(), cmd, &format!("tab_{i}")));
+        win_items.push(b(&format!("tab {i}"), &i.to_string(), cmd, &format!("tab_{i}")));
     }
-    let (window, wmenu) = submenu("Window", win_items);
+    let (window, wmenu) = submenu("window", win_items);
     main.addItem(&window);
-    let (plugins, pmenu) = submenu("Plugins", vec![b("Command Palette…", "p", cs, "palette"), sep()]);
+    let (plugins, pmenu) = submenu("plugins", vec![b("black magic…", "p", cs, "palette"), sep()]);
     main.addItem(&plugins);
     PLUGIN_MENU.with(|m| *m.borrow_mut() = Some(pmenu));
     let app = NSApplication::sharedApplication(mtm);

@@ -145,8 +145,8 @@ class FileHolderPluginTests(ServerTestCase):
     async def test_registration(self) -> None:
         regs = self.server.registrations
         self.assertEqual(regs["fileholder.drop"]["kind"], "drop_handler")
-        self.assertEqual(regs["fileholder.list"]["title"], "File holder: list held files")
-        self.assertEqual(regs["fileholder.clear"]["title"], "File holder: clear")
+        self.assertEqual(regs["fileholder.list"]["title"], "file holder: list held files")
+        self.assertEqual(regs["fileholder.clear"]["title"], "file holder: clear")
         root = self.plugin.holder.root
         self.assertEqual(root, os.path.realpath(os.path.join(self.server.transient_dir, "fileholder")))
 
@@ -171,7 +171,7 @@ class FileHolderPluginTests(ServerTestCase):
         self.assertIn("1 held file(s)", self.server.panel_texts("p1")[0])
         await self.server.invoke("fileholder.clear", {"session_id": "s1", "window_id": "w1", "tab_id": "t1"})
         await self.until(lambda: self.server.notifications)
-        self.assertEqual(self.server.notifications[0]["body"], "Removed 1 held file(s).")
+        self.assertEqual(self.server.notifications[0]["body"], "removed 1 held file(s).")
         self.assertEqual(os.listdir(self.plugin.holder.root), [])
 
     async def test_main_cleans_up_on_exit(self) -> None:

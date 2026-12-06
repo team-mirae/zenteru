@@ -15,7 +15,7 @@ import inspect
 import json
 import os
 import sys
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 Handler = Callable[[dict], Any]  # sync or async; receives rpc.invoke `args`
 EventCallback = Callable[[dict], Any]

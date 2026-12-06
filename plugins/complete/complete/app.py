@@ -27,11 +27,11 @@ class CompletePlugin:
     async def start(self) -> None:
         for name, (_cls, title) in PROVIDERS.items():
             await self.conn.register(f"complete.enable.{name}", "command", self._toggle(name, True),
-                                     title=f"Tab completion: Enable {title}")
+                                     title=f"tab completion: enable {title}")
             await self.conn.register(f"complete.disable.{name}", "command", self._toggle(name, False),
-                                     title=f"Tab completion: Disable {title}")
+                                     title=f"tab completion: disable {title}")
         await self.conn.register("complete.status", "command", self._status,
-                                 title="Tab completion: Status")
+                                 title="tab completion: status")
         for name in PROVIDERS:
             if cfgmod.provider_config(self.cfg, name).get("enabled"):
                 await self.enable(name, persist=False)
@@ -49,7 +49,7 @@ class CompletePlugin:
                                      **provider.registration())
         except ProtocolError as exc:
             provider.close()
-            await self._notify("Tab completion", f"Could not register {name}: {exc.message or exc.code}")
+            await self._notify("tab completion", f"could not register {name}: {exc.message or exc.code}")
             return None
         self.active[name] = provider
         if persist:
@@ -59,7 +59,7 @@ class CompletePlugin:
         if error and not pcfg.get("hint_shown"):
             pcfg["hint_shown"] = True
             self._persist()
-            await self._notify("JIS Korean completion: shell + history only", error)
+            await self._notify("jis korean completion: shell + history only", error)
         return provider
 
     async def disable(self, name: str, persist: bool = True) -> None:
@@ -97,16 +97,20 @@ class CompletePlugin:
         return handle
 
     def _toggle(self, name: str, on: bool):
-        async def run(_args: dict):
+        async def run(args: dict):
+            # zenteru's settings page shows the state itself: no notification.
+            quiet = isinstance(args, dict) and args.get("source") == "settings"
             if on:
                 p = await self.enable(name)
-                if p is not None:
-                    await self._notify("Tab completion", f"{PROVIDERS[name][1]} enabled"
+                if p is not None and not quiet:
+                    await self._notify("tab completion", f"{PROVIDERS[name][1]} enabled"
                                        + (" (engine missing: shell + history only)" if getattr(p, "error", None) else ""))
             else:
                 await self.disable(name)
-                await self._notify("Tab completion", f"{PROVIDERS[name][1]} disabled"
-                                   + ("" if self.active else ": Tab goes to the shell"))
+                if quiet:
+                    return None
+                await self._notify("tab completion", f"{PROVIDERS[name][1]} disabled"
+                                   + ("" if self.active else ": tab goes to the shell"))
             return None
         return run
 
@@ -123,8 +127,8 @@ class CompletePlugin:
                     extra += " [" + "; ".join(engine.notes) + "]"
             lines.append(f"{title}: {state}{extra}")
         if not self.active:
-            lines.append("Tab goes straight to the shell.")
-        await self._notify("Tab completion", "\n".join(lines))
+            lines.append("tab goes straight to the shell.")
+        await self._notify("tab completion", "\n".join(lines))
         return None
 
     async def _notify(self, title: str, body: str) -> None:

@@ -23,17 +23,20 @@ Contents:
 | | What zenteru does | What your helper gets |
 |---|---|---|
 | **Black Magic line**: `@why did -3 fail?` | A line that matches no command goes to the registered helper with the highest `priority`. | `text` = the line, `source: "black_magic"` |
-| **Left ⌥ + right ⌥**: both Option keys held together, then released with nothing else pressed | Opens a helper: the default set with `@option-to-agent set-helper NAME` if it's running, else the one used most recently, else the one with the highest `priority`. With no helper running (or `@option-to-agent off`) it opens Black Magic. With a side panel focused it returns focus to the terminal instead. | `text` = `""`, `source: "open"`: show your UI, ask nothing |
+| **Left ⌥ + right ⌥**: both Option keys held together, then released with nothing else pressed | Opens a helper: the one chosen in settings → helper (or with `@option-to-agent set-helper NAME`) if it's running, else the one used most recently, else the one with the highest `priority`. With no helper running it opens Black Magic; settings → ⌥ + ⌥ opens → `black magic` (`@option-to-agent off`) or `nothing` change what it does. With a side panel focused it returns focus to the terminal instead. | `text` = `""`, `source: "open"`: show your UI, ask nothing |
 | **Your own commands**: `@yourname …`, a keybinding, the Plugins menu | Whatever you register with `Command`. | a `CommandInvocation` |
 
 A helper's **name** is the name its connection says hello with. That's the
 plugin's directory name (or `ZENTERU_PLUGIN_NAME`), so a helper in
-`plugins/tinyhelper/` is `tinyhelper`, and users pick it with
+`plugins/tinyhelper/` is `tinyhelper`, and users pick it in settings →
+helper (`last used | tinyhelper | …`) or with
 `@option-to-agent set-helper tinyhelper`. The helper's handler and `title`
 are accepted too.
 
-`@option-to-agent on|off|toggle` turns the ⌥ chord on and off (it's on by
-default). `set-helper` with no name clears the default. Black Magic lines
+Settings → ⌥ + ⌥ opens chooses `agentic helper` (the default), `black
+magic` or `nothing`; `@option-to-agent on` and `off` pick the first two
+(it takes on or off, nothing else). `set-helper` with no name clears the
+default. Black Magic lines
 always go by `priority`: with several helpers installed, the highest number
 takes them.
 
@@ -238,7 +241,7 @@ and restart zenteru (plugins start at launch). Then:
 | Scrollback | `await session.async_get_line_info()` (`first_visible_line`, `rows`), then `async_get_contents(first, n)` |
 | Is the shell at a prompt? | `await session.async_get_prompt()`: `state` is `EDITING`, `RUNNING`, `FINISHED` or `UNKNOWN` (no shell integration), plus `command`, `exit_status`, `cwd` |
 | Foreground program | `await session.async_get_variable("jobName")`, `session.alt_screen` (full-screen programs: vim, less, top…) |
-| A line the user cites | `@why did -3 fail?` or `… line K4Q`: `session.resolve_line` with `ゼロ`/`0`, `-N`, a 3-character code or a line UUID (`await conn.async_call("session.resolve_line", {"session_id": sid, "ref": "-3"})`). Each line also has `rel`, `code` and `landed_ms` (see [PROTOCOL.md](PROTOCOL.md#line-references-the-shell-mode-gutter)). |
+| A line the user cites | `@why did -3 fail?`: `session.resolve_line` with `0`, `-N` or a line UUID (`await session.async_resolve_line("-3")`). Each line also has `rel`, `id` and `landed_ms` (see [PROTOCOL.md](PROTOCOL.md#line-references)). |
 | Watch output | `zenteru.ScreenStreamer(conn, sid)` or `PromptMonitor(conn, sid, modes=[...COMMAND_END])` to wait for a command to finish |
 | Password prompts | `session.password_mode`, `PasswordModeMonitor`, and `line.password` on screen lines |
 

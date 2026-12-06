@@ -6,6 +6,10 @@
 //! (simplified). Anything else falls back to `JA`. Non-JA is best effort.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Set at run time (zenteru's settings page); 0 = not set.
+static CHOSEN: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SinoDisplay {
@@ -23,14 +27,40 @@ impl SinoDisplay {
         }
     }
 
-    /// From `SINO_DISPLAY`, read once.
+    /// The one chosen with `set`, else `SINO_DISPLAY` (read once).
     pub fn current() -> Self {
+        match CHOSEN.load(Ordering::Relaxed) {
+            1 => return Self::Ja,
+            2 => return Self::Ko,
+            3 => return Self::Sg,
+            _ => {}
+        }
         static V: OnceLock<SinoDisplay> = OnceLock::new();
         *V.get_or_init(|| {
             std::env::var("SINO_DISPLAY")
                 .map(|v| Self::parse(&v))
                 .unwrap_or(Self::Ja)
         })
+    }
+
+    /// Choose it for the rest of the process (over `SINO_DISPLAY`).
+    pub fn set(v: Self) {
+        CHOSEN.store(
+            match v {
+                Self::Ja => 1,
+                Self::Ko => 2,
+                Self::Sg => 3,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::Sg => "sg",
+        }
     }
 
     /// BCP 47 tag, for asking the system font cascade for regional glyphs.

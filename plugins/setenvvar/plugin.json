@@ -1,6 +1,6 @@
 {
   "name": "setenvvar",
-  "title": "Session env vars",
+  "title": "session env vars",
   "entry": "main.py",
   "autostart": true
 }

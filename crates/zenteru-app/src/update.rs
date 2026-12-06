@@ -23,7 +23,7 @@ pub fn run(args: &[String]) -> i32 {
             "--force" | "-f" => force = true,
             "--help" | "-h" => {
                 println!(
-                    "USAGE:\n  zenteru update            install the latest release over this copy\n  zenteru update VERSION    install that release, e.g. v0.1.28\n  zenteru update --force    reinstall even when already up to date\n\nZENTERU_APP_DIR and ZENTERU_BIN_DIR are passed on to the installer\n({INSTALLER})."
+                    "usage:\n  zenteru update            install the latest release over this copy\n  zenteru update VERSION    install that release, e.g. v0.1.28\n  zenteru update --force    reinstall even when already up to date\n\nZENTERU_APP_DIR and ZENTERU_BIN_DIR are passed on to the installer\n({INSTALLER})."
                 );
                 return 0;
             }
@@ -58,7 +58,7 @@ fn update(wanted: Option<String>, force: bool) -> Result<(), String> {
         Some(v) => {
             let url = format!("https://github.com/{REPO}/releases/tag/{v}");
             curl(&["--head", "-o", "/dev/null", &url], "looking up the release").map_err(|e| match e.http {
-                Some(404) => format!("there is no release called {v}. The releases are listed at https://github.com/{REPO}/releases"),
+                Some(404) => format!("there is no release called {v}. the releases are listed at https://github.com/{REPO}/releases"),
                 _ => e.message,
             })?;
             v
@@ -85,7 +85,7 @@ fn update(wanted: Option<String>, force: bool) -> Result<(), String> {
     let script = curl(&["-L", INSTALLER], "downloading the installer").map_err(|e| e.message)?;
     if !looks_like_installer(&script) {
         return Err(format!(
-            "what came back from {INSTALLER} isn't the installer. A sign-in page (hotel or café Wi-Fi) or a proxy may have replaced it; open that address in a browser to check."
+            "what came back from {INSTALLER} isn't the installer. a sign-in page (hotel or café wi-fi) or a proxy may have replaced it; open that address in a browser to check."
         ));
     }
 
@@ -133,7 +133,7 @@ fn check_writable(dir: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(e) => Err(format!(
-            "can't write to {} ({e}), the folder zenteru.app is installed in. Fix the folder's permissions, or install somewhere else with ZENTERU_APP_DIR=~/Applications zenteru update.",
+            "can't write to {} ({e}), the folder zenteru.app is installed in. fix the folder's permissions, or install somewhere else with ZENTERU_APP_DIR=~/Applications zenteru update.",
             dir.display()
         )),
     }
@@ -155,7 +155,7 @@ fn curl(args: &[&str], doing: &str) -> Result<String, CurlError> {
         .output()
         .map_err(|e| CurlError {
             message: if e.kind() == std::io::ErrorKind::NotFound {
-                "curl was not found on your PATH. macOS ships it as /usr/bin/curl: check that /usr/bin is on PATH (echo $PATH), or install curl.".to_string()
+                "curl was not found on your PATH. macos ships it as /usr/bin/curl: check that /usr/bin is on PATH (echo $PATH), or install curl.".to_string()
             } else {
                 format!("couldn't run curl: {e}")
             },
@@ -179,18 +179,18 @@ fn http_status(stderr: &str) -> Option<u32> {
 fn curl_failure(code: Option<i32>, http: Option<u32>, stderr: &str, doing: &str) -> String {
     // The HTTP status first: curl's exit status for one varies (22, 56).
     let why = match (http, code) {
-        (Some(403 | 429), _) => "GitHub refused the request (rate limit or blocked address). Wait a few minutes and try again.".to_string(),
-        (Some(404), _) => "GitHub says that address doesn't exist.".to_string(),
-        (Some(s), _) if s >= 500 => format!("GitHub is having trouble (HTTP {s}). Try again later; https://www.githubstatus.com shows its state."),
-        (Some(s), _) => format!("GitHub answered with HTTP {s}."),
-        (_, Some(5)) => "your proxy's name couldn't be resolved. Check the https_proxy / HTTPS_PROXY / ALL_PROXY variables.".to_string(),
-        (_, Some(6)) => "github.com couldn't be found (DNS). You're probably offline: check Wi-Fi or the VPN and try again.".to_string(),
-        (_, Some(7)) => "the connection to GitHub was refused or blocked. Check your network, firewall or proxy.".to_string(),
-        (_, Some(28)) => "GitHub didn't answer in time. The connection is very slow or blocked; try again in a moment.".to_string(),
+        (Some(403 | 429), _) => "github refused the request (rate limit or blocked address). wait a few minutes and try again.".to_string(),
+        (Some(404), _) => "github says that address doesn't exist.".to_string(),
+        (Some(s), _) if s >= 500 => format!("github is having trouble (http {s}). try again later; https://www.githubstatus.com shows its state."),
+        (Some(s), _) => format!("github answered with http {s}."),
+        (_, Some(5)) => "your proxy's name couldn't be resolved. check the https_proxy / HTTPS_PROXY / ALL_PROXY variables.".to_string(),
+        (_, Some(6)) => "github.com couldn't be found (dns). you're probably offline: check wi-fi or the vpn and try again.".to_string(),
+        (_, Some(7)) => "the connection to github was refused or blocked. check your network, firewall or proxy.".to_string(),
+        (_, Some(28)) => "github didn't answer in time. the connection is very slow or blocked; try again in a moment.".to_string(),
         (_, Some(35 | 51 | 58 | 59 | 60 | 77 | 83 | 90 | 91)) => {
-            "a secure (TLS) connection to GitHub couldn't be set up. Something between you and GitHub is intercepting HTTPS (a corporate proxy, a sign-in page on public Wi-Fi), or this Mac's clock is wrong.".to_string()
+            "a secure (tls) connection to github couldn't be set up. something between you and github is intercepting https (a corporate proxy, a sign-in page on public wi-fi), or this mac's clock is wrong.".to_string()
         }
-        (_, Some(18 | 52 | 55 | 56 | 92)) => "the connection dropped part-way. Try again.".to_string(),
+        (_, Some(18 | 52 | 55 | 56 | 92)) => "the connection dropped part-way. try again.".to_string(),
         (_, Some(23)) => "curl couldn't write what it downloaded (is the disk full?).".to_string(),
         (_, Some(c)) => format!("curl stopped with exit status {c}."),
         (_, None) => "curl was interrupted.".to_string(),
@@ -247,7 +247,7 @@ mod tests {
         let m = curl_failure(Some(6), None, "curl: (6) Could not resolve host: github.com", "looking up the latest release");
         assert!(m.starts_with("failed while looking up the latest release: "));
         assert!(m.contains("offline") && m.ends_with("curl: (6) Could not resolve host: github.com"));
-        assert!(curl_failure(Some(60), None, "", "x").contains("intercepting HTTPS"));
+        assert!(curl_failure(Some(60), None, "", "x").contains("intercepting https"));
         assert!(curl_failure(Some(28), None, "", "x").contains("didn't answer in time"));
         assert!(curl_failure(Some(7), None, "", "x").contains("refused or blocked"));
         let e = "curl: (22) The requested URL returned error: 429";

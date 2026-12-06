@@ -161,13 +161,6 @@ impl Pty {
         (p > 0).then_some(p)
     }
 
-    /// Exit status if the child has exited.
-    pub fn try_wait(&self) -> Option<i32> {
-        let mut st: c_int = 0;
-        let r = unsafe { waitpid(self.pid, &mut st, WNOHANG) };
-        (r == self.pid).then_some(st)
-    }
-
     pub fn hangup(&self) {
         unsafe {
             kill(self.pid, SIGHUP);

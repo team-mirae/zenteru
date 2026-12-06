@@ -1,9 +1,15 @@
 //! Notices: feedback shown next to its cause, a row just above the status
 //! bar of the tab (or window) it is about. A notice stays until its × is
 //! clicked or, in a shell with zenteru's integration, until the next
-//! prompt after a command ran there. Nothing fades out on a timer.
+//! prompt after a command ran there. Only plain confirmations of something
+//! the user just did (`opened …`) also fade out on their own, after `FADE`.
+
+use std::time::{Duration, Instant};
 
 use zenteru_term::term::PromptPhase;
+
+/// How long a fading notice stays.
+pub const FADE: Duration = Duration::from_secs(4);
 
 /// A button on a notice besides ×.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +48,8 @@ pub struct Notice {
     pub tab: Option<String>,
     /// A command ran in the tab since: the next prompt dismisses it.
     ran: bool,
+    /// Goes away on its own at this time.
+    until: Option<Instant>,
 }
 
 /// At most this many per tab; older ones give way.
@@ -56,16 +64,38 @@ pub struct Board {
 impl Board {
     /// Add a notice; the same text for the same place replaces the old one.
     pub fn push(&mut self, window: &str, tab: Option<&str>, text: &str, error: bool, action: Option<NoticeAction>) -> u64 {
+        self.push_until(window, tab, text, error, action, None)
+    }
+
+    /// Add a notice that goes away on its own after `FADE`.
+    pub fn push_fading(&mut self, window: &str, tab: Option<&str>, text: &str) -> u64 {
+        self.push_until(window, tab, text, false, None, Some(Instant::now() + FADE))
+    }
+
+    fn push_until(&mut self, window: &str, tab: Option<&str>, text: &str, error: bool, action: Option<NoticeAction>, until: Option<Instant>) -> u64 {
         self.notices.retain(|n| !(n.window == window && n.tab.as_deref() == tab && n.text == text));
         self.next += 1;
         let id = self.next;
-        self.notices.push(Notice { id, text: text.to_string(), error, action, window: window.to_string(), tab: tab.map(String::from), ran: false });
+        self.notices.push(Notice { id, text: text.to_string(), error, action, window: window.to_string(), tab: tab.map(String::from), ran: false, until });
         let same = |n: &Notice| n.window == window && n.tab.as_deref() == tab;
         while self.notices.iter().filter(|n| same(n)).count() > MAX_PER_TAB {
             let i = self.notices.iter().position(same).unwrap();
             self.notices.remove(i);
         }
         id
+    }
+
+    /// Drop the notices whose time is up at `now`; the windows they were in.
+    pub fn expire(&mut self, now: Instant) -> Vec<String> {
+        let mut gone = Vec::new();
+        self.notices.retain(|n| {
+            let keep = n.until.is_none_or(|t| t > now);
+            if !keep && !gone.contains(&n.window) {
+                gone.push(n.window.clone());
+            }
+            keep
+        });
+        gone
     }
 
     pub fn dismiss(&mut self, id: u64) -> Option<Notice> {
@@ -169,6 +199,18 @@ mod tests {
         assert_eq!(b.notices[0].window, "w2");
         b.forget_tab("t1");
         assert!(b.notices.is_empty());
+    }
+
+    #[test]
+    fn fading_notices_expire() {
+        let mut b = Board::default();
+        b.push_fading("w1", Some("t1"), "opened x");
+        b.push("w2", Some("t2"), "stays", false, None);
+        let now = Instant::now();
+        assert!(b.expire(now).is_empty());
+        assert_eq!(b.expire(now + FADE + Duration::from_millis(1)), ["w1"]);
+        assert_eq!(b.notices.len(), 1);
+        assert_eq!(b.notices[0].text, "stays");
     }
 
     #[test]

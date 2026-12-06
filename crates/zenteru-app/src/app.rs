@@ -445,6 +445,8 @@ pub struct JobDone {
     pub tab: Option<String>,
     pub result: Result<String, String>,
     pub retry: Option<crate::notices::NoticeAction>,
+    /// On success, the notice fades out on its own (see `notices::FADE`).
+    pub fade: bool,
 }
 
 fn rand_u64() -> u64 {
@@ -921,12 +923,17 @@ impl App {
         }
         // Background job results → notices next to where they started.
         while let Ok(j) = self.jobs_rx.try_recv() {
-            let (msg, err, action) = match j.result {
-                Ok(m) => (m, false, None),
-                Err(e) => (e, true, j.retry),
+            match j.result {
+                Ok(m) if j.fade => self.notices.push_fading(&j.window, j.tab.as_deref(), &m),
+                Ok(m) => self.notices.push(&j.window, j.tab.as_deref(), &m, false, None),
+                Err(e) => self.notices.push(&j.window, j.tab.as_deref(), &e, true, j.retry),
             };
-            self.notices.push(&j.window, j.tab.as_deref(), &msg, err, action);
             if let Some(w) = self.win(&j.window) {
+                w.dirty = true;
+            }
+        }
+        for wid in self.notices.expire(Instant::now()) {
+            if let Some(w) = self.win(&wid) {
                 w.dirty = true;
             }
         }
@@ -1683,7 +1690,7 @@ impl App {
         std::thread::spawn(move || {
             let result = crate::music::run(&line);
             let retry = result.as_ref().err().filter(|e| !crate::music::is_usage(e)).map(|_| crate::notices::NoticeAction::RetryMusic(line.trim().to_string()));
-            let _ = tx.send(JobDone { window: wid, tab, result, retry });
+            let _ = tx.send(JobDone { window: wid, tab, result, retry, fade: false });
         });
     }
 
@@ -2433,7 +2440,7 @@ impl App {
                 Ok(o) => Err(format!("couldn't open {label}: {} · check that an app can open it (finder → get info → open with)", String::from_utf8_lossy(&o.stderr).trim())),
                 Err(e) => Err(format!("couldn't open {label}: {e}")),
             };
-            let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None });
+            let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None, fade: true });
         });
     }
 

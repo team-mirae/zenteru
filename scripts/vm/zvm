@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""zvm: test zenteru end to end in a disposable macOS VM (Tart).
+
+    zvm golden                 one-time: build the reusable base VM
+    zvm up [--fresh]           clone golden -> VM, boot headless, wait
+    zvm deploy                 build zenteru on the host, install it in the VM
+    zvm launch [-e K=V]        start zenteru in the VM's GUI session, wait for its API
+    zvm api METHOD [JSON]      call the plugin API (session_id defaults to the current one)
+    zvm type TEXT | key KEY    input through zenteru's debug hooks (--hid: real OS events)
+    zvm screen                 print the current session's visible text
+    zvm screenshot OUT.png     capture the VM's screen (or --window) to a host file
+    zvm down | destroy         stop | stop and delete the VM
+
+Run `zvm COMMAND -h` for options. The VM is named by --vm or $ZVM_NAME
+(default "zvm"). Quiet on success; errors go to stderr with a non-zero exit.
+See scripts/vm/README.md.
+"""
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+GUEST_PY = os.path.join(HERE, "guest.py")
+SETUP_SH = os.path.join(HERE, "golden-setup.sh")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "zvm")
+KEY = os.path.join(STATE, "id_ed25519")
+
+BASE_IMAGE = os.environ.get("ZVM_BASE", "ghcr.io/cirruslabs/macos-golden-gate-base:latest")
+GOLDEN = os.environ.get("ZVM_GOLDEN", "zenteru-golden")
+DEFAULT_VM = os.environ.get("ZVM_NAME", "zvm")
+APP_IN_VM = "/Applications/zenteru.app"
+GUEST_LOG = "/tmp/zenteru.log"  # zenteru's stdout+stderr inside the VM
+
+JSON_OUT = False
+
+
+class Fail(Exception):
+    pass
+
+
+def die(msg):
+    raise Fail(msg)
+
+
+def note(msg):
+    """Progress for long steps: stderr, so stdout stays machine-readable."""
+    if not JSON_OUT:
+        sys.stderr.write("zvm: %s\n" % msg)
+        sys.stderr.flush()
+
+
+def emit(obj, text=None):
+    """Result output: JSON with --json, else `text` (if any)."""
+    if JSON_OUT:
+        print(json.dumps(obj, ensure_ascii=False))
+    elif text:
+        print(text)
+
+
+def run(cmd, check=True, capture=True, timeout=None, input=None, **kw):
+    try:
+        r = subprocess.run(cmd, capture_output=capture, timeout=timeout, input=input, **kw)
+    except subprocess.TimeoutExpired:
+        die("timed out after %ss: %s" % (timeout, shlex.join(cmd)))
+    except FileNotFoundError:
+        die("not found: %s" % cmd[0])
+    if check and r.returncode != 0:
+        err = r.stderr.decode(errors="replace").strip() if capture and r.stderr else ""
+        out = r.stdout.decode(errors="replace").strip() if capture and r.stdout else ""
+        tail = "\n".join((err or out).splitlines()[-30:])
+        die("failed (exit %d): %s%s" % (r.returncode, shlex.join(cmd), ("\n" + tail) if tail else ""))
+    return r
+
+
+# ------------------------------------------------------------------ tart
+
+def need_tart():
+    if not shutil.which("tart"):
+        die("tart is not installed: brew install cirruslabs/cli/tart")
+
+
+def vms():
+    r = run(["tart", "list", "--format", "json"])
+    return {v["Name"]: v for v in json.loads(r.stdout or b"[]")}
+
+
+def vm_state(name):
+    v = vms().get(name)
+    return None if v is None else ("running" if v.get("Running") or v.get("State") == "running" else v.get("State", "stopped"))
+
+
+def texec(name, argv, stdin=None, timeout=120, check=True, capture=True):
+    """Run argv inside the VM via the Tart Guest Agent (no ssh/keys needed)."""
+    cmd = ["tart", "exec"] + (["-i"] if stdin is not None else []) + [name] + list(argv)
+    return run(cmd, input=stdin, timeout=timeout, check=check, capture=capture)
+
+
+def tsh(name, script, timeout=120, check=True):
+    return texec(name, ["/bin/sh", "-c", script], timeout=timeout, check=check)
+
+
+def guest(name, args, timeout=120, check=True):
+    """Run scripts/vm/guest.py inside the VM (piped in fresh each time)."""
+    with open(GUEST_PY, "rb") as f:
+        src = f.read()
+    return texec(name, ["python3", "-", *args], stdin=src, timeout=timeout, check=check)
+
+
+def boot(name, log_name):
+    """Start `tart run` detached and return its Popen. Note: never call
+    `tart list` while a VM is starting: with tart 2.41 that kills the boot
+    ("Internal Virtualization error"). Poll with `tart exec` instead."""
+    os.makedirs(STATE, exist_ok=True)
+    log = open(os.path.join(STATE, log_name), "ab")
+    return subprocess.Popen(["tart", "run", "--no-graphics", "--no-audio", "--no-clipboard", name],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+
+def wait_ready(name, proc=None, timeout=240):
+    """Wait for the guest agent, then for the auto-login GUI session."""
+    end = time.time() + timeout
+    time.sleep(2)
+    while time.time() < end:
+        if proc is not None and proc.poll() is not None:
+            die("VM %s failed to start; see %s. macOS runs at most 2 macOS VMs at once (tart list)"
+                % (name, os.path.join(STATE, name + ".log")))
+        try:
+            r = subprocess.run(["tart", "exec", name, "/bin/sh", "-c", "pgrep -qx Dock && pgrep -qx Finder"],
+                               capture_output=True, timeout=10)
+            if r.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1)
+    die("VM %s did not reach the desktop within %ss" % (name, timeout))
+
+
+def ip_of(name):
+    r = run(["tart", "ip", "--wait", "60", name], check=False)
+    return r.stdout.decode().strip() if r.returncode == 0 else None
+
+
+def ensure_key():
+    if not os.path.exists(KEY):
+        os.makedirs(STATE, exist_ok=True)
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "zvm", "-f", KEY])
+    with open(KEY + ".pub") as f:
+        return f.read().strip()
+
+
+def require_running(name):
+    st = vm_state(name)
+    if st is None:
+        die("no VM named %s (zvm up --vm %s)" % (name, name))
+    if st != "running":
+        die("VM %s is %s (zvm up --vm %s)" % (name, st, name))
+
+
+# ------------------------------------------------------------- commands
+
+def cmd_golden(a):
+    need_tart()
+    t0 = time.time()
+    have = vms()
+    if a.name in have and not a.force:
+        emit({"golden": a.name, "built": False}, None)
+        note("%s already exists (use --force to rebuild)" % a.name)
+        return
+    if a.base not in have:
+        note("pulling %s (large, first time only)..." % a.base)
+        run(["tart", "pull", a.base], capture=False, stdout=subprocess.DEVNULL)
+    tmp = a.name + "-build"
+    if tmp in have:
+        run(["tart", "stop", tmp], check=False)
+        run(["tart", "delete", tmp])
+    run(["tart", "clone", a.base, tmp])
+    run(["tart", "set", tmp, "--cpu", str(a.cpu), "--memory", str(a.memory), "--display", a.display])
+    note("booting %s..." % tmp)
+    proc = boot(tmp, tmp + ".log")
+    wait_ready(tmp, proc)
+    note("configuring...")
+    with open(SETUP_SH, "rb") as f:
+        r = texec(tmp, ["/bin/bash", "-s", "--", ensure_key()], stdin=f.read(), timeout=900)
+    py = r.stdout.decode().strip().splitlines()[-1:] or ["?"]
+    # First boot shows a persistent "App Background Activity" notification for
+    # the guest agent. Clicking it opens Login Items (marks it seen); close that.
+    time.sleep(3)
+    w, _h = (int(x) for x in a.display.split("x"))
+    guest(tmp, ["click", str(w - 190), "95"], check=False)
+    time.sleep(2)
+    tsh(tmp, 'killall "System Settings" 2>/dev/null; true', check=False)
+    note("rebooting to check a clean desktop and a prompt-free screenshot...")
+    try:
+        subprocess.run(["tart", "exec", tmp, "/bin/sh", "-c", "(sleep 1; sudo /sbin/shutdown -r now) >/dev/null 2>&1 &"],
+                       capture_output=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(15)
+    wait_ready(tmp, proc)
+    time.sleep(5)
+    guest(tmp, ["shot", "/tmp/zvm-golden-check.png"])
+    os.makedirs(STATE, exist_ok=True)
+    check_png = os.path.join(STATE, "golden-check.png")
+    with open(check_png, "wb") as f:
+        f.write(texec(tmp, ["cat", "/tmp/zvm-golden-check.png"]).stdout)
+    tsh(tmp, "rm -f /tmp/zvm-golden-check.png", check=False)
+    run(["tart", "stop", tmp], timeout=120)
+    if a.name in have:
+        run(["tart", "delete", a.name])
+    run(["tart", "rename", tmp, a.name])
+    secs = round(time.time() - t0)
+    emit({"golden": a.name, "built": True, "base": a.base, "python": py[0], "seconds": secs, "check_png": check_png},
+         None)
+    note("golden %s ready in %ss (%s); look at %s to confirm a clean desktop" % (a.name, secs, py[0], check_png))
+
+
+def cmd_up(a):
+    need_tart()
+    t0 = time.time()
+    if a.fresh and vm_state(a.vm) is not None:
+        cmd_destroy(a, quiet=True)
+    st = vm_state(a.vm)
+    if st is None:
+        if vm_state(a.golden) is None:
+            die("no golden image %s: run `zvm golden` first" % a.golden)
+        if vm_state(a.golden) == "running":
+            die("golden image %s is running; stop it (tart stop %s)" % (a.golden, a.golden))
+        run(["tart", "clone", a.golden, a.vm])
+        if a.display:
+            run(["tart", "set", a.vm, "--display", a.display])
+        st = "stopped"
+    proc = boot(a.vm, a.vm + ".log") if st != "running" else None
+    wait_ready(a.vm, proc)
+    ip = ip_of(a.vm)
+    emit({"vm": a.vm, "ip": ip, "seconds": round(time.time() - t0, 1)}, None)
+
+
+def bundle(out_dir):
+    """Build zenteru.app like scripts/bundle.sh, but into out_dir and ad hoc
+    signed (the VM has no Developer identity; dist/ is left alone)."""
+    run(["cargo", "build", "--release", "-p", "zenteru-app"], cwd=REPO, timeout=1800)
+    with open(os.path.join(REPO, "Cargo.toml")) as f:
+        version = next((l.split('"')[1] for l in f if l.startswith("version = ")), "0")
+    app = os.path.join(out_dir, "zenteru.app")
+    if os.path.isdir(app):
+        shutil.rmtree(app)
+    os.makedirs(os.path.join(app, "Contents/MacOS"))
+    os.makedirs(os.path.join(app, "Contents/Resources"))
+    shutil.copy2(os.path.join(REPO, "target/release/zenteru"), os.path.join(app, "Contents/MacOS/zenteru"))
+    with open(os.path.join(REPO, "resources/Info.plist")) as f:
+        plist = f.read().replace("__VERSION__", version)
+    with open(os.path.join(app, "Contents/Info.plist"), "w") as f:
+        f.write(plist)
+    icns = os.path.join(REPO, "resources/zenteru.icns")
+    if os.path.exists(icns):
+        shutil.copy2(icns, os.path.join(app, "Contents/Resources/"))
+        run(["/usr/libexec/PlistBuddy", "-c", "Add :CFBundleIconFile string zenteru", os.path.join(app, "Contents/Info.plist")])
+    for d in ("plugins", "python", "shell"):
+        run(["rsync", "-a", "--exclude", "__pycache__", "--exclude", "tests", "--exclude", "*.pyc",
+             os.path.join(REPO, d) + "/", os.path.join(app, "Contents/Resources", d) + "/"])
+    shutil.copy2(os.path.join(REPO, "LICENSE"), os.path.join(app, "Contents/Resources/"))
+    run(["codesign", "--force", "--deep", "--options", "runtime", "--timestamp=none", "--sign", "-", app])
+    return app, version
+
+
+def cmd_deploy(a):
+    need_tart()
+    require_running(a.vm)
+    t0 = time.time()
+    if a.app:
+        app = os.path.abspath(a.app.rstrip("/"))
+        if not os.path.isdir(app) or not app.endswith(".app"):
+            die("--app must be a .app bundle: %s" % a.app)
+        version = None
+    else:
+        note("building zenteru (cargo build --release)...")
+        app, version = bundle(os.path.join(REPO, "target", "zvm"))
+    tar = run(["tar", "-C", os.path.dirname(app), "-czf", "-", os.path.basename(app)],
+              env=dict(os.environ, COPYFILE_DISABLE="1")).stdout
+    # Quit a running copy (inside the VM only), swap the bundle in.
+    tsh(a.vm, "pkill -x zenteru; for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -qx zenteru || break; sleep 0.3; done; "
+              "pkill -9 -x zenteru; rm -rf %s %s.new && mkdir -p %s.new" % (APP_IN_VM, APP_IN_VM, APP_IN_VM), check=False)
+    texec(a.vm, ["tar", "-C", APP_IN_VM + ".new", "-xzf", "-"], stdin=tar, timeout=300)
+    tsh(a.vm, "mv %s.new/%s %s && rmdir %s.new && codesign --verify --strict %s"
+        % (APP_IN_VM, os.path.basename(app), APP_IN_VM, APP_IN_VM, APP_IN_VM))
+    emit({"vm": a.vm, "app": APP_IN_VM, "version": version, "bytes": len(tar), "seconds": round(time.time() - t0, 1)},
+         None)
+
+
+def cmd_launch(a):
+    need_tart()
+    require_running(a.vm)
+    t0 = time.time()
+    env = {}
+    if a.debug:
+        env["ZENTERU_DEBUG"] = "1"
+    if a.splash is not None:
+        env["ZENTERU_SPLASH"] = "1" if a.splash else "0"
+    for kv in a.env or []:
+        k, _, v = kv.partition("=")
+        env[k] = v
+    if tsh(a.vm, "test -d %s" % APP_IN_VM, check=False).returncode != 0:
+        die("zenteru is not installed in %s: zvm deploy" % a.vm)
+    envargs = " ".join("--env %s" % shlex.quote("%s=%s" % kv) for kv in env.items())
+    script = (
+        "pkill -x zenteru; for i in $(seq 1 20); do pgrep -qx zenteru || break; sleep 0.25; done; pkill -9 -x zenteru; "
+        ": > {log}; open -a {app} --stdout {log} --stderr {log} {env} {args}"
+    ).format(log=GUEST_LOG, app=APP_IN_VM, env=envargs, args=" ".join(shlex.quote(x) for x in a.args))
+    tsh(a.vm, script)
+    r = guest(a.vm, ["wait", str(a.timeout)], check=False, timeout=a.timeout + 30)
+    if r.returncode != 0:
+        log = tsh(a.vm, "tail -n 30 %s" % GUEST_LOG, check=False).stdout.decode(errors="replace").strip()
+        die("%s%s" % (r.stderr.decode(errors="replace").strip(), ("\n--- %s ---\n%s" % (GUEST_LOG, log)) if log else ""))
+    app = json.loads(r.stdout)
+    if a.settle:
+        time.sleep(a.settle)
+    emit({"vm": a.vm, "env": env, "app": app, "seconds": round(time.time() - t0, 1)}, None)
+
+
+def api_call(vm, method, params):
+    r = guest(vm, ["api", method, json.dumps(params, ensure_ascii=False)], check=False, timeout=90)
+    if r.returncode != 0:
+        die(r.stderr.decode(errors="replace").strip() or "api call failed")
+    return json.loads(r.stdout)
+
+
+def cmd_api(a):
+    require_running(a.vm)
+    try:
+        params = json.loads(a.params) if a.params else {}
+    except json.JSONDecodeError as e:
+        die("params are not JSON: %s" % e)
+    res = api_call(a.vm, a.method, params)
+    print(json.dumps(res, ensure_ascii=False, indent=None if JSON_OUT else 2))
+
+
+def cmd_type(a):
+    require_running(a.vm)
+    text = a.text.encode("latin-1", "backslashreplace").decode("unicode_escape") if a.escapes else a.text
+    if a.hid:
+        r = guest(a.vm, ["hid-type", text], check=False)
+        if r.returncode:
+            die(r.stderr.decode(errors="replace").strip())
+    elif a.send:
+        api_call(a.vm, "session.send_text", {"text": text})
+    else:
+        api_call(a.vm, "debug.type", {"text": text})
+    _settle(a)
+
+
+def cmd_key(a):
+    require_running(a.vm)
+    for k in a.keys:
+        mods, _, key = k.rpartition("+") if "+" in k[1:] else ("", "", k)
+        if a.hid:
+            r = guest(a.vm, ["hid-key", key, mods], check=False)
+            if r.returncode:
+                die(r.stderr.decode(errors="replace").strip())
+        else:
+            name = {"enter": "Enter", "return": "Enter", "esc": "Escape", "escape": "Escape", "backspace": "Backspace",
+                    "tab": "Tab", "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+                    "delete": "Delete"}.get(key.lower(), key)
+            api_call(a.vm, "debug.key", {"key": name, "mods": mods.replace("+", ",")})
+    _settle(a)
+
+
+def cmd_click(a):
+    require_running(a.vm)
+    r = guest(a.vm, ["click", str(a.x), str(a.y), "right" if a.right else "left", str(a.count)], check=False)
+    if r.returncode:
+        die(r.stderr.decode(errors="replace").strip())
+    _settle(a)
+
+
+def _settle(a):
+    if getattr(a, "settle", 0):
+        time.sleep(a.settle)
+
+
+def cmd_screen(a):
+    require_running(a.vm)
+    r = guest(a.vm, ["screen"] + ([a.session] if a.session else []), check=False)
+    if r.returncode:
+        die(r.stderr.decode(errors="replace").strip())
+    sys.stdout.write(r.stdout.decode(errors="replace"))
+
+
+def cmd_screenshot(a):
+    require_running(a.vm)
+    if a.delay:
+        time.sleep(a.delay)
+    tmp = "/tmp/zvm-shot-%d.png" % os.getpid()
+    args = ["shot", tmp] + (["--window"] if a.window else []) + (["--rect=" + a.rect] if a.rect else []) + \
+        (["--cursor"] if a.cursor else [])
+    r = guest(a.vm, args, check=False)
+    if r.returncode:
+        die(r.stderr.decode(errors="replace").strip())
+    data = texec(a.vm, ["/bin/sh", "-c", "cat %s && rm -f %s" % (tmp, tmp)]).stdout
+    if not data.startswith(b"\x89PNG"):
+        die("screenshot came back corrupt (%d bytes)" % len(data))
+    out = os.path.abspath(a.out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "wb") as f:
+        f.write(data)
+    w, h = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    emit({"path": out, "width": w, "height": h, "bytes": len(data)}, None)
+
+
+def cmd_exec(a):
+    require_running(a.vm)
+    argv = a.argv[1:] if a.argv and a.argv[0] == "--" else a.argv
+    if not argv:
+        die("exec: give a command")
+    if len(argv) == 1 and any(c in argv[0] for c in " |;&$<>*"):
+        argv = ["/bin/zsh", "-c", argv[0]]
+    cmd = ["tart", "exec"] + (["-i"] if not sys.stdin.isatty() else []) + (["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []) + [a.vm] + argv
+    sys.exit(subprocess.call(cmd))
+
+
+def cmd_ssh(a):
+    require_running(a.vm)
+    ensure_key()
+    ip = ip_of(a.vm)
+    if not ip:
+        die("no IP for %s" % a.vm)
+    cmd = ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o",
+           "LogLevel=ERROR", "admin@" + ip] + a.argv
+    os.execvp("ssh", cmd)
+
+
+def cmd_logs(a):
+    require_running(a.vm)
+    r = tsh(a.vm, "echo '--- %s'; tail -n %d %s 2>/dev/null; for f in ~/Library/Logs/zenteru/*; do "
+                  "[ -f \"$f\" ] && echo \"--- $f\" && tail -n %d \"$f\"; done; true" % (GUEST_LOG, a.n, GUEST_LOG, a.n))
+    sys.stdout.write(r.stdout.decode(errors="replace"))
+
+
+def cmd_status(a):
+    need_tart()
+    all_vms = vms()
+    names = [a.vm] if a.vm_given else [n for n in all_vms if n == a.golden or n == DEFAULT_VM or n.startswith("zvm")]
+    rows = []
+    for n in names:
+        v = all_vms.get(n)
+        st = None if v is None else ("running" if v.get("Running") else v.get("State"))
+        row = {"vm": n, "state": st}
+        if st == "running":
+            row["ip"] = ip_of(n)
+            row["zenteru"] = run(["tart", "exec", n, "pgrep", "-x", "zenteru"], check=False, timeout=15).returncode == 0
+        rows.append(row)
+    if JSON_OUT:
+        emit(rows)
+    else:
+        for r in rows:
+            print("\t".join(str(r.get(k, "")) for k in ("vm", "state", "ip", "zenteru")).rstrip())
+
+
+def cmd_down(a):
+    need_tart()
+    if vm_state(a.vm) == "running":
+        run(["tart", "stop", "--timeout", "20", a.vm], timeout=90)
+
+
+def cmd_destroy(a, quiet=False):
+    need_tart()
+    if a.vm == getattr(a, "golden", GOLDEN) and not getattr(a, "force", False):
+        die("refusing to destroy the golden image %s without --force" % a.vm)
+    st = vm_state(a.vm)
+    if st is None:
+        return
+    if st == "running":
+        run(["tart", "stop", "--timeout", "5", a.vm], timeout=60, check=False)
+    run(["tart", "delete", a.vm])
+
+
+# ------------------------------------------------------------------ CLI
+
+def main():
+    global JSON_OUT
+    p = argparse.ArgumentParser(prog="zvm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--vm", default=None, help="VM name (default $ZVM_NAME or %s)" % DEFAULT_VM)
+    p.add_argument("--golden", default=GOLDEN, help="golden image name (default %(default)s)")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    def add(name, fn, help, **kw):
+        sp = sub.add_parser(name, help=help, description=help, **kw)
+        sp.set_defaults(fn=fn)
+        return sp
+
+    g = add("golden", cmd_golden, "build the reusable base VM (once; --force to rebuild)")
+    g.add_argument("--base", default=BASE_IMAGE, help="OCI image to start from (default %(default)s)")
+    g.add_argument("--name", default=None, help="golden VM name (default --golden)")
+    g.add_argument("--force", action="store_true")
+    g.add_argument("--cpu", type=int, default=4)
+    g.add_argument("--memory", type=int, default=8192, help="MiB")
+    g.add_argument("--display", default="1280x800", help="WxH pixels (default %(default)s)")
+
+    u = add("up", cmd_up, "clone the golden image to the VM (if missing), boot it headless, wait for the desktop")
+    u.add_argument("--fresh", action="store_true", help="destroy an existing VM of that name first")
+    u.add_argument("--display", default=None, help="WxH for a new clone (default: the golden's)")
+
+    d = add("deploy", cmd_deploy, "build zenteru.app on the host (ad hoc signed) and install it in the VM")
+    d.add_argument("--app", help="install this prebuilt .app instead of building")
+
+    l = add("launch", cmd_launch, "(re)start zenteru in the VM's GUI session and wait for its API")
+    l.add_argument("-e", "--env", action="append", metavar="K=V", help="extra environment (repeatable)")
+    l.add_argument("--no-debug", dest="debug", action="store_false", help="don't set ZENTERU_DEBUG=1 (type/key need it)")
+    l.add_argument("--splash", dest="splash", action="store_true", default=None, help="ZENTERU_SPLASH=1")
+    l.add_argument("--no-splash", dest="splash", action="store_false", help="ZENTERU_SPLASH=0")
+    l.add_argument("--timeout", type=float, default=30)
+    l.add_argument("--settle", type=float, default=1.0, help="seconds to wait after the API answers (default 1)")
+    l.add_argument("args", nargs="*", help="files/folders to open (paths inside the VM)")
+
+    a = add("api", cmd_api, "call a plugin API method (docs/PROTOCOL.md); session.* get the current session_id if omitted")
+    a.add_argument("method")
+    a.add_argument("params", nargs="?", default="{}", help="JSON object (default {})")
+
+    t = add("type", cmd_type, "type text: zenteru's debug.type (needs launch with debug, the default)")
+    t.add_argument("text")
+    t.add_argument("--hid", action="store_true", help="post real OS key events (CGEvent) instead")
+    t.add_argument("--send", action="store_true", help="session.send_text: bytes straight to the pty")
+    t.add_argument("-E", "--escapes", action="store_true", help="interpret \\n, \\t, \\x1b ...")
+    t.add_argument("--settle", type=float, default=0.3)
+
+    k = add("key", cmd_key, "press keys, e.g. Enter, cmd+t, ctrl+c, shift+Tab (debug.key; --hid for OS events)")
+    k.add_argument("keys", nargs="+")
+    k.add_argument("--hid", action="store_true")
+    k.add_argument("--settle", type=float, default=0.3)
+
+    c = add("click", cmd_click, "click at screen point X Y (top-left origin, points) with real OS mouse events")
+    c.add_argument("x", type=float)
+    c.add_argument("y", type=float)
+    c.add_argument("--right", action="store_true")
+    c.add_argument("--count", type=int, default=1, help="2 = double-click")
+    c.add_argument("--settle", type=float, default=0.3)
+
+    s = add("screen", cmd_screen, "print the visible text of a session (default: current)")
+    s.add_argument("session", nargs="?")
+
+    sh = add("screenshot", cmd_screenshot, "capture the VM's screen to a PNG on the host")
+    sh.add_argument("out")
+    sh.add_argument("--window", action="store_true", help="crop to zenteru's current window")
+    sh.add_argument("--rect", help="x,y,w,h in screen points (top-left origin)")
+    sh.add_argument("--cursor", action="store_true", help="include the mouse cursor")
+    sh.add_argument("--delay", type=float, default=0, help="seconds to wait first")
+
+    e = add("exec", cmd_exec, "run a command in the VM (one quoted string runs under zsh -c)")
+    e.add_argument("argv", nargs=argparse.REMAINDER)
+    ss = add("ssh", cmd_ssh, "ssh into the VM as admin (key from `zvm golden`; password admin)")
+    ss.add_argument("argv", nargs=argparse.REMAINDER)
+    lg = add("logs", cmd_logs, "zenteru's stdout/stderr and ~/Library/Logs/zenteru in the VM")
+    lg.add_argument("-n", type=int, default=40)
+    add("ip", lambda a: (require_running(a.vm), print(ip_of(a.vm))), "print the VM's IP")
+    add("status", cmd_status, "list zvm VMs and whether zenteru runs in them")
+    add("down", cmd_down, "stop the VM (keeps its disk)")
+    ds = add("destroy", cmd_destroy, "stop and delete the VM")
+    ds.add_argument("--force", action="store_true", help="allow destroying the golden image")
+
+    args = p.parse_args()
+    JSON_OUT = args.json
+    args.vm_given = args.vm is not None
+    args.vm = args.vm or DEFAULT_VM
+    if args.cmd == "golden":
+        args.name = args.name or args.golden
+    try:
+        need_tart()
+        args.fn(args)
+    except Fail as e:
+        sys.stderr.write("zvm: %s\n" % e)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

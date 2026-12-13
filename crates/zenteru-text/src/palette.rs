@@ -1,5 +1,7 @@
 //! The zencode "Sakura night" palette, including the pink → violet
-//! gradient, in 24-bit RGB. Values match team-mirae/zencode `src/theme.rs`.
+//! gradient, in 24-bit RGB. Values match team-mirae/zencode `src/theme.rs`,
+//! except the backgrounds: `BG` is sumi, a near-black ink, and
+//! `ZENKAKU_SPACE_BG` is toned to sit on it.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -11,7 +13,7 @@ impl Rgb {
     }
 }
 
-pub const BG: Rgb = Rgb(24, 22, 34);
+pub const BG: Rgb = Rgb(15, 14, 19);
 pub const FG: Rgb = Rgb(224, 219, 240);
 pub const CUR_LINE_BG: Rgb = Rgb(38, 35, 56);
 pub const BAR_BG: Rgb = Rgb(30, 28, 44);
@@ -24,7 +26,7 @@ pub const ACCENT_GOLD: Rgb = Rgb(255, 205, 125);
 pub const ACCENT_MINT: Rgb = Rgb(120, 225, 205);
 pub const ERROR: Rgb = Rgb(255, 110, 120);
 pub const SELECT_BG: Rgb = Rgb(86, 70, 140);
-pub const ZENKAKU_SPACE_BG: Rgb = Rgb(58, 52, 86);
+pub const ZENKAKU_SPACE_BG: Rgb = Rgb(48, 46, 60);
 pub const CURSOR: Rgb = Rgb(255, 160, 200);
 
 /// Gradient colour at `t` in 0..=1.

@@ -99,13 +99,17 @@ fn web_host(label: &str) -> Option<String> {
 /// Does a link's text name `path`: its file name, the end of its path,
 /// or a path that leads to it?
 fn names(label: &str, path: &Path, cwd: Option<&Path>) -> bool {
-    let word = trim_word(label.trim());
-    let l = word.trim_end_matches('/');
-    let rel = l.strip_prefix("./").unwrap_or(l);
-    if rel.is_empty() {
-        return false;
-    }
-    (!rel.starts_with('/') && path.ends_with(rel)) || matches!(classify(l, cwd), Some(Target::Script(p) | Target::Dir(p) | Target::File(p)) if p == path)
+    let one = |text: &str| {
+        let word = trim_word(text.trim());
+        let l = word.trim_end_matches('/');
+        let rel = l.strip_prefix("./").unwrap_or(l);
+        !rel.is_empty() && ((!rel.starts_with('/') && path.ends_with(rel)) || matches!(classify(l, cwd), Some(Target::Script(p) | Target::Dir(p) | Target::File(p)) if p == path))
+    };
+    // The whole text, the same without the quotes ls puts around a name
+    // with spaces, or one word of it (an icon or a note beside the name).
+    let label = label.trim();
+    let unquoted = ['\'', '"'].into_iter().find_map(|q| label.strip_prefix(q)?.strip_suffix(q));
+    one(label) || unquoted.is_some_and(one) || label.split_whitespace().any(one)
 }
 
 fn link_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
@@ -509,6 +513,10 @@ mod tests {
         assert_eq!(at(&link("run.sh", &format!("{}/run.sh", d.display()))), Some(Target::Script(d.join("run.sh"))));
         assert_eq!(at(&link("Tool.app", "Tool.app")), Some(Target::File(d.join("Tool.app"))));
         assert_eq!(at(&link("sub", "sub/")), Some(Target::Dir(d.join("sub"))));
+        // As ls quotes a name with a space in it, and with an icon beside the name.
+        std::fs::write(d.join("my run.sh"), "echo hi").unwrap();
+        assert_eq!(at(&link("my%20run.sh", "'my run.sh'")), Some(Target::Script(d.join("my run.sh"))));
+        assert_eq!(at(&link("sub", "\u{f07b} sub")), Some(Target::Dir(d.join("sub"))));
         // Only the linked text counts, not what touches it (ls -F's "*").
         let t = term(&format!("\x1b]8;;file://{}/run.sh\x07run.sh\x1b]8;;\x07* x", d.display()), 120);
         assert_eq!(at(&t), Some(Target::Script(d.join("run.sh"))));

@@ -1682,13 +1682,16 @@ fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
 }
 
 fn percent_decode(s: &str) -> String {
+    // On bytes: the two after a '%' may be part of a multi-byte character,
+    // where a string slice would panic.
     let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
             }
@@ -2214,5 +2217,21 @@ mod tests {
             String::from_utf8(t.take_responses()).unwrap(),
             "\x1bP1+r544e=787465726D2D323536636F6C6F72\x1b\\\x1bP1+r436f=323536\x1b\\\x1bP0+r4d73\x1b\\"
         );
+    }
+
+    #[test]
+    fn osc7_percent_decoding_never_splits_a_character() {
+        // "%" followed by multi-byte text used to slice the string inside
+        // a character and panic: cd into a folder named 100%한글 was enough,
+        // and so was any output with such an OSC 7.
+        let mut t = term(20, 3, "\x1b]7;file:///tmp/100%한글\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/100%한글"));
+        // Invalid UTF-8 after the percent sign (it becomes U+FFFD).
+        t.feed(b"\x1b]7;file:///a%\xff\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/a%\u{FFFD}"));
+        // Escapes still decode, bytes of one character at a time; what is
+        // not two hex digits stays as it is ("+1" is not hex).
+        t.feed("\x1b]7;file:///%ED%95%9C%EA%B8%80/%41%zz%+1%4\x07".as_bytes());
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/한글/A%zz%+1%4"));
     }
 }

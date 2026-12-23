@@ -789,6 +789,8 @@ impl App {
                 self.emit("layout", None, Json::obj());
                 return;
             }
+            // (Checked before the tab is taken out of its window below.)
+            Some(t) if self.win_index(t).is_none() => return,
             Some(t) => t.to_string(),
             None => {
                 if self.windows[wi].tabs.len() == 1 {
@@ -3173,6 +3175,7 @@ impl App {
                         let to = p.get("window_id").as_str().map(String::from);
                         match to.as_deref() {
                             Some("new") => self.move_tab(&tid, None, 0, None),
+                            Some(w) if self.win_index(w).is_none() => return Some(Err(("not_found", format!("no window {w}")))),
                             Some(w) => self.move_tab(&tid, Some(w), idx, None),
                             None => {
                                 let wid = self.windows[self.find_tab(&tid).unwrap().0].id.clone();

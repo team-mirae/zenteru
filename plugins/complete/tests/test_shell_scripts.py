@@ -199,6 +199,30 @@ class BashTests(Fixture, unittest.TestCase):
         _, texts, _ = self._compute("svc st")
         self.assertEqual(sorted(texts), ["start", "status", "stop"])
 
+    def test_the_command_word_is_never_evaluated(self):
+        # A completion spec whose name holds a substitution (bash-completion's
+        # loader registers one for whatever command word it is handed), and
+        # `complete -p`, which bash before 5 prints without quoting it.
+        self.sh.send("_tst() { :; }; complete -F _tst 'x$(touch${IFS}ran)'\n")
+        self.sh.drain(0.4)
+        self._compute("x$(touch${IFS}ran) re")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")))
+
+    def test_candidates_stay_inside_an_open_quote(self):
+        names = ['q"; touch ran; ".txt', "q$(touch ran).txt", "q`touch ran`.txt", "q'; touch ran; '.txt",
+                 "q\\back.txt"]
+        for n in names:
+            open(os.path.join(self.dir, n), "w").close()
+        for quote in ('"', "'"):
+            _, texts, _ = self._compute("cat " + quote + "q")
+            self.assertEqual(len(texts), len(names), texts)
+            for t in texts:
+                # What the line becomes: the candidate, then the closing quote.
+                out = subprocess.run(["/bin/bash", "--norc", "-c", "printf %s " + t + quote], cwd=self.dir,
+                                     capture_output=True, text=True)
+                self.assertIn(out.stdout, names, t)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")), quote)
+
     def test_key_binding(self):
         """bash >= 4: the bound key answers; bash 3.2: an empty answer, at once."""
         data, before, after = self.sh.complete("cat rep")

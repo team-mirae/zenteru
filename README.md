@@ -216,6 +216,7 @@ scripts/bundle.sh                 # dist/zenteru.app, signed with your Apple Dev
 scripts/vm/zvm up && scripts/vm/zvm deploy && scripts/vm/zvm launch   # zenteru in a throwaway macOS VM (Tart)
 scripts/vm/zvm screenshot /tmp/shot.png                               # real pixels; see scripts/vm/README.md
 cargo test --workspace            # Rust tests (including a real zsh end-to-end test)
+cargo run --release -p zenteru-term --example termbench   # terminal core: MB/s, memory, resize (headless)
 python3 -m unittest discover -s python/tests
 python3 -m unittest discover -s plugins/complete/tests
 ```

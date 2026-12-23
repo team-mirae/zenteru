@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 
 use crate::input::shell_quote;
 use crate::pty::{self, Pty, SpawnOptions};
@@ -30,9 +30,45 @@ pub struct SessionConfig<'a> {
     pub extra_env: Vec<(String, Option<String>)>,
 }
 
+/// The terminal behind its lock, with a place in line for everyone but the
+/// pty reader.
+///
+/// A plain mutex is handed to whoever asks first once it is free. During a
+/// flood (cat of a large file) that is the reader thread nearly every time:
+/// it gives the lock up after each read of at most a kilobyte and asks
+/// again a few microseconds later, before a thread that was waiting has
+/// woken up. The UI thread, which takes this lock several times a tick for
+/// every tab, then waits through many rounds of that.
+///
+/// `lock` therefore holds a second mutex while it waits, and the reader
+/// passes through that one before it takes the lock (`lock_behind`): when
+/// someone is waiting the reader stops there until they have the lock.
+pub struct TermLock {
+    term: Mutex<Terminal>,
+    waiting: Mutex<()>,
+}
+
+impl TermLock {
+    pub fn new(term: Terminal) -> Self {
+        Self { term: Mutex::new(term), waiting: Mutex::new(()) }
+    }
+
+    /// As `Mutex::lock`. Goes ahead of the pty reader.
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, Terminal>> {
+        let _waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.term.lock()
+    }
+
+    /// The pty reader's way in: after anyone who is waiting in `lock`.
+    fn lock_behind(&self) -> LockResult<MutexGuard<'_, Terminal>> {
+        drop(self.waiting.lock().unwrap_or_else(PoisonError::into_inner));
+        self.term.lock()
+    }
+}
+
 pub struct Session {
     pub id: String,
-    pub term: Arc<Mutex<Terminal>>,
+    pub term: Arc<TermLock>,
     pty: Pty,
     tx: Sender<Vec<u8>>,
     pub dir: PathBuf,
@@ -105,7 +141,7 @@ impl Session {
 
         let mut t = Terminal::new(c.cols as usize, c.rows as usize);
         t.cell_px = c.cell_px;
-        let term = Arc::new(Mutex::new(t));
+        let term = Arc::new(TermLock::new(t));
         let exited = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(true));
 
@@ -128,7 +164,7 @@ impl Session {
                     Ok(0) => break,
                     Ok(n) => {
                         let resp = {
-                            let mut t = term2.lock().unwrap();
+                            let mut t = term2.lock_behind().unwrap();
                             t.feed(&buf[..n]);
                             t.take_responses()
                         };
@@ -297,6 +333,38 @@ mod tests {
         assert!(!valid_env_name("1X"));
         assert!(!valid_env_name("A-B"));
         assert!(!valid_env_name("A;rm"));
+    }
+
+    #[test]
+    fn a_waiting_thread_gets_the_terminal_before_the_reader_does_again() {
+        use std::sync::mpsc::channel;
+        let lock = Arc::new(TermLock::new(Terminal::new(10, 2)));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // The reader has the terminal, as it does for most of a flood.
+        let held = lock.lock_behind().unwrap();
+        let (l, o) = (lock.clone(), order.clone());
+        let waiter = std::thread::spawn(move || {
+            let _t = l.lock().unwrap();
+            o.lock().unwrap().push("waiter");
+        });
+        // Wait until the other thread is in line for it.
+        while lock.waiting.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        // The reader lets go and asks again at once, from another thread
+        // here so that this one can watch: it must come second.
+        let (l, o) = (lock.clone(), order.clone());
+        let (asking, asked) = channel();
+        let reader = std::thread::spawn(move || {
+            asking.send(()).unwrap();
+            let _t = l.lock_behind().unwrap();
+            o.lock().unwrap().push("reader");
+        });
+        asked.recv().unwrap();
+        drop(held);
+        waiter.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["waiter", "reader"]);
     }
 
     #[test]

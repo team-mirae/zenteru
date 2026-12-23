@@ -186,7 +186,11 @@ Kinds:
   session, or pasted when the clipboard holds an image or files but no
   text. `args: {session_id, source: "drop"|"paste", items: [Item]}`.
   Return `{text}` to type that text into the session, or `null` to decline
-  (the next handler, then the built-in "insert quoted paths" runs).
+  (the next handler, then the built-in "insert quoted paths" runs). The
+  text is typed as keys, so quote paths in a way that leaves no control
+  character raw: a file can be named `a⏎rm -rf ~⏎`. The built-in and
+  fileholder write such names as `$'a\x0arm -rf ~\x0a'`. Dropped *text*
+  (no files) is pasted, bracketed when the program asked for it.
   ```
   Item = {kind: "file", path} | {kind: "data", uti, name, base64}
   ```

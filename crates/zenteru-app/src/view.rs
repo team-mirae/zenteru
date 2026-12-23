@@ -946,7 +946,7 @@ define_class!(
             with_app(|a| {
                 if items.is_empty() {
                     if let Some(t) = &text {
-                        a.insert_text(&wid, t);
+                        a.drop_text(&wid, t);
                     }
                 } else if let Some(sid) = a.win(&wid).and_then(|w| w.active_session()).map(String::from) {
                     a.drop_items(&sid, Json::Arr(items.clone()), "drop");

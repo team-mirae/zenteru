@@ -2337,6 +2337,23 @@ impl App {
         }
     }
 
+    /// Text dropped onto the window. Into a session it goes as a paste
+    /// (bracketed when the program asked for it), not as typed keys: a
+    /// newline in text dragged over from a web page must not press Enter.
+    /// Fields of ours (palette, panel, settings) and a password prompt take
+    /// it as typed, as before.
+    pub fn drop_text(&mut self, wid: &str, text: &str) {
+        let Some(w) = self.windows.iter().find(|w| w.id == wid) else { return };
+        let sid = w.active_session().filter(|_| w.palette.is_none() && w.focus == Focus::Terminal).map(String::from);
+        match sid.filter(|sid| self.sessions.get(sid).is_some_and(|s| !s.pwd.active)) {
+            Some(sid) => {
+                let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
+                self.send_user(&sid, &input::encode_paste(text, &modes));
+            }
+            None => self.insert_text(wid, text),
+        }
+    }
+
     /// Files / image data dropped or pasted: ask drop handlers in turn,
     /// then fall back to inserting quoted paths.
     pub fn drop_items(&mut self, sid: &str, items: Json, source: &str) {

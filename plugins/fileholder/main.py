@@ -25,10 +25,12 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 
@@ -85,6 +87,25 @@ class HeldFile:
     path: str
     size: int
     created: float
+
+
+def quote_path(path: str) -> str:
+    """``shlex.quote``, except that a path with control characters becomes
+    ``$'…'`` with ``\\xHH`` escapes (zsh, bash, ksh). The text is typed
+    into the shell as keys, where a raw newline, ^C or escape acts whatever
+    quotes are around it: a file's name must not be able to press Enter."""
+    if not any(unicodedata.category(c) == "Cc" for c in path):
+        return shlex.quote(path)
+    out = ["$'"]
+    for c in path:
+        if c in "'\\":
+            out.append("\\" + c)
+        elif unicodedata.category(c) == "Cc":
+            out.extend(f"\\x{b:02x}" for b in c.encode("utf-8"))
+        else:
+            out.append(c)
+    out.append("'")
+    return "".join(out)
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -221,16 +242,23 @@ class FileHolder:
             shutil.copytree(src, dst, symlinks=True)
             os.chmod(dst, 0o700)
             for dirpath, dirs, files in os.walk(dst):
-                for d in dirs:
-                    os.chmod(os.path.join(dirpath, d), 0o700)
-                for f in files:
-                    fp = os.path.join(dirpath, f)
-                    if not os.path.islink(fp):
-                        os.chmod(fp, 0o600)
+                # Links are copied as links (and listed among the
+                # directories when they point to one): chmod would follow
+                # them out of the copy.
+                for name in dirs + files:
+                    p = os.path.join(dirpath, name)
+                    if not os.path.islink(p):
+                        os.chmod(p, 0o700 if os.path.isdir(p) else 0o600)
         else:
-            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
-                shutil.copyfileobj(inp, out, 1024 * 1024)
+            # A regular file only (through a link is fine): a fifo would
+            # never finish, a device never end.
+            src_fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(src_fd, "rb") as inp:
+                if not stat.S_ISREG(os.fstat(inp.fileno()).st_mode):
+                    raise OSError(f"{src} is not a regular file")
+                fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    shutil.copyfileobj(inp, out, 1024 * 1024)
         self._track(dst)
         return dst
 
@@ -326,7 +354,7 @@ class FileHolder:
         if not new:
             return None
         self.evict(protect=new)
-        return " ".join(shlex.quote(p) for p in out) + " "
+        return " ".join(quote_path(p) for p in out) + " "
 
 
 def _human(n: int) -> str:

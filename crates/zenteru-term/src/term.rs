@@ -230,6 +230,10 @@ const MAX_LINK_LEN: usize = 2083;
 /// asks a handful of questions at a time; past this they go unanswered.
 const MAX_REPLIES: usize = 64 * 1024;
 
+/// Longest command line recorded or looked for (cells on screen, or
+/// characters of an OSC 633;E).
+const MAX_COMMAND: usize = 16 * 1024;
+
 /// Events held for the app between two reads of the queue.
 const MAX_EVENTS: usize = 1024;
 
@@ -422,18 +426,22 @@ impl Terminal {
     /// plus the cursor's grapheme index in it.
     pub fn edit_line(&self) -> (String, usize) {
         let (cy, cx) = self.cursor_abs();
+        // Its ends are looked for within a long command line's rows of
+        // the cursor: marks and wrapping come from the output, which can
+        // put the mark anywhere and wrap the whole scrollback into a line.
+        let far = self.command_rows();
         let start = match self.prompt.input_start {
-            Some(s) if self.prompt.phase == PromptPhase::Editing && s <= (cy, cx) => s,
+            Some(s) if self.prompt.phase == PromptPhase::Editing && s <= (cy, cx) && cy - s.0 <= far => s,
             _ => {
                 let mut l = cy;
-                while l > self.dropped && self.line(l - 1).is_some_and(|r| r.wrapped) {
+                while l > self.dropped && cy - l < far && self.line(l - 1).is_some_and(|r| r.wrapped) {
                     l -= 1;
                 }
                 (l, 0)
             }
         };
         let mut end_line = cy;
-        while self.line(end_line).is_some_and(|r| r.wrapped) {
+        while end_line - cy < far && self.line(end_line).is_some_and(|r| r.wrapped) {
             end_line += 1;
         }
         let before = self.text_range(start, (cy, cx));
@@ -441,6 +449,11 @@ impl Terminal {
         all.truncate(all.trim_end_matches(' ').len());
         let cursor = zenteru_text::text::grapheme_count(&before);
         (all, cursor)
+    }
+
+    /// Rows a command line of `MAX_COMMAND` cells takes at this width.
+    fn command_rows(&self) -> u64 {
+        (MAX_COMMAND / self.cols).max(1) as u64
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -855,10 +868,10 @@ impl Terminal {
         let cols = self.cols;
         let row = &mut self.grid()[y];
         let n = n.min(cols - x);
-        for _ in 0..n {
-            row.cells.insert(x, Cell::blank(&a));
-        }
-        row.cells.truncate(cols);
+        // What falls off the end goes first, then the blanks in one move
+        // (one insert per blank moved the rest of the row each time).
+        row.cells.truncate(cols - n);
+        row.cells.splice(x..x, std::iter::repeat_n(Cell::blank(&a), n));
         if row.cells[cols - 1].is_wide() {
             row.cells[cols - 1] = Cell::blank(&a);
         }
@@ -1354,7 +1367,7 @@ impl Terminal {
                 // VS Code shell integration: E;<commandline>
                 if let Some(cmd) = rest.strip_prefix("E;") {
                     let cmd = cmd.split(';').next().unwrap_or("");
-                    self.prompt.command = Some(unescape_633(cmd));
+                    self.prompt.command = Some(unescape_633(cmd).chars().take(MAX_COMMAND).collect());
                     self.prompt.command_fresh = true;
                 } else {
                     self.shell_mark(rest);
@@ -1419,17 +1432,21 @@ impl Terminal {
             }
             "C" => {
                 self.prompt.exit_status = None;
-                if !self.prompt.command_fresh {
+                // (Once per command: a second C with no prompt in between
+                // has no new command line to record.)
+                if !self.prompt.command_fresh && self.prompt.phase != PromptPhase::Running {
                     self.prompt.command = None;
                     if let Some(start) = self.prompt.input_start {
                         // The cursor has moved past the command line; take
                         // the logical line(s) from the input start.
+                        // (as far as a long command line goes, no further:
+                        // the mark may be far up, with anything below it)
                         let mut end = start.0;
-                        while self.line(end).is_some_and(|r| r.wrapped) {
+                        while end - start.0 < self.command_rows() && self.line(end).is_some_and(|r| r.wrapped) {
                             end += 1;
                         }
                         let t = self.text_range(start, (end, self.cols));
-                        self.prompt.command = Some(t.trim_end().to_string());
+                        self.prompt.command = Some(t.trim_end().chars().take(MAX_COMMAND).collect());
                     }
                 }
                 self.prompt.phase = PromptPhase::Running;
@@ -1532,7 +1549,8 @@ impl Perform for Terminal {
                 self.set_x(n(1) - 1)
             }
             ([], 'I') => {
-                for _ in 0..n(0) {
+                // (No more often than there are columns to cross.)
+                for _ in 0..n(0).min(self.cols) {
                     self.execute(0x09);
                 }
             }
@@ -1549,7 +1567,7 @@ impl Perform for Terminal {
                 self.cursor.pending_wrap = false;
             }
             ([], 'Z') => {
-                for _ in 0..n(0) {
+                for _ in 0..n(0).min(self.cols) {
                     let mut x = self.cursor.x;
                     while x > 0 {
                         x -= 1;
@@ -1562,7 +1580,16 @@ impl Perform for Terminal {
             }
             ([], 'b') => {
                 if let Some(c) = self.last_char {
-                    for _ in 0..n(0).min(65535) {
+                    // Past a screenful, every further row of copies only
+                    // scrolls an identical row away: the screen and the
+                    // cursor repeat with each row's worth. So a huge
+                    // count costs a screenful and the remainder, not
+                    // 65535 cells written for nine bytes of output.
+                    let per_row = (self.cols / char_width(c).max(1)).max(1);
+                    let screenful = per_row * self.rows;
+                    let n = n(0);
+                    let n = if n > screenful { screenful + (n - screenful) % per_row } else { n };
+                    for _ in 0..n {
                         self.print_char(c);
                     }
                 }
@@ -2574,6 +2601,64 @@ mod tests {
         assert!(r.ends_with(b"\x1b\\") || r.ends_with(b"c") || r.ends_with(b"R"));
         t.feed(b"\x1b[c");
         assert_eq!(t.take_responses(), b"\x1b[?62;22c");
+    }
+
+    #[test]
+    fn a_huge_repeat_count_is_a_screenful_of_work() {
+        // REP printed up to 65535 copies one by one: 9 bytes of output for
+        // 800 rows of scrolling. Past a screenful every further row of
+        // copies only scrolls an identical one away, so the screen and the
+        // cursor come out the same from a screenful plus the remainder.
+        let screen = |t: &Terminal| (lines(t), t.cursor.x, t.cursor.y, t.cursor.pending_wrap);
+        for (cols, rows, setup, ch) in [
+            (20usize, 5usize, "", "x"),
+            (20, 5, "abc\r\ndef\x1b[2;7H", "x"),
+            (7, 3, "\x1b[2;3r\x1b[2;1Hab", "한"),
+            (10, 4, "\x1b[?7lab", "x"),
+            (9, 4, "\x1b[4hzz\x1b[1G", "日"),
+            (12, 6, "\x1b[2;4r\x1b[6;3H", "y"),
+        ] {
+            for n in [1usize, 19, 20, 99, 100, 101, 137, 4000, 65535] {
+                let mut a = term(cols, rows, &format!("{setup}{ch}\x1b[{n}b"));
+                let b = term(cols, rows, &format!("{setup}{ch}{}", ch.repeat(n)));
+                assert_eq!(screen(&a), screen(&b), "{cols}x{rows} {setup:?} {ch} x {n}");
+                assert!(a.scrollback.len() <= 3 * rows + 2, "{} rows scrolled for one sequence", a.scrollback.len());
+                a.feed(b"!");
+                assert_eq!(a.cursor.y, { let mut b = b; b.feed(b"!"); b.cursor.y });
+            }
+        }
+        // Tab forward and back stop at the margins however often they are repeated.
+        let t = term(40, 2, "\x1b[3g\x1b[65535I");
+        assert_eq!(t.cursor.x, 39);
+        let t = term(40, 2, "\x1b[20G\x1b[65535Z");
+        assert_eq!(t.cursor.x, 0);
+    }
+
+    #[test]
+    fn the_recorded_command_line_is_bounded() {
+        // OSC 133;C copies the command line from the screen: everything
+        // from the input mark to the end of that wrapped line. Output that
+        // scrolls a long line past the mark made each further C copy all
+        // of it again (ten bytes for a megabyte of copying).
+        let mut t = term(80, 24, "\x1b]133;A\x07$ \x1b]133;B\x07");
+        t.feed("x".repeat(200_000).as_bytes());
+        t.feed(b"\x1b]133;C\x07");
+        assert!(t.prompt.command.as_ref().unwrap().len() <= MAX_COMMAND, "{} bytes", t.prompt.command.as_ref().unwrap().len());
+        // A second C with no prompt in between records nothing again.
+        let first = t.prompt.command.clone();
+        t.feed(b"\x1b[H\x1b]133;C\x07");
+        assert_eq!(t.prompt.command, first);
+        // The same through OSC 633;E, and for the line being edited.
+        t.feed(format!("\x1b]633;E;{}\x07", "y".repeat(200_000)).as_bytes());
+        assert_eq!(t.prompt.command.as_ref().unwrap().len(), MAX_COMMAND);
+        t.feed(b"\x1b]133;B\x07");
+        t.feed("z".repeat(200_000).as_bytes());
+        assert!(t.edit_line().0.len() <= 2 * MAX_COMMAND + 80);
+        // An ordinary command line is taken whole.
+        let mut t = term(20, 5, "\x1b]133;A\x07$ \x1b]133;B\x07echo a long command that wraps twice ok\r\n\x1b]133;C\x07");
+        assert_eq!(t.prompt.command.as_deref(), Some("echo a long command that wraps twice ok"));
+        t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07git status");
+        assert_eq!(t.edit_line(), ("git status".to_string(), 10));
     }
 
     #[test]

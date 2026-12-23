@@ -584,23 +584,8 @@ impl Terminal {
 
     /// Clear the other half of any zenkaku character overlapping `x`.
     fn unsplit(&mut self, y: usize, x: usize) {
-        let a = self.erase_attrs();
-        let cols = self.cols;
-        let row = &mut self.grid()[y];
-        // Past the end of the row there are only blanks.
-        if x >= cols || x >= row.cells.len() {
-            return;
-        }
-        let half = row.cells[x].flags & (flags::WIDE | flags::SPACER);
-        if half == 0 {
-            return;
-        }
-        if half & flags::SPACER != 0 && x > 0 && row.cells[x - 1].is_wide() {
-            row.cells[x - 1] = Cell::blank(&a);
-        }
-        if half & flags::WIDE != 0 && x + 1 < cols {
-            row.cells[x + 1] = Cell::blank(&a);
-        }
+        let (cols, a) = (self.cols, self.erase_attrs());
+        unsplit_in(&mut self.grid()[y], x, cols, &a);
     }
 
     /// Cells are about to be inserted or removed at column `x`: a zenkaku
@@ -662,16 +647,17 @@ impl Terminal {
                 }
             }
         }
-        let end = self.grid()[y].cells.len();
+        let at = self.cursor.attrs;
+        let erase = self.erase_attrs();
+        let mut cell = Cell { c, extra: None, fg: at.fg, bg: at.bg, ul: at.ul, flags: at.flags, link: at.link };
+        let row = if self.alt_active { &mut self.alt[y] } else { &mut self.primary[y] };
+        let end = row.cells.len();
         if x < end {
-            self.unsplit(y, x);
+            unsplit_in(row, x, cols, &erase);
             if w == 2 {
-                self.unsplit(y, x + 1);
+                unsplit_in(row, x + 1, cols, &erase);
             }
         }
-        let at = self.cursor.attrs;
-        let mut cell = Cell { c, extra: None, fg: at.fg, bg: at.bg, ul: at.ul, flags: at.flags, link: at.link };
-        let row = &mut self.grid()[y];
         if w == 2 {
             cell.flags |= flags::WIDE;
             let mut sp = cell.clone();
@@ -692,9 +678,8 @@ impl Terminal {
         } else {
             row.cells[x] = cell;
         }
-        if self.grid()[y].id == 0 {
-            let id = crate::lineref::uuid7(&mut self.rng);
-            self.grid()[y].id = id;
+        if row.id == 0 {
+            row.id = crate::lineref::uuid7(&mut self.rng);
         }
         self.last_char = Some(c);
         if x + w >= cols {
@@ -2089,6 +2074,25 @@ fn rewrap(line: &mut Gathered, cols: usize, out: &mut Vec<Row>, cursor: Option<u
     drop(cells);
     line.starts.clear();
     landed
+}
+
+/// Clear the other half of any zenkaku character overlapping column `x` of
+/// `row`, with the erase attributes `a`.
+fn unsplit_in(row: &mut Row, x: usize, cols: usize, a: &Attrs) {
+    // Past the end of the row there are only blanks.
+    if x >= cols || x >= row.cells.len() {
+        return;
+    }
+    let half = row.cells[x].flags & (flags::WIDE | flags::SPACER);
+    if half == 0 {
+        return;
+    }
+    if half & flags::SPACER != 0 && x > 0 && row.cells[x - 1].is_wide() {
+        row.cells[x - 1] = Cell::blank(a);
+    }
+    if half & flags::WIDE != 0 && x + 1 < cols {
+        row.cells[x + 1] = Cell::blank(a);
+    }
 }
 
 /// The row as scrollback keeps it: its cells, without the blank ones at

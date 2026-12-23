@@ -1665,8 +1665,11 @@ fn rgb_spec((r, g, b): (u8, u8, u8)) -> String {
 
 /// `rgb:rr/gg/bb` (1–4 hex digits each) or `#rrggbb`.
 fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
+    // Hex digits only, and no more of them than the format has: a longer
+    // component overflowed the scaling below.
+    let hex = |h: &str, max: usize| (1..=max).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit());
     if let Some(h) = s.strip_prefix('#') {
-        if h.len() == 6 {
+        if h.len() == 6 && hex(h, 6) {
             let v = u32::from_str_radix(h, 16).ok()?;
             return Some(((v >> 16) as u8, (v >> 8) as u8, v as u8));
         }
@@ -1674,8 +1677,8 @@ fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
     }
     let body = s.strip_prefix("rgb:")?;
     let mut it = body.split('/').map(|c| {
-        let v = u32::from_str_radix(c, 16).ok()?;
-        let max = (1u32 << (4 * c.len().clamp(1, 4))) - 1;
+        let v = u32::from_str_radix(c, 16).ok().filter(|_| hex(c, 4))?;
+        let max = (1u32 << (4 * c.len())) - 1;
         Some((v * 255 / max) as u8)
     });
     Some((it.next()??, it.next()??, it.next()??))
@@ -2233,5 +2236,17 @@ mod tests {
         // not two hex digits stays as it is ("+1" is not hex).
         t.feed("\x1b]7;file:///%ED%95%9C%EA%B8%80/%41%zz%+1%4\x07".as_bytes());
         assert_eq!(t.prompt.cwd.as_deref(), Some("/한글/A%zz%+1%4"));
+    }
+
+    #[test]
+    fn colour_specs_with_too_many_digits_are_refused() {
+        // rgb:ffffffff/0/0 overflowed the scaling multiply: a panic where
+        // arithmetic is checked, a wrong colour elsewhere.
+        let mut t = term(10, 1, "\x1b]10;rgb:ffffffff/0/0\x07\x1b]11;rgb:12345/6/7\x07\x1b]12;rgb:+f/f/f\x07");
+        assert_eq!((t.fg_override, t.bg_override, t.cursor_color), (None, None, None));
+        t.feed(b"\x1b]10;rgb:ffff/80/0\x07\x1b]4;1;#0a141e\x07\x1b]4;2;#+a141e\x07");
+        assert_eq!(t.fg_override, Some((255, 128, 0)));
+        assert_eq!(t.palette[1], Some((10, 20, 30)));
+        assert_eq!(t.palette[2], None);
     }
 }

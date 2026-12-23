@@ -403,8 +403,7 @@ impl Renderer {
 
     /// Fonts (and cell metrics) for a backing scale factor.
     pub fn fonts(&mut self, scale: f64) -> &Fonts {
-        let size = self.font_size;
-        let latin = self.latin_font.clone();
+        let (size, latin) = (self.font_size, &self.latin_font);
         self.fonts.entry(Self::key(scale)).or_insert_with(|| Fonts::new(size, scale, latin.as_deref()))
     }
 

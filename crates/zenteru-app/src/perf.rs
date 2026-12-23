@@ -431,7 +431,7 @@ fn perf_frame() {
         let a0 = allocs();
         redraw(&mut r, &t, &l);
         let a1 = allocs();
-        let (min, med) = time(40, || redraw(&mut r, &t, &l));
+        let (min, med) = time(200, || redraw(&mut r, &t, &l));
         println!(
             "{name:8} warm {min:7.3} ms min {med:7.3} ms median | first frame {cold:8.2} ms | {insts} instances ({glyphs} glyphs, {rects} rects) | {} allocations, {} KiB per frame | pixels {d:016x}",
             a1.0 - a0.0,
@@ -440,6 +440,17 @@ fn perf_frame() {
     }
     let (glyphs, ui, shelf) = r.counts();
     println!("atlas: {glyphs} glyph rasters, {ui} ui rasters, shelf at {shelf:?}");
+    // The same with a font chosen in settings, as most people have.
+    r.latin_font = Some("Menlo".into());
+    r.reset();
+    let l = layout(&mut r, COLS, ROWS, 1.0);
+    let t = screen(&dense(COLS, ROWS), COLS, ROWS);
+    redraw(&mut r, &t, &l);
+    let a0 = allocs();
+    redraw(&mut r, &t, &l);
+    let a1 = allocs();
+    let (min, med) = time(200, || redraw(&mut r, &t, &l));
+    println!("dense, font from settings ({}): warm {min:7.3} ms min {med:7.3} ms median | {} allocations per frame", r.fonts(1.0).describe(), a1.0 - a0.0);
 }
 
 /// Code points of a few classes, for timing their first rasterization.
@@ -641,4 +652,55 @@ fn perf_chrome() {
         }
     });
     println!("wrapping a panel's transcript of 100 messages ({} KiB): {:.3} ms", 100 * msg.len() / 1024, min);
+}
+
+/// For a sampling profiler: prints its pid, then redraws one screen for a
+/// while. `ZENTERU_PERF_SPIN` picks the screen (dense, typical, themed,
+/// blank) or `unseen` (every hangul syllable and kanji once per style);
+/// `ZENTERU_PERF_SECS` how long.
+///
+///   ZENTERU_PERF_SPIN=dense cargo test --release -p zenteru-app -- --ignored --nocapture perf_spin &
+///   sample <pid> 5 -file /tmp/zenteru.sample.txt
+///
+/// (with CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1 for names).
+#[test]
+#[ignore = "a profiling aid: spins for seconds"]
+fn perf_spin() {
+    let mode = std::env::var("ZENTERU_PERF_SPIN").unwrap_or_default();
+    let secs: f64 = std::env::var("ZENTERU_PERF_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(8.0);
+    let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
+    let l = layout(&mut r, COLS, ROWS, 1.0);
+    println!("pid {}", std::process::id());
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    if mode == "unseen" {
+        let warm = screen("\x1b[0mA가あ亜😀\x1b[1mA가あ亜\x1b[0;3mA가あ亜\x1b[1;3mA가あ亜", COLS, ROWS);
+        redraw(&mut r, &warm, &l);
+        let all: Vec<char> = (0xAC01..=0xD7A3u32).chain(0x4E01..=0x9FFFu32).filter_map(char::from_u32).collect();
+        let t0 = Instant::now();
+        let mut glyphs = 0;
+        for sgr in ["\x1b[0m", "\x1b[1m", "\x1b[0;3m", "\x1b[1;3m"] {
+            for page in all.chunks(ROWS * COLS / 2) {
+                let t = screen(&format!("{sgr}\x1b[H{}", page.iter().collect::<String>()), COLS, ROWS);
+                redraw(&mut r, &t, &l);
+                glyphs += page.len();
+            }
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!("{glyphs} unseen glyphs in {ms:.0} ms: {:.1} us each", ms * 1e3 / glyphs as f64);
+        return;
+    }
+    let text = match mode.as_str() {
+        "typical" => typical(COLS, ROWS),
+        "themed" => themed(COLS, ROWS),
+        "blank" => String::new(),
+        _ => dense(COLS, ROWS),
+    };
+    let t = screen(&text, COLS, ROWS);
+    let t0 = Instant::now();
+    let mut n = 0;
+    while t0.elapsed().as_secs_f64() < secs {
+        redraw(&mut r, &t, &l);
+        n += 1;
+    }
+    println!("{n} frames of {mode}: {:.3} ms each", secs * 1e3 / n as f64);
 }

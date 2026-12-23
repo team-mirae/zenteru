@@ -203,6 +203,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
     let reverse = t.modes.reverse_video;
     let rows = l.rows.min(t.rows);
     let cols = l.cols.min(t.cols);
+    let ascent = renderer.fonts(scale).ascent;
     for y in 0..rows {
         let Some(row) = t.view_row(y) else { continue };
         let abs = t.view_abs(y);
@@ -247,7 +248,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
                     Color::Default => fg,
                     other => resolve(other, fg, &t.palette, false),
                 };
-                let uy = py + l.cell_h - (l.cell_h - renderer_ascent(renderer, scale)) * 0.55;
+                let uy = py + l.cell_h - (l.cell_h - ascent) * 0.55;
                 let th = (1.0 * s).max(1.0);
                 let a = if cell.flags & flags::ANY_UNDERLINE == 0 { 0.5 } else { 1.0 };
                 f.rect(px, uy, cw * span as f32, th, rgba(ul, a));
@@ -1062,10 +1063,6 @@ pub fn draw(app: &mut App, wid: &str) {
     }
     win.handle.present(renderer, &f, (l.w, l.h));
     renderer.recycle(f);
-}
-
-fn renderer_ascent(r: &mut crate::render::Renderer, scale: f64) -> f32 {
-    r.fonts(scale).ascent
 }
 
 /// A scratchpad panel: its pads stacked top to bottom, each a label, a

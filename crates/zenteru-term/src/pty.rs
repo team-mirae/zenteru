@@ -34,6 +34,11 @@ const TIOCSWINSZ: u64 = 0x8008_7467;
 const WNOHANG: c_int = 1;
 const SIGHUP: c_int = 1;
 const SIGKILL: c_int = 9;
+const NSIG: c_int = 32;
+const SIG_DFL: usize = 0;
+const SIG_SETMASK: c_int = 3;
+#[cfg(test)]
+const SIG_BLOCK: c_int = 1;
 const PROC_PIDVNODEPATHINFO: c_int = 9;
 const VNODE_INFO_SIZE: usize = 152;
 const MAXPATHLEN: usize = 1024;
@@ -49,6 +54,8 @@ unsafe extern "C" {
     fn chdir(path: *const c_char) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn getdtablesize() -> c_int;
+    fn signal(sig: c_int, handler: usize) -> usize;
+    fn sigprocmask(how: c_int, set: *const u32, old: *mut u32) -> c_int;
     fn _exit(code: c_int) -> !;
     fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: *mut c_void, size: c_int) -> c_int;
     fn proc_name(pid: c_int, buf: *mut c_void, size: u32) -> c_int;
@@ -112,6 +119,15 @@ impl Pty {
         }
         if pid == 0 {
             unsafe {
+                // Every signal at its default and none blocked, as a login
+                // gives them. An ignored signal stays ignored across execve,
+                // and Rust ignores SIGPIPE: left so, nothing started from
+                // the shell is stopped by a closed pipe (`yes | head -1`
+                // ends with "Broken pipe" errors, or not at all).
+                for sig in 1..NSIG {
+                    signal(sig, SIG_DFL);
+                }
+                sigprocmask(SIG_SETMASK, &0, std::ptr::null_mut());
                 // The shell gets the tty (0, 1, 2) and nothing else. What is
                 // open here without close-on-exec would be open in it and in
                 // everything it runs: a descriptor a framework opened, or one
@@ -304,6 +320,21 @@ mod tests {
         let out = bash_prints(&format!("for fd in 0 1 2 {fd}; do [ -e /dev/fd/$fd ] && echo open=$fd; done; echo done"), "done");
         assert!(out.contains("open=0") && out.contains("open=1") && out.contains("open=2"), "{out}");
         assert!(!out.contains(&format!("open={fd}")), "descriptor {fd} of the app is open in the shell: {out}");
+    }
+
+    #[test]
+    fn the_shell_starts_with_default_signals() {
+        // `yes` must be ended by SIGPIPE (128 + 13) when `head` is done, not
+        // write on into a closed pipe and report an error (1).
+        let out = bash_prints("yes | head -1 >/dev/null; echo \"yes=${PIPESTATUS[0]}\"; echo done", "done");
+        assert!(out.contains("yes=141"), "{out}");
+        // A signal blocked in the thread that opens the tab is not blocked
+        // in the shell: sent to itself, SIGUSR1 ends it.
+        let (usr1, mut before) = (1u32 << 29, 0u32);
+        unsafe { sigprocmask(SIG_BLOCK, &usr1, &mut before) };
+        let out = bash_prints("kill -USR1 $$; echo survived; echo done", "done");
+        unsafe { sigprocmask(SIG_SETMASK, &before, std::ptr::null_mut()) };
+        assert!(!out.contains("survived"), "{out}");
     }
 
     impl Pty {

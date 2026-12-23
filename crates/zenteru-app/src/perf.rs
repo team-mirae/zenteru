@@ -432,8 +432,25 @@ fn perf_frame() {
         redraw(&mut r, &t, &l);
         let a1 = allocs();
         let (min, med) = time(200, || redraw(&mut r, &t, &l));
+        // The least that reusing unchanged rows could cost: copying their
+        // instances into the frame (with nothing checked, nothing looked up).
+        let kept = frame(&mut r, &t, &l);
+        let mut into: Vec<Inst> = Vec::with_capacity(kept.insts.len());
+        let (copy, _) = time(200, || {
+            into.clear();
+            into.extend_from_slice(std::hint::black_box(&kept.insts));
+            std::hint::black_box(&into);
+        });
+        r.recycle(kept);
+        // And the least that knowing which rows changed costs without the
+        // terminal's help: comparing every row with a copy of it.
+        let rows: Vec<zenteru_term::cell::Row> = (0..ROWS).filter_map(|y| t.view_row(y).cloned()).collect();
+        let (check, _) = time(200, || {
+            let same = (0..ROWS).filter(|&y| t.view_row(y).is_some_and(|row| row.cells == std::hint::black_box(&rows)[y].cells)).count();
+            assert_eq!(same, ROWS);
+        });
         println!(
-            "{name:8} warm {min:7.3} ms min {med:7.3} ms median | first frame {cold:8.2} ms | {insts} instances ({glyphs} glyphs, {rects} rects) | {} allocations, {} KiB per frame | pixels {d:016x}",
+            "{name:8} warm {min:7.3} ms min {med:7.3} ms median (copying its instances: {copy:.3} ms, comparing its rows with a copy: {check:.3} ms) | first frame {cold:8.2} ms | {insts} instances ({glyphs} glyphs, {rects} rects) | {} allocations, {} KiB per frame | pixels {d:016x}",
             a1.0 - a0.0,
             (a1.1 - a0.1) / 1024,
         );

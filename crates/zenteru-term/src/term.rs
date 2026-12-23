@@ -558,7 +558,8 @@ impl Terminal {
         let a = self.erase_attrs();
         let cols = self.cols;
         let row = &mut self.grid()[y];
-        if x >= cols {
+        // Past the end of the row there are only blanks.
+        if x >= cols || x >= row.cells.len() {
             return;
         }
         if row.cells[x].is_spacer() && x > 0 && row.cells[x - 1].is_wide() {
@@ -634,14 +635,28 @@ impl Terminal {
         }
         let at = self.cursor.attrs;
         let mut cell = Cell { c, extra: None, fg: at.fg, bg: at.bg, ul: at.ul, flags: at.flags, link: at.link };
+        let row = &mut self.grid()[y];
+        let end = row.cells.len();
         if w == 2 {
             cell.flags |= flags::WIDE;
             let mut sp = cell.clone();
             sp.c = ' ';
             sp.flags = (sp.flags & !flags::WIDE) | flags::SPACER;
-            self.grid()[y].cells[x + 1] = sp;
+            if x >= end {
+                // At or past the end of the row, as most text is written.
+                row.cells.pad_to(x);
+                row.cells.push(cell);
+                row.cells.push(sp);
+            } else {
+                row.cells[x + 1] = sp;
+                row.cells[x] = cell;
+            }
+        } else if x >= end {
+            row.cells.pad_to(x);
+            row.cells.push(cell);
+        } else {
+            row.cells[x] = cell;
         }
-        self.grid()[y].cells[x] = cell;
         if self.grid()[y].id == 0 {
             let id = crate::lineref::uuid7(&mut self.rng);
             self.grid()[y].id = id;
@@ -652,6 +667,64 @@ impl Terminal {
             self.cursor.pending_wrap = true;
         } else {
             self.cursor.x = x + w;
+        }
+    }
+
+    /// A run of printable ASCII, as `print_char` would write it a
+    /// character at a time: each stretch that fits on the row is written
+    /// in one go.
+    fn print_run(&mut self, mut run: &[u8]) {
+        // Insert mode and the line-drawing set take the long way.
+        if self.modes.insert || self.charsets[self.gl] != Charset::Ascii {
+            for &b in run {
+                self.print_char(b as char);
+            }
+            return;
+        }
+        self.scrollback_just_erased = false;
+        let cols = self.cols;
+        let at = self.cursor.attrs;
+        let cell = |b: u8| Cell { c: b as char, extra: None, fg: at.fg, bg: at.bg, ul: at.ul, flags: at.flags, link: at.link };
+        while !run.is_empty() {
+            if self.cursor.pending_wrap && self.modes.autowrap {
+                let y = self.cursor.y;
+                self.grid()[y].wrapped = true;
+                self.cursor.x = 0;
+                self.linefeed();
+            }
+            self.cursor.pending_wrap = false;
+            let (x, y) = (self.cursor.x, self.cursor.y);
+            let n = run.len().min(cols - x);
+            let (now, rest) = run.split_at(n);
+            run = rest;
+            let row = if self.alt_active { &mut self.alt[y] } else { &mut self.primary[y] };
+            let end = row.cells.len();
+            // The cells written over, if the row reaches that far.
+            let over = x.min(end)..(x + n).min(end);
+            if row.cells[over.clone()].iter().any(|c| c.flags & (flags::WIDE | flags::SPACER) != 0) {
+                // Half a zenkaku character is in the way: its other half
+                // has to go too, which `print_char` sees to.
+                for &b in now {
+                    self.print_char(b as char);
+                }
+                continue;
+            }
+            row.cells.pad_to(x);
+            let (onto, after) = now.split_at(over.len());
+            for (c, &b) in row.cells[over].iter_mut().zip(onto) {
+                *c = cell(b);
+            }
+            row.cells.extend(after.iter().map(|&b| cell(b)));
+            if row.id == 0 {
+                row.id = crate::lineref::uuid7(&mut self.rng);
+            }
+            self.last_char = Some(now[n - 1] as char);
+            if x + n >= cols {
+                self.cursor.x = cols - 1;
+                self.cursor.pending_wrap = true;
+            } else {
+                self.cursor.x = x + n;
+            }
         }
     }
 
@@ -1350,6 +1423,10 @@ impl Terminal {
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
         self.print_char(c);
+    }
+
+    fn print_ascii(&mut self, run: &[u8]) {
+        self.print_run(run);
     }
 
     fn execute(&mut self, b: u8) {

@@ -99,11 +99,14 @@ impl Cell {
     }
 
     pub fn append(&mut self, c: char) {
-        let mut e = self.extra.take().map(String::from).unwrap_or_default();
-        if e.len() < 64 {
+        let old = self.extra.as_deref().unwrap_or("");
+        if old.len() < 64 {
+            // One buffer of the right size, not a String grown and cut back.
+            let mut e = String::with_capacity(old.len() + c.len_utf8());
+            e.push_str(old);
             e.push(c);
+            self.extra = Some(e.into_boxed_str());
         }
-        self.extra = Some(e.into_boxed_str());
     }
 }
 

@@ -126,17 +126,27 @@ fn check_writable(dir: &Path) -> Result<(), String> {
     if !dir.exists() {
         return Ok(()); // the installer creates it
     }
-    let probe = dir.join(format!(".zenteru-update-{}", std::process::id()));
-    match std::fs::File::create(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(())
+    // create_new: a name that is already there is never opened, so a link
+    // someone left under it can't have its target cut to nothing; the next
+    // name is tried instead.
+    for n in 0..16 {
+        let probe = dir.join(format!(".zenteru-update-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "can't write to {} ({e}), the folder zenteru.app is installed in. fix the folder's permissions, or install somewhere else with ZENTERU_APP_DIR=~/Applications zenteru update.",
+                    dir.display()
+                ));
+            }
         }
-        Err(e) => Err(format!(
-            "can't write to {} ({e}), the folder zenteru.app is installed in. fix the folder's permissions, or install somewhere else with ZENTERU_APP_DIR=~/Applications zenteru update.",
-            dir.display()
-        )),
     }
+    // Every name taken: the installer says so itself if it can't write.
+    Ok(())
 }
 
 struct CurlError {
@@ -277,6 +287,23 @@ mod tests {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_install.sh");
         let out = Command::new("/bin/sh").arg(&script).output().expect("run scripts/test_install.sh");
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The probe is never written through a link left under its name: in a
+    /// shared applications folder that would cut a file of ours to nothing.
+    #[test]
+    fn the_probe_does_not_follow_links() {
+        let dir = std::env::temp_dir().join(format!("zenteru-update-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let pid = std::process::id();
+        for name in [format!(".zenteru-update-{pid}"), format!(".zenteru-update-{pid}-0")] {
+            std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+        }
+        assert!(check_writable(&dir).is_ok());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

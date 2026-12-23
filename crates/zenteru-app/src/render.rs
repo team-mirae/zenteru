@@ -240,6 +240,24 @@ impl Frame {
     }
 }
 
+/// Entries a raster cache holds before it is looked over.
+const MAX_CACHED: usize = 1 << 16;
+
+/// Make room for one more entry in a raster cache. What drew something is
+/// bounded by the atlas: when that is full, everything is forgotten. But
+/// text that draws nothing takes no room there (a no-break space, a blank
+/// with variation selectors, an invisible title), and the terminal shows
+/// whatever the output sends: without a limit of their own those entries
+/// pile up for as long as output keeps showing new ones. Past the limit
+/// they go; false when that was not enough and the atlas has to go too.
+fn make_room<K, V>(cache: &mut HashMap<K, Option<V>>) -> bool {
+    if cache.len() < MAX_CACHED {
+        return true;
+    }
+    cache.retain(|_, v| v.is_some());
+    cache.len() < MAX_CACHED / 2
+}
+
 pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -355,6 +373,9 @@ impl Renderer {
         if let Some(g) = self.glyphs.get(&key) {
             return *g;
         }
+        if !make_room(&mut self.glyphs) {
+            self.forget_rasters();
+        }
         let raster = {
             let fonts = self.fonts(scale);
             fonts.rasterize(text, style, cells)
@@ -385,6 +406,16 @@ impl Renderer {
         });
         self.glyphs.insert(key, entry);
         entry
+    }
+
+    /// Empty the atlas and everything that points into it.
+    fn forget_rasters(&mut self) {
+        self.glyphs.clear();
+        self.images.clear();
+        self.ui.clear();
+        self.shelf_x = 0;
+        self.shelf_y = 0;
+        self.shelf_h = 0;
     }
 
     /// Shelf packing; when the atlas is full it is cleared and refilled lazily.
@@ -514,6 +545,9 @@ impl Renderer {
         let entry = match self.ui.get(&key) {
             Some(e) => *e,
             None => {
+                if !make_room(&mut self.ui) {
+                    self.forget_rasters();
+                }
                 let r = self.fonts(scale).rasterize_ui(s, weight, size_px, max_w as f64, color);
                 let e = r.and_then(|u| {
                     let r = u.raster;
@@ -591,3 +625,29 @@ mod unicode_segmentation_shim {
 }
 
 pub fn _unused(_: &dyn CAMetalDrawable) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rasters_of_nothing_do_not_pile_up() {
+        // Every distinct invisible cell text was cached for ever: nothing
+        // to draw, so no atlas space, so never cleared with the atlas.
+        let mut cache: HashMap<String, Option<u8>> = HashMap::new();
+        for i in 0..3 * MAX_CACHED {
+            assert!(make_room(&mut cache), "{i}");
+            cache.insert(format!("\u{a0}{i}"), None);
+            assert!(cache.len() <= MAX_CACHED);
+        }
+        // What was drawn stays until the atlas is cleared…
+        cache.clear();
+        cache.extend((0..100).map(|i| (format!("glyph {i}"), Some(1))));
+        cache.extend((0..MAX_CACHED).map(|i| (format!("blank {i}"), None)));
+        assert!(make_room(&mut cache));
+        assert_eq!(cache.len(), 100);
+        // …and a cache full of drawn glyphs says the atlas has to go.
+        cache.extend((0..MAX_CACHED).map(|i| (format!("drawn {i}"), Some(1))));
+        assert!(!make_room(&mut cache));
+    }
+}

@@ -142,3 +142,32 @@ fn bench_detached_programs() {
     println!("bench: detached: run_detached: caller held first {first:.2} ms, best {best:.2} ms; its programs are waited for (platform::tests::a_detached_program_is_reaped)");
     std::thread::sleep(std::time::Duration::from_millis(300));
 }
+
+/// What poll_sessions reads off a screen each time it changed (up to 120
+/// times a second for a tab that prints), for the password warnings.
+/// "with the command line" is what it always read before, and reads now
+/// only while a password is remembered.
+#[test]
+#[ignore]
+fn bench_changed_screen_check() {
+    use zenteru_term::term::Terminal;
+    let prompt = "\x1b]133;A\x07~/Projects/zenteru % \x1b]133;B\x07cargo build --release -p zenteru-app";
+    let chunk = "0123456789abcdef".repeat(64);
+    for (label, kib) in [("a prompt with a command typed", 0usize), ("a 64 KiB line without a newline", 64), ("a 1 MiB line", 1024), ("a 4 MiB line", 4096)] {
+        let mut t = Terminal::new(480, 118);
+        if kib == 0 {
+            t.feed(prompt.as_bytes());
+        }
+        for _ in 0..kib {
+            t.feed(chunk.as_bytes());
+        }
+        let runs = if kib > 64 { 5 } else { 200 };
+        let (_, with) = time_ms(runs, || {
+            std::hint::black_box(crate::app::screen_texts(&t, true));
+        });
+        let (_, without) = time_ms(runs, || {
+            std::hint::black_box(crate::app::screen_texts(&t, false));
+        });
+        println!("bench: changed screen: {label}: with the command line {:.1} us, without {:.1} us", with * 1e3, without * 1e3);
+    }
+}

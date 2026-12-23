@@ -1012,20 +1012,10 @@ impl App {
                 background_changed.push(s.window_id.clone());
             }
             if changed {
-                // Warnings depend on what's on screen.
-                let (line_before_cursor, edit) = {
-                    let t = s.s.term.lock().unwrap();
-                    let row = t.screen().get(t.cursor.y).map(|r| {
-                        let mut txt = String::new();
-                        for c in r.cells.iter().take(t.cursor.x) {
-                            if !c.is_spacer() {
-                                c.push_text(&mut txt);
-                            }
-                        }
-                        txt
-                    });
-                    (row.unwrap_or_default(), t.edit_line().0)
-                };
+                // Warnings depend on what's on screen. The command line is
+                // read only to look for a remembered password in it.
+                let look = !pw && !self.secrets.is_empty();
+                let (line_before_cursor, edit) = screen_texts(&s.s.term.lock().unwrap(), look);
                 let echo = s.s.echo_on();
                 let (alt, cur_line, editing) = {
                     let t = s.s.term.lock().unwrap();
@@ -1047,7 +1037,7 @@ impl App {
                     s.s.dirty.store(true, Ordering::Release);
                 }
                 s.echo_warning = !pw && prompt_asks_for_secret(&line_before_cursor) && echo;
-                let matched = !pw && self.secrets.matches(&edit);
+                let matched = look && self.secrets.matches(&edit);
                 if !matched {
                     s.confirm_enter = false;
                 }
@@ -3748,6 +3738,24 @@ fn phase_name(p: PromptPhase) -> &'static str {
         PromptPhase::Running => "running",
         PromptPhase::Finished => "finished",
     }
+}
+
+/// What a changed screen is checked for (the password warnings): the text
+/// before the cursor on its row and, `with_command_line`, the command line
+/// being edited. That one is the whole logical line, megabytes of it when
+/// a program prints one very long line, so it is read only when there is
+/// a remembered password to look for in it.
+pub fn screen_texts(t: &zenteru_term::term::Terminal, with_command_line: bool) -> (String, String) {
+    let row = t.screen().get(t.cursor.y).map(|r| {
+        let mut txt = String::new();
+        for c in r.cells.iter().take(t.cursor.x) {
+            if !c.is_spacer() {
+                c.push_text(&mut txt);
+            }
+        }
+        txt
+    });
+    (row.unwrap_or_default(), if with_command_line { t.edit_line().0 } else { String::new() })
 }
 
 fn set_private(p: &std::path::Path) {

@@ -601,6 +601,14 @@ fn insert_delete_repeat_and_tabs() {
     assert_eq!(screen(&term(4, 2, "ab\x1b[5b")), ["abbb", "bbb"]);
     assert_eq!(screen(&term(20, 1, "\tX\t\tY")), ["        X          Y"]);
     assert_eq!(term(20, 1, "\x1b[3g\x1b[1;5H\x1bH\r\tX").cursor.x, 5);
+    // Repeat counts far past the screen end where a count of the screen does.
+    assert_eq!(screen(&term(20, 1, "\x1b[65535IX")), ["                   X"]);
+    assert_eq!(term(20, 1, "\x1b[1;18H\x1b[65535Z").cursor.x, 0);
+    assert_eq!(term(20, 1, "\x1b[1;18H\x1b[2Z").cursor.x, 8);
+    let t = term(7, 3, "ab\x1b[65535b");
+    assert_eq!((screen(&t), t.scrollback.len(), t.cursor.x), (vec!["bbbbbbb".to_string(), "bbbbbbb".into(), "bbb".into()], 9360, 3));
+    let t = term(7, 3, "a한\x1b[5b");
+    assert_eq!(screen(&t), ["a한한한", "한한한", ""]);
     // The alignment test fills the screen.
     assert_eq!(screen(&term(3, 2, "\x1b#8")), ["EEE", "EEE"]);
 }

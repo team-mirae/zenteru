@@ -217,6 +217,11 @@ const DEFAULT_SCROLLBACK: usize = 10_000;
 
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::seeded(cols, rows, crate::lineref::seed())
+    }
+
+    /// `new` with the state of the line-id salt generator given.
+    fn seeded(cols: usize, rows: usize, rng: u64) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
         let a = Attrs::default();
@@ -249,7 +254,7 @@ impl Terminal {
             link_ids: HashMap::new(),
             parser: Some(Parser::new()),
             last_char: None,
-            rng: crate::lineref::seed(),
+            rng,
             prompt: PromptState::default(),
             palette: [None; 256],
             fg_override: None,
@@ -983,7 +988,7 @@ impl Terminal {
             // program asking is the one that just got it back and is
             // starting over (it thinks it is on the primary screen, and
             // will leave only once): that is a plain clear, as in xterm.
-            let own = self.alt_restored.take() == Some(fingerprint(&self.alt));
+            let own = self.alt_restored.take().is_some_and(|f| f == fingerprint(&self.alt));
             let empty = self.alt.iter().all(|r| r.used() == 0);
             if !own && !empty && self.alt_stack.len() < MAX_ALT_DEPTH {
                 self.alt_stack.push(AltFrame {
@@ -1068,7 +1073,8 @@ impl Terminal {
         let dropped = self.dropped;
         // Answers and events from earlier in the same read are still owed.
         let (responses, events) = (std::mem::take(&mut self.responses), std::mem::take(&mut self.events));
-        *self = Terminal::new(c, r);
+        // The salt generator carries on: no need to read /dev/urandom again.
+        *self = Terminal::seeded(c, r, self.rng);
         self.scrollback = sb;
         self.dropped = dropped;
         self.cell_px = px;
@@ -1526,7 +1532,8 @@ impl Perform for Terminal {
                 self.set_x(n(1) - 1)
             }
             ([], 'I') => {
-                for _ in 0..n(0) {
+                // Each tab moves the cursor right until it is at the margin.
+                for _ in 0..n(0).min(self.cols) {
                     self.execute(0x09);
                 }
             }
@@ -1543,7 +1550,7 @@ impl Perform for Terminal {
                 self.cursor.pending_wrap = false;
             }
             ([], 'Z') => {
-                for _ in 0..n(0) {
+                for _ in 0..n(0).min(self.cols) {
                     let mut x = self.cursor.x;
                     while x > 0 {
                         x -= 1;
@@ -1556,7 +1563,17 @@ impl Perform for Terminal {
             }
             ([], 'b') => {
                 if let Some(c) = self.last_char {
-                    for _ in 0..n(0).min(65535) {
+                    let mut left = n(0).min(65535);
+                    if (' '..='~').contains(&c) {
+                        // As a run of text, a stretch of the row at a time.
+                        let run = [c as u8; 256];
+                        while left > 0 {
+                            let now = left.min(run.len());
+                            self.print_run(&run[..now]);
+                            left -= now;
+                        }
+                    }
+                    for _ in 0..left {
                         self.print_char(c);
                     }
                 }

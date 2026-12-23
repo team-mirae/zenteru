@@ -2646,6 +2646,11 @@ impl App {
     pub fn drop_text(&mut self, wid: &str, text: &str) {
         let Some(w) = self.windows.iter().find(|w| w.id == wid) else { return };
         let sid = w.active_session().filter(|_| w.palette.is_none() && w.focus == Focus::Terminal).map(String::from);
+        // The tty is asked now, as for typing: the flag is otherwise as old
+        // as the last tick, and ticks come only when something happens.
+        if let Some(sid) = &sid {
+            self.sync_password_mode(sid);
+        }
         match sid.filter(|sid| self.sessions.get(sid).is_some_and(|s| !s.pwd.active)) {
             Some(_) => self.paste_into_session(wid, text),
             None => self.insert_text(wid, text),

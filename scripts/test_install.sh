@@ -183,6 +183,86 @@ install empty-sum "$empty" PATH="$work/nosum:$work/bin:$PATH"
 check "an empty checksum and a failed shasum are not a match" [ "$status" -ne 0 ]
 check "an empty checksum and a failed shasum keep the old app" is_old "$dir"
 
+# The old app stays whole and in place until the new one is known good.
+dead="$work/release-dead"
+release "$dead" 9.9.9 'exit 1'
+old_app dead
+install dead "$dead"
+check "a zenteru that cannot run stops the install" [ "$status" -ne 0 ]
+check "a zenteru that cannot run keeps the old app" is_old "$dir"
+check "a zenteru that cannot run leaves nothing else behind" only_the_app "$dir"
+
+old_app other-version
+install other-version "$good" ZENTERU_VERSION=v1.2.3
+check "a release that holds another version stops the install" [ "$status" -ne 0 ]
+check "a release that holds another version keeps the old app" is_old "$dir"
+check "a release that holds another version leaves nothing else behind" only_the_app "$dir"
+
+# ditto whose copy into the applications folder fails half-way.
+stub nocopy ditto <<'EOF'
+#!/bin/sh
+[ "$1" != -x ] || exec /usr/bin/ditto "$@"
+mkdir -p "$2/Contents"
+echo half >"$2/Contents/half-copied"
+exit 1
+EOF
+old_app no-copy
+install no-copy "$good" PATH="$work/nocopy:$work/bin:$PATH"
+check "a copy that fails stops the install" [ "$status" -ne 0 ]
+check "a copy that fails keeps the old app" is_old "$dir"
+check "a copy that fails leaves nothing else behind" only_the_app "$dir"
+
+# ditto whose copy is cut short by a hangup, as when the terminal is closed.
+stub hup ditto <<'EOF'
+#!/bin/sh
+[ "$1" != -x ] || exec /usr/bin/ditto "$@"
+mkdir -p "$2/Contents"
+echo half >"$2/Contents/half-copied"
+kill -HUP "$PPID"
+sleep 1
+exit 1
+EOF
+old_app hangup
+install hangup "$good" PATH="$work/hup:$work/bin:$PATH"
+check "a hangup during the copy stops the install" [ "$status" -ne 0 ]
+check "a hangup during the copy keeps the old app" is_old "$dir"
+check "a hangup during the copy leaves nothing else behind" only_the_app "$dir"
+
+# mv that cannot put the new app in place.
+stub noswap mv <<'EOF'
+#!/bin/sh
+case "$1" in
+    */.zenteru-install.*/zenteru.app) exit 1 ;;
+esac
+exec /bin/mv "$@"
+EOF
+old_app no-swap
+install no-swap "$good" PATH="$work/noswap:$work/bin:$PATH"
+check "a new app that cannot be moved in stops the install" [ "$status" -ne 0 ]
+check "a new app that cannot be moved in puts the old app back" is_old "$dir"
+check "a new app that cannot be moved in leaves nothing else behind" only_the_app "$dir"
+
+# mv after which the installer is told to stop: the old app is out, the new
+# one not yet in.
+stub term mv <<'EOF'
+#!/bin/sh
+/bin/mv "$@" || exit 1
+case "$2" in
+    *.old) kill -TERM "$PPID" ;;
+esac
+EOF
+old_app between
+install between "$good" PATH="$work/term:$work/bin:$PATH"
+check "a stop between the two renames ends the install" [ "$status" -ne 0 ]
+check "a stop between the two renames puts the old app back" is_old "$dir"
+check "a stop between the two renames leaves nothing else behind" only_the_app "$dir"
+
+# A relative ZENTERU_APP_DIR still gives a link that works from anywhere.
+mkdir -p "$work/relative"
+(cd "$work/relative" && install relative "$good" ZENTERU_APP_DIR=Applications)
+dir="$work/relative"
+check "the link is absolute for a relative ZENTERU_APP_DIR" [ "$(readlink "$dir/bin/zenteru")" = "$dir/Applications/zenteru.app/Contents/MacOS/zenteru" ]
+
 if [ "$fails" -ne 0 ]; then
     echo "$fails of $checks checks failed"
     exit 1

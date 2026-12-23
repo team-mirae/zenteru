@@ -1456,7 +1456,7 @@ impl Perform for Terminal {
             ([], 'n') => match p.raw(0).unwrap_or(0) {
                 5 => self.respond("\x1b[0n"),
                 6 => {
-                    let y = if self.modes.origin { self.cursor.y - self.top } else { self.cursor.y };
+                    let y = if self.modes.origin { self.cursor.y.saturating_sub(self.top) } else { self.cursor.y };
                     let r = format!("\x1b[{};{}R", y + 1, self.cursor.x + 1);
                     self.respond(&r)
                 }
@@ -2084,6 +2084,14 @@ mod tests {
     fn responses() {
         let mut t = term(10, 5, "\x1b[3;4H\x1b[6n\x1b[c");
         assert_eq!(t.take_responses(), b"\x1b[3;4R\x1b[?62;22c");
+    }
+
+    #[test]
+    fn cursor_report_above_the_top_margin() {
+        // Origin mode with the cursor above the top margin (a restored
+        // cursor, then margins set below it): row 1, not a row below zero.
+        let mut t = term(10, 6, "\x1b[?6h\x1b7\x1b[3;5r\x1b8\x1b[6n");
+        assert_eq!((t.cursor.y, t.take_responses()), (0, b"\x1b[1;1R".to_vec()));
     }
 
     #[test]

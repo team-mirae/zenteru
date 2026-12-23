@@ -3647,6 +3647,7 @@ impl App {
                             .with("drawable_max_ns", s.drawable_max_ns)
                             .with("insts", s.insts)
                             .with("bytes", s.bytes)
+                            .with("buffers", s.buffers)
                     })
                     .with("tabs_asking", self.close_guard.bulk.as_ref().map(|b| b.tabs.len()))
                     .with("glass", self.glass.as_str())

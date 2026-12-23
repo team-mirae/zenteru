@@ -223,7 +223,7 @@ pub fn draw(app: &mut App, wid: &str) {
     let scale = l.scale;
     let s = scale as f32;
     let (cw, ch) = (l.cell_w, l.cell_h);
-    let mut f = Frame::new(rgba(pal::BG, tint));
+    let mut f = renderer.frame(rgba(pal::BG, tint));
     // The status bar and the side panel are a little denser than the terminal.
     let chrome = (tint + 0.12).min(1.0);
     let mut hits = Hits::default();
@@ -1054,6 +1054,7 @@ pub fn draw(app: &mut App, wid: &str) {
     renderer.stats.frames += 1;
     renderer.stats.build_ns += started.elapsed().as_nanos() as u64;
     win.handle.present(renderer, &f, (l.w, l.h));
+    renderer.recycle(f);
 }
 
 fn renderer_ascent(r: &mut crate::render::Renderer, scale: f64) -> f32 {

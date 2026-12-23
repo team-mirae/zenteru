@@ -14,7 +14,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLBlendFactor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
     MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSize, MTLStoreAction,
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLClearColor,
@@ -184,8 +184,9 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[cfg(test)]
     pub fn new(clear: Rgba) -> Self {
-        Frame { insts: Vec::with_capacity(8192), clear }
+        Frame { insts: Vec::new(), clear }
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
@@ -259,6 +260,8 @@ pub struct Stats {
     /// Instances in the last frame; instance bytes handed to Metal in all.
     pub insts: u64,
     pub bytes: u64,
+    /// Instance buffers created.
+    pub buffers: u64,
 }
 
 pub struct Renderer {
@@ -282,7 +285,35 @@ pub struct Renderer {
     /// The Latin font by name (settings: `latin font`); None: SF Mono.
     pub latin_font: Option<String>,
     pub stats: Stats,
+    /// Instance storage of the last frame, for the next one (`frame`).
+    spare: Vec<Inst>,
+    /// Frames in a row that left most of `spare` unused.
+    spare_idle: u32,
+    /// Instance buffers to use again (`instance_buffer`).
+    buffers: Vec<InstBuffer>,
+    /// Counts the frames encoded: a buffer's age.
+    encoded: u64,
 }
+
+/// A Metal buffer of instances, free for another frame once the GPU has
+/// finished the command buffer that last read it.
+struct InstBuffer {
+    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    used: u64,
+}
+
+impl InstBuffer {
+    fn free(&self) -> bool {
+        self.cmd.status().0 >= MTLCommandBufferStatus::Completed.0
+    }
+}
+
+/// A frame's instances are kept for the next frame, and its Metal buffer
+/// for a later one, until frames have been much smaller for this many.
+const KEEP_FRAMES: u32 = 600;
+/// At most this many instance buffers are kept.
+const KEEP_BUFFERS: usize = 6;
 
 /// Point size of UI text (tab titles, the window header, Settings). It
 /// doesn't follow the terminal's font size.
@@ -326,7 +357,71 @@ impl Renderer {
             font_size,
             latin_font: None,
             stats: Stats::default(),
+            spare: Vec::new(),
+            spare_idle: 0,
+            buffers: Vec::new(),
+            encoded: 0,
         }
+    }
+
+    /// An empty frame. It takes over the storage of the last frame given to
+    /// `recycle`, so that building one allocates nothing once that has
+    /// grown to the size of the window.
+    pub fn frame(&mut self, clear: Rgba) -> Frame {
+        Frame { insts: std::mem::take(&mut self.spare), clear }
+    }
+
+    /// Take a drawn frame's storage back for the next one.
+    pub fn recycle(&mut self, frame: Frame) {
+        let mut insts = frame.insts;
+        // Much smaller frames for a while (a window made smaller, a busy
+        // screen cleared): let the room go.
+        let want = insts.len().max(8192);
+        self.spare_idle = if insts.capacity() > 4 * want { self.spare_idle + 1 } else { 0 };
+        insts.clear();
+        if self.spare_idle > KEEP_FRAMES {
+            insts.shrink_to(2 * want);
+            self.spare_idle = 0;
+        }
+        self.spare = insts;
+    }
+
+    /// A buffer holding `frame`'s instances, for the command buffer `cmd`
+    /// to read. The smallest one the GPU is done with that is large enough
+    /// is used again; a new one is made with room to spare, so a screen
+    /// that fills up doesn't need another at every step.
+    fn instance_buffer(&mut self, frame: &Frame, cmd: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let bytes = std::mem::size_of_val(frame.insts.as_slice());
+        self.encoded += 1;
+        let now = self.encoded;
+        // Unused for a long time, or too many: drop the oldest. (The GPU
+        // keeps a buffer it is still reading alive by itself.)
+        self.buffers.retain(|b| now - b.used <= KEEP_FRAMES as u64);
+        while self.buffers.len() >= KEEP_BUFFERS {
+            let oldest = self.buffers.iter().enumerate().min_by_key(|(_, b)| b.used).map(|(i, _)| i).unwrap_or(0);
+            self.buffers.swap_remove(oldest);
+        }
+        let fits = self.buffers.iter().enumerate().filter(|(_, b)| b.buf.length() >= bytes && b.free()).min_by_key(|(_, b)| b.buf.length()).map(|(i, _)| i);
+        let buf = match fits {
+            Some(i) => {
+                let b = &mut self.buffers[i];
+                b.cmd = cmd.clone();
+                b.used = now;
+                b.buf.clone()
+            }
+            None => {
+                let room = (bytes + bytes / 2).max(256 << 10).next_multiple_of(64 << 10);
+                let buf = self.device.newBufferWithLength_options(room, objc2_metal::MTLResourceOptions::StorageModeShared)?;
+                self.stats.buffers += 1;
+                self.buffers.push(InstBuffer { buf: buf.clone(), cmd: cmd.clone(), used: now });
+                buf
+            }
+        };
+        // SAFETY: `buf` is at least `bytes` long, and nothing reads it: it
+        // is new, or the command buffer that read it has completed.
+        unsafe { std::ptr::copy_nonoverlapping(frame.insts.as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>(), bytes) };
+        self.stats.bytes += bytes as u64;
+        Some(buf)
     }
 
     fn make_atlas(device: &ProtocolObject<dyn MTLDevice>, size: u32) -> Retained<ProtocolObject<dyn MTLTexture>> {
@@ -594,16 +689,7 @@ impl Renderer {
         let enc = cmd.renderCommandEncoderWithDescriptor(&pass)?;
         if !frame.insts.is_empty() {
             enc.setRenderPipelineState(&self.pipeline);
-            let bytes = frame.insts.len() * std::mem::size_of::<Inst>();
-            self.stats.bytes += bytes as u64;
-            let buf = unsafe {
-                self.device.newBufferWithBytes_length_options(
-                    NonNull::new(frame.insts.as_ptr() as *mut _).unwrap(),
-                    bytes,
-                    objc2_metal::MTLResourceOptions::StorageModeShared,
-                )
-            };
-            let Some(buf) = buf else {
+            let Some(buf) = self.instance_buffer(frame, &cmd) else {
                 enc.endEncoding();
                 return None;
             };
@@ -653,7 +739,7 @@ mod bench {
         };
         let ascii: Vec<String> = (33u8..127).map(|b| (b as char).to_string()).collect();
         let wide: Vec<String> = "한글텍스트를그리는데드는비용ひらがなカタカナ漢字日本語".chars().map(String::from).collect();
-        let mut f = Frame::new([0.07, 0.06, 0.1, 0.8]);
+        let mut f = r.frame([0.07, 0.06, 0.1, 0.8]);
         for y in 0..ROWS {
             let zenkaku = y % 3 == 2;
             let mut x = 0;
@@ -721,18 +807,19 @@ mod bench {
             let build = (0..20)
                 .map(|_| {
                     let t = Instant::now();
-                    let f = screen(&mut r, fill);
+                    let (f, _) = screen(&mut r, fill);
                     let ms = t.elapsed().as_secs_f64() * 1e3;
-                    drop(f);
+                    r.recycle(f);
                     ms
                 })
                 .fold(f64::MAX, f64::min);
-            let bytes0 = r.stats.bytes;
+            let (bytes0, buffers0) = (r.stats.bytes, r.stats.buffers);
             let [cpu, gpu] = run(&mut r, &tex, &frame, size, 200);
             let mb = (r.stats.bytes - bytes0) as f64 / 200.0 / (1 << 20) as f64;
             println!(
-                "screen {COLS}x{ROWS}, {fill:3}% full: {:6} instances, {mb:5.2} MiB/frame | queue {build:6.3} ms | encode+commit min {:6.3} median {:6.3} ms | gpu min {:6.3} median {:6.3} ms",
+                "screen {COLS}x{ROWS}, {fill:3}% full: {:6} instances, {mb:5.2} MiB/frame, {} new buffers in 200 frames | queue {build:6.3} ms | encode+commit min {:6.3} median {:6.3} ms | gpu min {:6.3} median {:6.3} ms",
                 frame.insts.len(),
+                r.stats.buffers - buffers0,
                 cpu.0,
                 cpu.1,
                 gpu.0,

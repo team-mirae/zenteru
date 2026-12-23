@@ -952,10 +952,14 @@ impl Terminal {
         let (c, r, px) = (self.cols, self.rows, self.cell_px);
         let sb = std::mem::take(&mut self.scrollback);
         let dropped = self.dropped;
+        // Answers and events from earlier in the same read are still owed.
+        let (responses, events) = (std::mem::take(&mut self.responses), std::mem::take(&mut self.events));
         *self = Terminal::new(c, r);
         self.scrollback = sb;
         self.dropped = dropped;
         self.cell_px = px;
+        self.responses = responses;
+        self.events = events;
     }
 
     fn respond(&mut self, s: &str) {
@@ -2092,6 +2096,13 @@ mod tests {
         // cursor, then margins set below it): row 1, not a row below zero.
         let mut t = term(10, 6, "\x1b[?6h\x1b7\x1b[3;5r\x1b8\x1b[6n");
         assert_eq!((t.cursor.y, t.take_responses()), (0, b"\x1b[1;1R".to_vec()));
+    }
+
+    #[test]
+    fn reset_keeps_answers_and_events_already_owed() {
+        let mut t = term(10, 3, "\x1b]2;title\x07\x1b[6n\x1bc");
+        assert_eq!(t.take_responses(), b"\x1b[1;1R");
+        assert_eq!(t.take_events(), [Event::Title("title".into())]);
     }
 
     #[test]

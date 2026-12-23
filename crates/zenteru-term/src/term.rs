@@ -1676,10 +1676,13 @@ fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
+    // Byte by byte: the two bytes after a % can be half of a character
+    // (100%한글), where slicing the str panics.
+    let hex = |c: u8| (c as char).to_digit(16);
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
             }
@@ -1864,6 +1867,19 @@ mod tests {
 
     fn lines(t: &Terminal) -> Vec<String> {
         t.screen().iter().map(Row::text).collect()
+    }
+
+    #[test]
+    fn osc7_percent_signs_that_are_not_escapes() {
+        // A folder called 100%한글: the two bytes after the % are part of a
+        // character, not hex digits.
+        let t = term(20, 2, "\x1b]7;file://host/tmp/100%한글\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/100%한글"));
+        let t = term(20, 2, "\x1b]7;file://host/a%20b%25c%2\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/a b%c%2"));
+        // A sign is not a hex digit.
+        let t = term(20, 2, "\x1b]7;file://host/a%+5b\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/a%+5b"));
     }
 
     #[test]

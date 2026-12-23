@@ -43,7 +43,8 @@ const SETTLE: [Duration; 4] = [Duration::from_millis(16), Duration::from_millis(
 /// ends one can't freeze the window.
 const SYNC_MAX: Duration = Duration::from_millis(150);
 
-/// The least time between two ticks (the timer this replaced ran at 120 Hz).
+/// The least time between two looks at what the sessions printed, and
+/// between two ticks by the clock (the timer this replaced ran at 120 Hz).
 const TICK_MIN: Duration = Duration::from_micros(8333);
 
 /// How often output that nobody can see is looked at.
@@ -496,8 +497,10 @@ pub struct App {
     jobs_rx: std::sync::mpsc::Receiver<JobDone>,
     last_screen_emit: Instant,
     screen_emit_due: Vec<String>,
-    /// When `tick` last ran: the next one keeps its distance (`due`).
+    /// When `tick` last ran, and when one last found that a session had
+    /// printed: what they pace is in `due`.
     ticked: Instant,
+    heard: Instant,
     /// When the status bar's clock next shows another minute.
     minute_at: Instant,
     /// Something happened since the last tick (output, typing, a request):
@@ -601,6 +604,7 @@ impl App {
             last_screen_emit: Instant::now(),
             screen_emit_due: Vec::new(),
             ticked: Instant::now(),
+            heard: Instant::now(),
             minute_at: Instant::now(),
             stirred: true,
             settle: (Instant::now(), 0),
@@ -1039,8 +1043,6 @@ impl App {
 
     /// When `tick` has something to do.
     pub fn due(&self, now: Instant) -> Due {
-        // Whatever asks, ticks keep this far apart.
-        let floor = self.ticked + TICK_MIN;
         let mut work: Option<Instant> = None;
         let mut want = |at: Instant| work = Some(work.map_or(at, |w| w.min(at)));
         // A dirty window is drawn when its display can show another frame.
@@ -1048,21 +1050,24 @@ impl App {
         // One in the middle of a synchronized update waits for its end (a
         // session's output brings that) or for `SYNC_MAX`.
         let held = |w: &Win| w.active_session().and_then(|sid| self.sessions.get(sid)).and_then(|s| s.sync_since).map(|t| t + SYNC_MAX).filter(|t| *t > now);
-        let frame = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| held(w).unwrap_or(w.next_frame).max(floor)).min();
-        if let Some(at) = frame {
+        // Its frame waits for nothing else: not for a tick that drew nothing.
+        if let Some(at) = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| held(w).unwrap_or(w.next_frame)).min() {
             want(at);
         }
-        // What a session printed is looked at when its window can draw it.
-        // Where nobody sees it (a tab that isn't showing, a hidden window)
-        // `UNSEEN_POLL` is soon enough: all that is waiting there is a
-        // title, a bell, an event for a plugin.
+        // What a session printed is looked at when its window can draw it,
+        // and during a flood no more often than `TICK_MIN`. Where nobody
+        // sees it (a tab that isn't showing, a hidden window) `UNSEEN_POLL`
+        // is soon enough: all that is waiting there is a title, a bell, an
+        // event for a plugin.
         for (sid, s) in self.sessions.iter().filter(|(_, s)| s.s.dirty.load(Ordering::Acquire)) {
             let shows = self.windows.iter().find(|w| w.id == s.window_id && w.active_session() == Some(sid.as_str()) && w.handle.is_visible());
-            want(shows.map_or(self.ticked + UNSEEN_POLL, |w| w.next_frame.max(floor)));
+            want(shows.map_or(self.heard + UNSEEN_POLL, |w| w.next_frame.max(self.heard + TICK_MIN)));
         }
+        // What is due by the clock keeps `TICK_MIN` from the last tick,
+        // whatever else goes wrong.
         let next = self.next_deadline();
         if next <= now || self.quit_requested || (self.windows.is_empty() && self.quit_when_empty()) || !self.pending_alerts.is_empty() {
-            want(floor);
+            want(self.ticked + TICK_MIN);
         }
         work.map_or(Due::Later(next), Due::Work)
     }
@@ -1216,7 +1221,7 @@ impl App {
             let changed = s.s.dirty.swap(false, Ordering::AcqRel);
             if changed {
                 printed.push((s.window_id.clone(), s.tab_id.clone(), s.fresh.swap(0, Ordering::AcqRel)));
-                self.stirred = true;
+                (self.stirred, self.heard) = (true, self.ticked);
             }
             // The bell on a tab's title goes away by itself.
             if s.bell.is_some_and(|b| b.elapsed() >= BELL_SHOWN) {

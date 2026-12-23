@@ -4,6 +4,9 @@
 
 pub const MAX_PARAMS: usize = 32;
 const MAX_OSC: usize = 1 << 20;
+/// Intermediate bytes kept for one sequence (a real one has a private
+/// marker and one or two). With more, the sequence is dropped whole.
+const MAX_INTER: usize = 4;
 
 /// CSI parameters. Each entry is a group: a value followed by its
 /// colon-separated sub-parameters.
@@ -137,6 +140,8 @@ pub struct Parser {
     state: State,
     params: Params,
     inter: Vec<u8>,
+    /// More intermediates came than are kept: don't dispatch the sequence.
+    inter_over: bool,
     /// CSI private marker like '?' or '>' goes in `inter` too.
     osc: Vec<u8>,
     dcs_action: char,
@@ -160,6 +165,7 @@ impl Parser {
             state: State::Ground,
             params: Params::default(),
             inter: Vec::new(),
+            inter_over: false,
             osc: Vec::new(),
             dcs_action: '\0',
             dcs: Vec::new(),
@@ -233,6 +239,16 @@ impl Parser {
     fn clear(&mut self) {
         self.params.clear();
         self.inter.clear();
+        self.inter_over = false;
+    }
+
+    /// Keep an intermediate byte, up to `MAX_INTER` of them.
+    fn collect(&mut self, b: u8) {
+        if self.inter.len() < MAX_INTER {
+            self.inter.push(b);
+        } else {
+            self.inter_over = true;
+        }
     }
 
     fn utf8_byte<P: Perform>(&mut self, p: &mut P, b: u8) {
@@ -338,7 +354,7 @@ impl Parser {
             Escape => match b {
                 0x00..=0x1F => p.execute(b),
                 0x20..=0x2F => {
-                    self.inter.push(b);
+                    self.collect(b);
                     self.state = EscInter;
                 }
                 b'[' => {
@@ -362,9 +378,11 @@ impl Parser {
             },
             EscInter => match b {
                 0x00..=0x1F => p.execute(b),
-                0x20..=0x2F => self.inter.push(b),
+                0x20..=0x2F => self.collect(b),
                 0x30..=0x7E => {
-                    p.esc(&self.inter, b);
+                    if !self.inter_over {
+                        p.esc(&self.inter, b);
+                    }
                     self.state = Ground;
                 }
                 _ => self.state = Ground,
@@ -384,12 +402,12 @@ impl Parser {
                     self.state = CsiParam;
                 }
                 b'<'..=b'?' if self.state == CsiEntry => {
-                    self.inter.push(b);
+                    self.collect(b);
                     self.state = CsiParam;
                 }
                 b'<'..=b'?' => self.state = CsiIgnore,
                 0x20..=0x2F => {
-                    self.inter.push(b);
+                    self.collect(b);
                     self.state = CsiInter;
                 }
                 0x40..=0x7E => {
@@ -401,10 +419,12 @@ impl Parser {
             },
             CsiInter => match b {
                 0x00..=0x1F => p.execute(b),
-                0x20..=0x2F => self.inter.push(b),
+                0x20..=0x2F => self.collect(b),
                 0x40..=0x7E => {
                     self.params.finish();
-                    p.csi(&self.params, &self.inter, b as char);
+                    if !self.inter_over {
+                        p.csi(&self.params, &self.inter, b as char);
+                    }
                     self.state = Ground;
                 }
                 _ => self.state = CsiIgnore,
@@ -428,11 +448,11 @@ impl Parser {
                     self.state = DcsParam;
                 }
                 b'<'..=b'?' if self.state == DcsEntry => {
-                    self.inter.push(b);
+                    self.collect(b);
                     self.state = DcsParam;
                 }
                 0x20..=0x2F => {
-                    self.inter.push(b);
+                    self.collect(b);
                     self.state = DcsInter;
                 }
                 0x40..=0x7E => self.dcs_start(b),
@@ -440,7 +460,7 @@ impl Parser {
                 _ => self.state = DcsIgnore,
             },
             DcsInter => match b {
-                0x20..=0x2F => self.inter.push(b),
+                0x20..=0x2F => self.collect(b),
                 0x40..=0x7E => self.dcs_start(b),
                 0x00..=0x1F => {}
                 _ => self.state = DcsIgnore,
@@ -453,7 +473,7 @@ impl Parser {
         self.params.finish();
         self.dcs_action = b as char;
         self.dcs.clear();
-        self.state = State::DcsPass;
+        self.state = if self.inter_over { State::DcsIgnore } else { State::DcsPass };
     }
 
     fn end_string<P: Perform>(&mut self, p: &mut P) {
@@ -648,6 +668,28 @@ mod tests {
         assert_eq!(get(b"\x1b[4:3;0;9m"), [(Some(4), 4), (Some(0), 7), (Some(9), 9), (None, 7)]);
         assert_eq!(get(b"\x1b[;5H"), [(Some(0), 7), (Some(5), 5), (None, 7), (None, 7)]);
         assert_eq!(get(b"\x1b[m"), [(None, 7); 4]);
+    }
+
+    #[test]
+    fn intermediates_are_bounded() {
+        // ESC [ followed by spaces without end grew the buffer by a byte
+        // per byte, for as long as the stream went on.
+        for intro in [&b"\x1b["[..], b"\x1b", b"\x1bP"] {
+            let mut l = Log::default();
+            let mut p = Parser::new();
+            p.advance(&mut l, intro);
+            p.advance(&mut l, &vec![b' '; 100_000]);
+            assert!(p.inter.capacity() <= 64, "{} bytes held", p.inter.capacity());
+            // The sequence that ends it is not taken for a shorter one.
+            p.advance(&mut l, b"q");
+            assert!(l.0.is_empty(), "{:?} dispatched {:?}", String::from_utf8_lossy(intro), l.0);
+            p.advance(&mut l, b"\x1b\\x");
+            assert_eq!(l.0.last().unwrap(), "px");
+            assert!(!l.0.iter().any(|e| e.starts_with("dcs")), "{:?}", l.0);
+        }
+        // The longest real ones still get through.
+        assert_eq!(run(b"\x1b[?1$p"), ["csi?$[[1]]p"]);
+        assert_eq!(run(b"\x1b[1 q"), ["csi [[1]]q"]);
     }
 
     #[test]

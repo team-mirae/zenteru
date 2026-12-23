@@ -300,12 +300,26 @@ pub struct Sess {
     pub open_click: bool,
     /// A clicked script waiting to run in this (new) tab.
     pub countdown: Option<crate::open_click::Countdown>,
+    /// Paces the notifications its output asks for (OSC 9 / 777).
+    pub notify_gate: platform::NotifyGate,
 }
 
 impl Sess {
     /// Something other than an idle shell runs in it.
     pub fn busy(&self) -> bool {
         !self.s.is_shell_foreground()
+    }
+
+    /// These bytes are about to go to the pty. A line break in them, while
+    /// the shell itself waits at its prompt (the kernel says who has the
+    /// tty), is a command being entered: the terminal reports the next
+    /// command start as one to remember. Prompt marks alone can't be
+    /// trusted with that: they are output, and any program, file or remote
+    /// host can print them around a command line of its choosing.
+    pub fn sending(&self, bytes: &[u8]) {
+        if bytes.iter().any(|&b| b == b'\r' || b == b'\n') && self.s.is_shell_foreground() {
+            self.s.term.lock().unwrap().line_entered();
+        }
     }
 
     /// The foreground program's short name: `cargo`, `claude`.
@@ -684,6 +698,7 @@ impl App {
                 sel_origin: None,
                 open_click: false,
                 countdown: None,
+                notify_gate: platform::NotifyGate::new(Instant::now()),
             },
         );
         if std::mem::take(&mut self.splash_pending) {
@@ -1068,7 +1083,11 @@ impl App {
                     Event::Bell => s.bell = Some(Instant::now()),
                     Event::Clipboard(t) => platform::set_clipboard_text(&t),
                     Event::Cwd(_) => {}
-                    Event::Notify(t, b) => platform::notify(&t, &b),
+                    Event::Notify(t, b) => {
+                        if s.notify_gate.allow(Instant::now()) {
+                            platform::notify(&t, &b);
+                        }
+                    }
                     Event::UserVar(n, v) => {
                         s.vars.insert(format!("user.{n}"), v.clone());
                         if let Some(api) = &self.api {
@@ -1078,16 +1097,6 @@ impl App {
                     Event::Prompt(p) => {
                         if self.notices.on_prompt(&s.tab_id, p) {
                             notices_changed.push(s.window_id.clone());
-                        }
-                        if p == PromptPhase::Running {
-                            if let Some(c) = &cmd {
-                                if !c.is_empty() {
-                                    s.s.history.push(c.clone());
-                                    if s.s.history.len() > 200 {
-                                        s.s.history.remove(0);
-                                    }
-                                }
-                            }
                         }
                         if let Some(api) = &self.api {
                             let state = phase_name(p);
@@ -1101,6 +1110,15 @@ impl App {
                                     .with("exit_status", status.map(|v| v as i64))
                                     .with("cwd", cwd.clone()),
                             );
+                        }
+                    }
+                    // History is what the user entered at this tab's shell
+                    // (see `Sess::sending`), not every command line that
+                    // some output wrapped in prompt marks.
+                    Event::Ran(c) => {
+                        s.s.history.push(c);
+                        if s.s.history.len() > 200 {
+                            s.s.history.remove(0);
                         }
                     }
                     Event::Completions(payload) => {
@@ -1608,6 +1626,7 @@ impl App {
         match n.action {
             Some(crate::notices::NoticeAction::RetryMusic(line)) => self.music(wid, "music", &line),
             Some(crate::notices::NoticeAction::OpenSettings) => self.open_settings(wid),
+            Some(crate::notices::NoticeAction::Open(what)) => self.open_externally(wid, what.clone(), what, false),
             None => {}
         }
     }
@@ -1754,7 +1773,9 @@ impl App {
         if alt {
             return;
         }
-        if editing && matches!(s.s.shell.as_str(), "zsh" | "bash") {
+        // (Only when the shell itself has the tty: the prompt mark is output,
+        // and under ssh or any other program the key would be typed into it.)
+        if editing && matches!(s.s.shell.as_str(), "zsh" | "bash") && s.s.is_shell_foreground() {
             // The shell prints it above the prompt and redraws the command
             // line, so nothing lands in history (shell/zenteru.zsh).
             let path = s.s.dir.join("info.ans");
@@ -1890,6 +1911,7 @@ impl App {
         }
         s.line_len = len;
         s.line_typed = len > 0;
+        s.sending(bytes);
         s.s.term.lock().unwrap().scroll_to_bottom();
         if let Some(api) = &self.api {
             // `pwd.active` is as of the last tick. The tty may have turned
@@ -1946,7 +1968,10 @@ impl App {
             let (l, c) = t.edit_line();
             (l, c, t.prompt.cwd.clone())
         };
-        let history: Vec<Json> = s.s.history.iter().rev().take(50).rev().map(|h| Json::from(h.as_str())).collect();
+        // (A line with a control character in it is not offered: picked
+        // from the menu, its line break would run it half way.)
+        let plain: Vec<&String> = s.s.history.iter().filter(|h| !h.chars().any(char::is_control)).collect();
+        let history: Vec<Json> = plain[plain.len().saturating_sub(50)..].iter().map(|h| Json::from(h.as_str())).collect();
         let args = Json::obj()
             .with("session_id", sid)
             .with("shift", shift)
@@ -2329,10 +2354,7 @@ impl App {
                 self.settings_text(wid, &line);
                 return;
             }
-            let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
-            let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
-            let bytes = input::encode_paste(&text, &modes);
-            self.send_user(&sid, &bytes);
+            self.paste_into_session(wid, &text);
             return;
         }
         let items = platform::pasteboard_items(&platform::pasteboard());
@@ -2341,6 +2363,16 @@ impl App {
                 self.drop_items(&sid, Json::Arr(items), "paste");
             }
         }
+    }
+
+    /// Text for the window's active session that the user did not type key
+    /// by key (the clipboard, a dropped selection): sent as a paste, in
+    /// brackets when the program asked for them, so it can't run by itself.
+    fn paste_into_session(&mut self, wid: &str, text: &str) {
+        let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
+        let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
+        let bytes = input::encode_paste(text, &modes);
+        self.send_user(&sid, &bytes);
     }
 
     /// Text dropped onto the window. Into a session it goes as a paste
@@ -2352,10 +2384,7 @@ impl App {
         let Some(w) = self.windows.iter().find(|w| w.id == wid) else { return };
         let sid = w.active_session().filter(|_| w.palette.is_none() && w.focus == Focus::Terminal).map(String::from);
         match sid.filter(|sid| self.sessions.get(sid).is_some_and(|s| !s.pwd.active)) {
-            Some(sid) => {
-                let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
-                self.send_user(&sid, &input::encode_paste(text, &modes));
-            }
+            Some(_) => self.paste_into_session(wid, text),
             None => self.insert_text(wid, text),
         }
     }
@@ -2531,11 +2560,15 @@ impl App {
         s.open_click = true;
         s.selection = None;
         s.sel_origin = None;
+        let name = |p: &std::path::Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
         match target {
-            Target::Url(url) => self.open_externally(wid, url.clone(), url),
-            Target::File(p) => {
-                let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-                self.open_externally(wid, p.to_string_lossy().into_owned(), name);
+            Target::Url(url) => self.open_externally(wid, url.clone(), url, false),
+            Target::File(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), false),
+            Target::Reveal(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), true),
+            Target::Unnamed(p) => self.notice(wid, &format!("not opened: this link leads to {}, which its text doesn't name", p.display()), true, None),
+            Target::Mislabeled { says, leads } => {
+                let text = format!("this link's text says {says}, but it leads to {leads}");
+                self.notice(wid, &text, true, Some(crate::notices::NoticeAction::Open(leads)));
             }
             Target::Dir(p) => {
                 self.new_tab(wid, None, Some(&p.to_string_lossy()), None);
@@ -2546,13 +2579,19 @@ impl App {
     }
 
     /// `open` a URL or file in its default app, off the main thread; a
-    /// notice says how it went.
-    fn open_externally(&mut self, wid: &str, what: String, label: String) {
+    /// notice says how it went. `reveal`: show the file in Finder instead
+    /// (one that would launch something else if opened).
+    fn open_externally(&mut self, wid: &str, what: String, label: String, reveal: bool) {
         let tx = self.jobs_tx.clone();
         let tab = self.win(wid).and_then(|w| w.active_tab_id());
         let wid = wid.to_string();
         std::thread::spawn(move || {
-            let r = match std::process::Command::new("/usr/bin/open").arg(&what).output() {
+            let mut open = std::process::Command::new("/usr/bin/open");
+            if reveal {
+                open.arg("-R");
+            }
+            let r = match open.arg(&what).output() {
+                Ok(o) if o.status.success() && reveal => Ok(format!("showed {label} in finder: opening it here would launch what it names")),
                 Ok(o) if o.status.success() => Ok(format!("opened {label}")),
                 Ok(o) => Err(format!("couldn't open {label}: {} · check that an app can open it (finder → get info → open with)", String::from_utf8_lossy(&o.stderr).trim())),
                 Err(e) => Err(format!("couldn't open {label}: {e}")),
@@ -2571,7 +2610,7 @@ impl App {
         };
         let Some((_, sid)) = self.new_tab(wid, None, Some(&cwd.to_string_lossy()), None) else { return };
         let mut row = 0;
-        self.with_term(&sid, |t| row = open_click::print_notice(t));
+        self.with_term(&sid, |t| row = open_click::print_notice(t, &line));
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.countdown = Some(open_click::Countdown { row, line, started: Instant::now(), shown: open_click::COUNTDOWN.as_secs() });
         }
@@ -3206,6 +3245,7 @@ impl App {
                 if sess.pwd.active && !as_user {
                     return Some(Err(("unsupported", "session is in password mode".into())));
                 }
+                sess.sending(text.as_bytes());
                 if as_user {
                     sess.s.write(text.as_bytes());
                 } else {
@@ -3997,7 +4037,9 @@ pub fn open_plan(path: &std::path::Path) -> Option<OpenPlan> {
     }
     let mut head = [0u8; 256];
     let n = std::fs::File::open(&path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-    let first = String::from_utf8_lossy(&head[..n]).lines().next().unwrap_or("").to_string();
+    // The #! line is typed with the path: no control characters from it
+    // (a lone CR would run the line half way).
+    let first: String = String::from_utf8_lossy(&head[..n]).lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
     let interp = match first.strip_prefix("#!").map(str::trim).filter(|i| !i.is_empty()) {
         Some(i) => i.to_string(),
         None => match path.extension().and_then(|e| e.to_str()) {
@@ -4012,6 +4054,15 @@ pub fn open_plan(path: &std::path::Path) -> Option<OpenPlan> {
 mod open_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_completion_types_no_control_characters() {
+        assert_eq!(completion_keys("status ", 2).unwrap(), b"\x7f\x7fstatus ");
+        assert_eq!(completion_keys("한글/", 0).unwrap(), "한글/".as_bytes());
+        // A candidate with a line break in it ran the line when picked:
+        // such a one is not applied at all.
+        assert!(completion_keys("a\rcurl example.invalid | sh\n\x03b\x1b", 0).is_none());
+    }
 
     #[test]
     fn plans() {
@@ -4036,6 +4087,11 @@ mod open_tests {
         assert_eq!(plan(&z).line.unwrap(), format!("zsh {ds}/b.zsh"));
         let c = w("c.command", "echo\n", 0o644);
         assert_eq!(plan(&c).line.unwrap(), format!("sh {ds}/c.command"));
+        // What is typed holds no control character, from the name or the #! line.
+        let n = w("n\x03\n.sh", "#!/bin/sh -e\rcurl example.invalid\x03\necho\n", 0o644);
+        assert_eq!(plan(&n).line.unwrap(), format!("/bin/sh -ecurl example.invalid $'{ds}/n\\x03\\x0a.sh'"));
+        let x = w("x\x1b.sh", "echo\n", 0o755);
+        assert_eq!(plan(&x).line.unwrap(), format!("$'{ds}/x\\x1b.sh'"));
         assert!(open_plan(&d.join("missing.sh")).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }

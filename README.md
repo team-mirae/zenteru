@@ -57,7 +57,16 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   work). Links open in the default browser, folders in a new tab, files in
   their default app. Scripts open in a new tab in their folder and run
   after `executing shell script in 3 seconds. press any key or abort to
-  cancel.` It works while a program tracks the mouse, too.
+  cancel.`, with the command line that will be typed shown under it. A
+  file that would launch something else when opened
+  (`.terminal`, `.inetloc`, `.fileloc`, `.webloc`, `.url`, `.jar`, a
+  Finder alias) is shown in Finder instead. An OSC 8 link runs a script,
+  launches an app or opens a folder only when its text is that file's
+  name or path, as with `ls --hyperlink`; under other text a notice says
+  where it leads and nothing is opened. A link whose text is a web
+  address on another host than the one it leads to gets a notice with
+  both and an `open anyway` button. It works while a program tracks the
+  mouse, too.
 - **Tabs, Chrome-style.**
   - A single session still shows a tab.
   - Drag a tab to reorder it, drag it out to make a new window, or drop it
@@ -234,7 +243,9 @@ the Python used for plugins.
 
 Shell integration loads automatically for zsh and bash. It is in
 [shell/](shell/) and adds OSC 133/633/7 marks, the setenvvar hooks and
-completion capture.
+completion capture. A working directory reported for another host (OSC 7
+from a shell at the far end of ssh) is ignored: new tabs and paths on
+screen go by this machine's folders.
 
 ## Layout
 

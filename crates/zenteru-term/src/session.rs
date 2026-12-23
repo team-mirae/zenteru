@@ -6,9 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::input::shell_quote;
 use crate::pty::{self, Pty, SpawnOptions};
@@ -66,11 +67,87 @@ impl TermLock {
     }
 }
 
+/// Replies to the program's queries that wait to be written to the pty.
+/// They wait for as long as the program does not read its tty, and output
+/// can ask for them without end (three bytes of query for nine of reply):
+/// past this many bytes, new ones are dropped.
+const MAX_REPLY_BACKLOG: usize = 256 * 1024;
+
+/// Room for `n` more bytes of replies in the writer's queue? Takes it.
+/// (Only the reader thread adds, so checking first cannot overshoot.)
+fn reserve_reply(backlog: &AtomicUsize, n: usize) -> bool {
+    if backlog.load(Ordering::Acquire) + n > MAX_REPLY_BACKLOG {
+        return false;
+    }
+    backlog.fetch_add(n, Ordering::AcqRel);
+    true
+}
+
+/// Printed in a tab whose output made the terminal code panic.
+const PANIC_NOTICE: &[u8] = b"\r\n\x1b[0;7m zenteru: a bug in the terminal was hit here, and some of this output was lost \x1b[0m\r\n";
+
+/// Run `f` on the terminal, stopping a panic in it here. A panic in the
+/// parser or the grid code is a bug, and output from anywhere can be what
+/// finds it. Left alone it ends the pty reader thread with the terminal's
+/// lock held, which poisons the lock: the main thread's next `lock().unwrap()`
+/// then takes down the app and every tab in it. Contained, it costs this
+/// tab the rest of that read: the grid is put back into shape and says so.
+pub fn contained(t: &mut Terminal, f: impl FnOnce(&mut Terminal)) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if catch_unwind(AssertUnwindSafe(|| f(t))).is_err() {
+        t.recover();
+        if catch_unwind(AssertUnwindSafe(|| t.feed(PANIC_NOTICE))).is_err() {
+            t.recover();
+        }
+    }
+}
+
+/// Output is fed in pieces of this size, so the time below can be checked.
+const FEED_PIECE: usize = 256;
+
+/// The longest the reader keeps the terminal's lock while more output
+/// waits: half a frame. A read of ordinary output is parsed well inside it.
+const HOLD_BUDGET: Duration = Duration::from_millis(4);
+
+/// Feed one read's worth of output to the terminal; `reply` gets what
+/// it answers. Returns how often the lock was taken.
+///
+/// Ordinary output goes in under one lock, as a whole: a program's screen
+/// update is not drawn half way. But some sequences cost a screenful of
+/// work for a few bytes (a reset, an erase, a repeat), and a read full of
+/// them took the lock for a second at a time, read after read. The main
+/// thread takes this lock every frame for every tab, so the whole app
+/// stood still for as long as such output came. When the lock has been
+/// held for `HOLD_BUDGET` with output left, it is let go and asked for
+/// again the reader's way (`TermLock::lock_behind`): whoever waits for
+/// it gets it first.
+fn feed_fairly(term: &TermLock, bytes: &[u8], mut reply: impl FnMut(Vec<u8>)) -> usize {
+    let mut rest = bytes;
+    let mut holds = 0;
+    while !rest.is_empty() {
+        let mut t = term.lock_behind().unwrap();
+        let held = Instant::now();
+        holds += 1;
+        while !rest.is_empty() && held.elapsed() < HOLD_BUDGET {
+            let (piece, tail) = rest.split_at(rest.len().min(FEED_PIECE));
+            contained(&mut t, |t| t.feed(piece));
+            rest = tail;
+        }
+        let resp = t.take_responses();
+        drop(t);
+        if !resp.is_empty() {
+            reply(resp);
+        }
+    }
+    holds
+}
+
 pub struct Session {
     pub id: String,
     pub term: Arc<TermLock>,
     pty: Pty,
-    tx: Sender<Vec<u8>>,
+    /// Bytes for the pty, and whether they are a reply (counted in the backlog).
+    tx: Sender<(Vec<u8>, bool)>,
     pub dir: PathBuf,
     pub exited: Arc<AtomicBool>,
     pub dirty: Arc<AtomicBool>,
@@ -145,11 +222,17 @@ impl Session {
         let exited = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(true));
 
-        let (tx, rx) = channel::<Vec<u8>>();
+        let (tx, rx) = channel::<(Vec<u8>, bool)>();
+        let backlog = Arc::new(AtomicUsize::new(0));
         let mut w = p.writer()?;
+        let written = backlog.clone();
         std::thread::Builder::new().name(format!("pty-w-{}", c.id)).spawn(move || {
-            for buf in rx {
-                if w.write_all(&buf).is_err() {
+            for (buf, reply) in rx {
+                let r = w.write_all(&buf);
+                if reply {
+                    written.fetch_sub(buf.len(), Ordering::AcqRel);
+                }
+                if r.is_err() {
                     break;
                 }
             }
@@ -168,14 +251,11 @@ impl Session {
                     Ok(0) => break,
                     Ok(n) => {
                         let Some(term2) = term2.upgrade() else { continue };
-                        let resp = {
-                            let mut t = term2.lock_behind().unwrap();
-                            t.feed(&buf[..n]);
-                            t.take_responses()
-                        };
-                        if !resp.is_empty() {
-                            let _ = tx2.send(resp);
-                        }
+                        feed_fairly(&term2, &buf[..n], |resp| {
+                            if reserve_reply(&backlog, resp.len()) {
+                                let _ = tx2.send((resp, true));
+                            }
+                        });
                         dirty2.store(true, Ordering::Release);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -192,7 +272,7 @@ impl Session {
     /// Bytes typed by the user.
     pub fn write(&self, bytes: &[u8]) {
         if !bytes.is_empty() {
-            let _ = self.tx.send(bytes.to_vec());
+            let _ = self.tx.send((bytes.to_vec(), false));
         }
     }
 
@@ -209,6 +289,10 @@ impl Session {
         {
             let mut t = self.term.lock().unwrap();
             t.cell_px = px;
+            // Reflow walks everything the output has put on screen: a
+            // panic in it would be on the main thread. Should the first
+            // try fail, the second works on a grid put back into shape.
+            contained(&mut t, |t| t.resize(cols as usize, rows as usize));
             t.resize(cols as usize, rows as usize);
         }
         self.pty.resize(cols, rows, (cols * px.0, rows * px.1));
@@ -345,6 +429,83 @@ pub fn valid_env_name(n: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backlog_of_unwritten_replies_is_bounded() {
+        // The writer is stuck (the program does not read its tty) while
+        // output keeps asking: replies are queued up to the limit, then dropped.
+        let backlog = AtomicUsize::new(0);
+        let queued = (0..100_000).filter(|_| reserve_reply(&backlog, 9)).count();
+        assert_eq!(queued, MAX_REPLY_BACKLOG / 9);
+        assert!(backlog.load(Ordering::Acquire) <= MAX_REPLY_BACKLOG);
+        // Once some are written there is room again.
+        backlog.fetch_sub(900, Ordering::AcqRel);
+        assert_eq!((0..1000).filter(|_| reserve_reply(&backlog, 9)).count(), 100);
+    }
+
+    #[test]
+    fn a_panic_while_feeding_stays_in_its_tab() {
+        let term = TermLock::new(Terminal::new(100, 4));
+        {
+            let mut t = term.lock_behind().unwrap();
+            t.feed(b"before\r\n");
+            // What a bug in the parser would do, half way through a read.
+            contained(&mut t, |t| {
+                t.feed(b"half a li");
+                panic!("simulated terminal bug");
+            });
+        }
+        // The lock is not poisoned (that is what took every tab down)…
+        assert!(!term.term.is_poisoned());
+        let mut t = term.lock().unwrap();
+        // …the tab says what happened, and goes on working.
+        let text: String = t.scrollback.iter().chain(t.screen()).map(|r| r.text() + "\n").collect();
+        assert!(text.contains("before") && text.contains("a bug in the terminal was hit here"), "{text}");
+        contained(&mut t, |t| t.feed(b"\x1b[2J\x1b[Hafter"));
+        assert_eq!(t.screen()[0].text(), "after");
+    }
+
+    #[test]
+    fn a_read_of_expensive_output_does_not_keep_the_lock() {
+        // A screenful of copies for nine bytes, over and over: as many as
+        // take some forty times the budget to parse on this machine and
+        // in this build, and no fewer than fill sixteen pieces.
+        let repeat = b"\x1b[65535b";
+        let per_budget = {
+            let mut t = Terminal::new(200, 60);
+            t.feed(b"x");
+            let (start, mut n) = (Instant::now(), 0);
+            while start.elapsed() < HOLD_BUDGET {
+                t.feed(repeat);
+                n += 1;
+            }
+            n
+        };
+        let term = Arc::new(TermLock::new(Terminal::new(200, 60)));
+        let flood = [b"x".as_slice(), &repeat.repeat((40 * per_budget).max(16 * FEED_PIECE / repeat.len() + 1))].concat();
+        let done = Arc::new(AtomicBool::new(false));
+        // Someone else who wants the lock, as the main thread does each frame.
+        let (t2, d2) = (term.clone(), done.clone());
+        let other = std::thread::spawn(move || {
+            let mut got = 0;
+            while !d2.load(Ordering::Acquire) {
+                let _t = t2.lock().unwrap();
+                got += 1;
+            }
+            got
+        });
+        let holds = feed_fairly(&term, &flood, |_| {});
+        done.store(true, Ordering::Release);
+        let got = other.join().unwrap();
+        assert!(holds >= 8, "the lock was taken {holds} times for the whole read");
+        assert!(got >= 8, "the other thread got the lock {got} times meanwhile");
+        // Replies come out whichever way the output is cut up.
+        let mut replies = Vec::new();
+        feed_fairly(&term, &b"\x1b[c".repeat(2000), |r| replies.extend(r));
+        assert_eq!(replies, b"\x1b[?62;22c".repeat(2000));
+        // Nothing to feed, nothing taken.
+        assert_eq!(feed_fairly(&term, b"", |_| {}), 0);
+    }
 
     #[test]
     fn env_names_validated() {

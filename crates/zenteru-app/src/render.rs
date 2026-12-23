@@ -414,6 +414,13 @@ pub const UI_PT: f64 = 13.0;
 /// How many strings' widths are remembered (see `ui_width_pt`).
 const UI_WIDTHS_MAX: usize = 4096;
 
+/// How many strings of UI text keep their rasters. Those that draw
+/// something are dropped when their end of the atlas fills, but a line
+/// that draws nothing (a title of zero-width characters) takes no room
+/// there, and titles come from the output: past this many texts they all
+/// go, as when the atlas is full.
+const UI_TEXTS_MAX: usize = 4096;
+
 impl Renderer {
     pub fn new(font_size: f64) -> Renderer {
         let device = MTLCreateSystemDefaultDevice().expect("no Metal device");
@@ -784,6 +791,10 @@ impl Renderer {
         let entry = match found {
             Some(l) => l.drawn,
             None => {
+                // (A line that draws nothing fills no atlas: see UI_TEXTS_MAX.)
+                if self.ui.len() >= UI_TEXTS_MAX && !self.ui.contains_key(s) {
+                    self.drop_others();
+                }
                 let r = self.fonts(scale).rasterize_ui(s, weight, size_px, max_w as f64, color);
                 let cut = r.as_ref().and_then(|u| u.whole).map_or(Cut::At(at), Cut::Whole);
                 let e = r.and_then(|u| {
@@ -993,5 +1004,31 @@ mod tests {
         }
         let even = keys.len() as u32 / 128;
         assert!(tags.iter().all(|&n| n > even / 2 && n < even * 2), "top bits are uneven: {tags:?}");
+    }
+
+    /// Text that draws nothing takes no room in the atlas, so the atlas
+    /// filling up never drops it, and output decides what is shown: cells
+    /// with a different invisible cluster each, titles of nothing but
+    /// zero-width characters. Both caches have a limit of their own.
+    #[test]
+    #[ignore = "needs CoreText and a Metal device"]
+    fn rasters_of_nothing_do_not_pile_up() {
+        use crate::font::UiWeight;
+        let mut r = Renderer::new(13.0);
+        let mut f = Frame::new([0.0; 4]);
+        // The i-th text of its kind: i in binary, in two characters that draw nothing.
+        let nothing = |i: usize, zero: char, one: char| -> String { format!("{i:b}").chars().map(|c| if c == '0' { zero } else { one }).collect() };
+        for i in 0..3 * UI_TEXTS_MAX {
+            r.ui_text(&mut f, &nothing(i, '\u{200b}', '\u{2060}'), 0.0, 0.0, 31.0, 230.0, [1.0; 4], UiWeight::Regular, 1.0);
+            assert!(r.ui.len() <= UI_TEXTS_MAX, "{} texts after {i}", r.ui.len());
+        }
+        for i in 0..GLYPHS_MAX + GLYPHS_MAX / 8 {
+            r.push_glyph(&mut f, &nothing(i, '\u{200b}', '\u{2060}'), Style::Regular, 1, 0.0, 0.0, [1.0; 4], None, 1.0);
+            assert!(r.glyphs.len() <= GLYPHS_MAX && r.clusters.len() <= GLYPHS_MAX, "{} glyphs, {} clusters after {i}", r.glyphs.len(), r.clusters.len());
+        }
+        // None of it drew anything: the atlas is as empty as it was, so
+        // it is not the atlas that kept the caches small.
+        assert!(f.insts.is_empty());
+        assert_eq!(r.counts().2, (0, 0));
     }
 }

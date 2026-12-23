@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
@@ -123,16 +124,37 @@ pub fn os_version() -> Option<String> {
 
 /// This Mac's host name, as `hostname` prints it (`mini.local`).
 pub fn hostname() -> Option<String> {
-    unsafe extern "C" {
-        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
-    }
-    let mut buf = [0u8; 256];
-    if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    let s = zenteru_term::pty::hostname().trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+/// Notifications that terminal output asks for (OSC 9, OSC 777) start a
+/// process each, and any program can ask. A tab gets a few at once, then
+/// one every few seconds; what comes faster is dropped.
+pub struct NotifyGate {
+    tokens: f64,
+    at: Instant,
+}
+
+impl NotifyGate {
+    const BURST: f64 = 3.0;
+    const EVERY: Duration = Duration::from_secs(5);
+
+    pub fn new(now: Instant) -> NotifyGate {
+        NotifyGate { tokens: Self::BURST, at: now }
+    }
+
+    /// May a notification go out at `now`?
+    pub fn allow(&mut self, now: Instant) -> bool {
+        let earned = now.saturating_duration_since(self.at).as_secs_f64() / Self::EVERY.as_secs_f64();
+        self.tokens = (self.tokens + earned).min(Self::BURST);
+        self.at = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
 }
 
 /// Where `plugins/`, `python/` and `shell/` live: the app bundle's
@@ -322,5 +344,20 @@ mod tests {
     fn version_and_host_name_match_the_commands() {
         assert_eq!(os_version().unwrap(), printed("/usr/bin/sw_vers", &["-productVersion"]));
         assert_eq!(hostname().unwrap(), printed("/bin/hostname", &[]));
+    }
+
+    #[test]
+    fn output_notifications_are_rate_limited() {
+        let t0 = Instant::now();
+        let mut g = NotifyGate::new(t0);
+        // A flood of OSC 9 gets a burst through, not a process each.
+        assert_eq!((0..100_000).filter(|_| g.allow(t0)).count(), 3);
+        // Then one every five seconds.
+        assert!(!g.allow(t0 + Duration::from_secs(4)));
+        assert!(g.allow(t0 + Duration::from_secs(5)));
+        assert!(!g.allow(t0 + Duration::from_secs(5)));
+        // A quiet tab has its burst back, and no more than that.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!((0..100).filter(|_| g.allow(later)).count(), 3);
     }
 }

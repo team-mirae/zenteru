@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: *mut c_void, size: c_int) -> c_int;
     fn proc_name(pid: c_int, buf: *mut c_void, size: u32) -> c_int;
     fn ptsname(fd: c_int) -> *const c_char;
+    fn gethostname(name: *mut c_char, len: usize) -> c_int;
 }
 
 pub struct SpawnOptions<'a> {
@@ -252,6 +253,19 @@ pub fn process_name(pid: i32) -> Option<String> {
     let mut buf = [0u8; 256];
     let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// This machine's host name, as shells put it in OSC 7 (`$HOST`). Asked
+/// for each time: macOS changes it with the network.
+pub fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most the given length into buf, and
+    // the last byte is kept as the terminator.
+    if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 /// The user's login shell (from `SHELL`, falling back to zsh).

@@ -18,6 +18,9 @@ pub enum NoticeAction {
     RetryMusic(String),
     /// Open the settings tab.
     OpenSettings,
+    /// Open this URL or file after all: a link whose text named another
+    /// address (`open_click::Target::Mislabeled`).
+    Open(String),
 }
 
 impl NoticeAction {
@@ -25,6 +28,7 @@ impl NoticeAction {
         match self {
             NoticeAction::RetryMusic(_) => "retry",
             NoticeAction::OpenSettings => "open settings",
+            NoticeAction::Open(_) => "open anyway",
         }
     }
 
@@ -32,6 +36,7 @@ impl NoticeAction {
         match self {
             NoticeAction::RetryMusic(line) => format!("run music {} again", line.trim()).trim_end().to_string(),
             NoticeAction::OpenSettings => "open the settings tab · ⌘,".to_string(),
+            NoticeAction::Open(what) => format!("open {what}"),
         }
     }
 }
@@ -217,5 +222,7 @@ mod tests {
     fn action_labels() {
         assert_eq!(NoticeAction::RetryMusic("next".into()).label(), "retry");
         assert_eq!(NoticeAction::RetryMusic("next".into()).tooltip(), "run music next again");
+        assert_eq!(NoticeAction::Open("https://x.example/".into()).label(), "open anyway");
+        assert_eq!(NoticeAction::Open("https://x.example/".into()).tooltip(), "open https://x.example/");
     }
 }

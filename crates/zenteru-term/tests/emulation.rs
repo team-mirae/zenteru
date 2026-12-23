@@ -10,6 +10,26 @@
 //! and answers lost to a reset), before the hot paths were rewritten for
 //! speed. A mismatch means what a program draws has changed.
 //!
+//! The table was taken again once, when what output may do was bounded
+//! (the merge of sec/term-input). That changed emulation on purpose, and
+//! only there: with each of these switched back, alone and together, all
+//! 1000 seeds ended in the state of the table before.
+//!
+//! - A repeat (REP) past a screenful writes the screenful and the
+//!   remainder: the same screen and cursor, fewer rows scrolled away.
+//! - Reflow keeps the second half of a wide character that ends a line,
+//!   and deleting at a wrap's padding spacer leaves the cell before it.
+//! - A working directory reported for another host (OSC 7) is not taken.
+//! - A reset keeps the scrollback limit, the hyperlink table and the user
+//!   variables.
+//! - An OSC 8 target with a control character in it, or longer than a
+//!   URL gets, is no link. Titles and notifications lose their control
+//!   characters. C1 controls are not printed.
+//! - Events wait in a bounded queue that keeps the latest title, working
+//!   directory and clipboard, one bell of a run and the last prompt
+//!   marks: the stream's events are taken at its steps here, as the app
+//!   takes them once a tick, not after every read.
+//!
 //! To find what changed, run two builds and diff: ZT_SEED=n prints a
 //! readable dump of one seed's final state (with ZT_TRACE set, of the lines
 //! at every resize on the way as well), and ZT_SEEDS=from..to prints one
@@ -303,9 +323,14 @@ fn run(seed: u64, cut: u64) -> String {
             let end = i.saturating_add(n).min(stop);
             t.feed(&data[i..end]);
             log.extend(t.take_responses());
-            events.extend(t.take_events());
             i = end;
         }
+        // Events are taken as the app takes them, now and then, and not
+        // after every read: between two takes the queue keeps the latest
+        // title, one bell of a run and the like (it is bounded), so how
+        // often it is emptied shows in what comes out of it. Where the
+        // reads fell does not.
+        events.extend(t.take_events());
         let trace = |t: &Terminal, what: &str| {
             if std::env::var("ZT_TRACE").is_ok() {
                 let mut s = String::new();
@@ -331,48 +356,49 @@ fn run(seed: u64, cut: u64) -> String {
 /// Seeds per entry of GOLDEN.
 const BATCH: u64 = 25;
 
-/// fnv of the final states of BATCH seeds each, from v0.1.37 and the two fixes.
+/// fnv of the final states of BATCH seeds each: v0.1.37, the two fixes,
+/// and the changes listed at the top.
 const GOLDEN: [u64; 40] = [
-    0x2a25f01bdb3dbbe5,
-    0x47a342ec6b6b2f49,
-    0x02ebe7f7d5ec935f,
-    0xc393691d2eeb36a0,
-    0xdda52bf3c1294286,
-    0xed60c9183638e480,
-    0x9ac548881b9ecf6b,
-    0x05eed0a57ec0e7b5,
-    0x6ac98fe3b96f108e,
-    0xc0cdfc524a6186e2,
-    0x9068cd42fe81ea05,
-    0xbf782c131d597901,
-    0x19cd3f193c935c99,
-    0xd0e70e3a788c8da8,
-    0xe290a00aaaa79627,
-    0x310e077898db96b3,
-    0xe497a033a145ad1d,
-    0x3c4cff3a57bcd7ac,
-    0x8474eca44058b2a9,
-    0xac4e5e0fb52a7b58,
-    0x9cabbbb3307e63be,
-    0xd81caafed620d526,
-    0xf93af37863898251,
-    0xc1b8ce2294007311,
-    0x54943d7da30f5d44,
-    0xd51fdb0633e7d777,
-    0xabe7c47f96ee9374,
-    0xa5cd87b2cf7a54f3,
-    0x4c7a267173a2d9a0,
-    0x0187742676e03764,
-    0x69c7c6a3a8e1dfe6,
-    0xb88623dd1ea99f44,
-    0x3ef1a3c3dbc2a972,
-    0x506ff5d7d968dbe5,
-    0xe7b0a31954f8aff3,
-    0x703c146afb2ac73b,
-    0xe80dfb50669368f2,
-    0xa69e449d21fa0a48,
-    0x6ab4a8d9abf18964,
-    0x8d60e5dcda464893,
+    0xda5fac5bdaa661c1,
+    0x46766767e9d738a3,
+    0x233ed5712c9243d0,
+    0x5ca91dcb608fe660,
+    0x9a26108a8ffc19db,
+    0xf8bbb1995a4b9d65,
+    0xe05af3ada985aed2,
+    0x14f966fc76490a10,
+    0xe23f9bbdb0ae5be4,
+    0x394691fd779e9fca,
+    0x1eed266531b86185,
+    0xc104ded8a739a9d7,
+    0x321ad0337a8c826e,
+    0xb324f86170272de7,
+    0x4d3ff76e7d0dfe39,
+    0x42a2033a74eeae87,
+    0x6a7754f2d3196e41,
+    0xe5b93b83be045d92,
+    0x893dc210c15a3846,
+    0x08f39ed335fbc476,
+    0xf6b3f4fcb62ce1f9,
+    0x7654dba73b600fed,
+    0xd35f6e15e697b3ce,
+    0x78ac20dca73c90d6,
+    0x6af6bce53b3ec2d2,
+    0xd18a5d678d44fa8b,
+    0x19abe2c74a4bc061,
+    0x9e5f4fe571023a09,
+    0xb2b70086915593ce,
+    0x766546f742a220ee,
+    0x61d2b5bc81044446,
+    0xd63bf80fb0c05a17,
+    0xe0e7c2a3ea34074e,
+    0x7f8cbc981924678d,
+    0x262fa4701ea4c652,
+    0x7298791f592a4b22,
+    0x3a802b34052913f4,
+    0x8d6222c161bc06ce,
+    0x1f798410b05e92f7,
+    0xd0ac6a730c6fdfec,
 ];
 
 fn batch(b: u64) -> u64 {
@@ -384,7 +410,7 @@ fn batch(b: u64) -> u64 {
 }
 
 #[test]
-fn random_streams_end_in_the_state_they_did_at_v0_1_37() {
+fn random_streams_end_in_the_pinned_state() {
     if let Ok(seed) = std::env::var("ZT_SEED") {
         let seed: u64 = seed.parse().expect("ZT_SEED is a number");
         println!("{}", run(seed, seed + 1));
@@ -405,7 +431,7 @@ fn random_streams_end_in_the_state_they_did_at_v0_1_37() {
     }
     for (b, want) in GOLDEN.iter().enumerate() {
         let from = b as u64 * BATCH;
-        assert_eq!(batch(b as u64), *want, "seeds {}..{}: not the state v0.1.37 ended in (ZT_SEED=n dumps one seed)", from, from + BATCH);
+        assert_eq!(batch(b as u64), *want, "seeds {}..{}: not the state pinned here (ZT_SEED=n dumps one seed)", from, from + BATCH);
     }
 }
 
@@ -605,8 +631,11 @@ fn insert_delete_repeat_and_tabs() {
     assert_eq!(screen(&term(20, 1, "\x1b[65535IX")), ["                   X"]);
     assert_eq!(term(20, 1, "\x1b[1;18H\x1b[65535Z").cursor.x, 0);
     assert_eq!(term(20, 1, "\x1b[1;18H\x1b[2Z").cursor.x, 8);
+    // (Past a screenful a repeat writes the screenful and the remainder:
+    // the screen and the cursor of all 65535, and one row scrolled away
+    // where 9360 were.)
     let t = term(7, 3, "ab\x1b[65535b");
-    assert_eq!((screen(&t), t.scrollback.len(), t.cursor.x), (vec!["bbbbbbb".to_string(), "bbbbbbb".into(), "bbb".into()], 9360, 3));
+    assert_eq!((screen(&t), t.scrollback.len(), t.cursor.x), (vec!["bbbbbbb".to_string(), "bbbbbbb".into(), "bbb".into()], 1, 3));
     let t = term(7, 3, "a한\x1b[5b");
     assert_eq!(screen(&t), ["a한한한", "한한한", ""]);
     // The alignment test fills the screen.

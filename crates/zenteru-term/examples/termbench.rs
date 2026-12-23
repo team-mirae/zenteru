@@ -6,9 +6,10 @@
 //!
 //! Sections: feed (parser + grid throughput), memory, resize, editline,
 //! costly (input that costs far more than its length), and
-//! two that spawn /bin/cat on a pty and so only run when named: session (a
-//! flood through session.rs with a stand-in UI thread) and pty (what the
-//! pty delivers with nothing parsed). Options: --cols N --rows N (default 480x118, a
+//! three that spawn /bin/cat on a pty and so only run when named: session
+//! (a flood through session.rs with a stand-in UI thread), pty (what the
+//! pty delivers with nothing parsed) and sync (how often a redraw catches
+//! a full-screen program in the middle of a frame). Options: --cols N --rows N (default 480x118, a
 //! full-screen 4K window), --mb N (input size per workload), --runs N (the
 //! minimum is reported: timings on a busy machine are noisy; instructions
 //! and cycles per byte are steadier, and the allocation counts are exact).
@@ -636,6 +637,70 @@ fn session_section(o: &Opts) {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A full-screen program's frames, each inside a synchronized update (mode
+/// 2026), written to the pty 50 times a second, and a stand-in UI thread
+/// that looks for a change 120 times a second and "draws" (holds the lock
+/// for 2 ms) when there is one. How many of those draws catch the screen in
+/// the middle of an update?
+fn sync_section(o: &Opts) {
+    use zenteru_term::session::{Session, SessionConfig};
+    let tmp = std::env::temp_dir().join(format!("zt-bench-{}", std::process::id()));
+    let zdot = tmp.join("zdot");
+    let frames = tmp.join("frames");
+    std::fs::create_dir_all(&zdot).unwrap();
+    std::fs::create_dir_all(&frames).unwrap();
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::set_var("ZDOTDIR", &zdot);
+    }
+    let mut r = Rng(7);
+    let count = 300;
+    let mut bytes = 0;
+    for i in 0..count {
+        let mut frame = Vec::new();
+        gen_tui(&mut r, &mut frame, o.cols, o.rows, i == 0);
+        bytes += frame.len();
+        std::fs::write(frames.join(format!("{i:04}")), &frame).unwrap();
+    }
+    println!("## sync: {count} frames of a full-screen program ({} KiB each on average), 50 a second, {}x{}", bytes / count / 1024, o.cols, o.rows);
+    let s = Session::spawn(SessionConfig {
+        id: "bench-sync".into(),
+        cols: o.cols as u16,
+        rows: o.rows as u16,
+        cell_px: (8, 16),
+        cwd: Some(&tmp),
+        command: Some(&format!("for f in {}/*; do /bin/cat $f; sleep 0.02; done", frames.display())),
+        shell_integration: None,
+        dir: tmp.join("s-sync"),
+        api_socket: None,
+        extra_env: vec![],
+    })
+    .unwrap();
+    let (mut draws, mut mid_update) = (0, 0);
+    let mut next = Instant::now();
+    while !s.exited.load(Relaxed) {
+        if s.dirty.swap(false, Relaxed) {
+            let t = s.term.lock().unwrap();
+            draws += 1;
+            mid_update += t.modes.sync_output as u32;
+            let until = Instant::now() + Duration::from_millis(2);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        }
+        next += Duration::from_micros(8333);
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+    }
+    println!("   draws: {draws}, of which in the middle of an update: {mid_update}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// What the pty itself delivers: cat of a file read with the reader
 /// thread's buffer size and nothing done with the bytes.
 fn pty_section(o: &Opts) {
@@ -720,5 +785,8 @@ fn main() {
     }
     if section == Some("pty") {
         pty_section(&o);
+    }
+    if section == Some("sync") {
+        sync_section(&o);
     }
 }

@@ -14,6 +14,8 @@ import asyncio
 import inspect
 import json
 import os
+import socket
+import struct
 import sys
 from typing import Any, Callable
 
@@ -37,8 +39,33 @@ class ConnectionClosed(Exception):
 
 
 def runtime_dir() -> str:
-    tmp = os.environ.get("TMPDIR") or "/tmp"
+    """``$TMPDIR/zenteru-$UID``; without an absolute ``TMPDIR`` the per-user
+    temporary directory of macOS, as zenteru itself does. Not ``/tmp``,
+    where anyone could have made that directory first."""
+    tmp = os.environ.get("TMPDIR")
+    if not (tmp and os.path.isabs(tmp)):
+        tmp = "/tmp"
+        if sys.platform == "darwin":
+            try:
+                tmp = os.confstr(65537) or tmp  # _CS_DARWIN_USER_TEMP_DIR
+            except (OSError, ValueError):
+                pass
     return os.path.join(tmp, f"zenteru-{os.getuid()}")
+
+
+def peer_uid(sock: Any) -> int | None:
+    """The user the process at the other end of a Unix socket runs as, or
+    None where the platform doesn't say."""
+    try:
+        if sys.platform == "darwin":
+            # LOCAL_PEERCRED: struct xucred {u_int cr_version; uid_t cr_uid; ...}.
+            return struct.unpack_from("=II", sock.getsockopt(0, 0x001, 76))[1]
+        if sys.platform.startswith("linux"):
+            cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            return struct.unpack("3i", cred)[1]
+    except (OSError, struct.error, AttributeError):
+        pass
+    return None
 
 
 def default_socket_path() -> str:
@@ -78,6 +105,12 @@ class Connection:
                       name: str = "complete") -> dict:
         self._reader, self._writer = await asyncio.open_unix_connection(
             path or default_socket_path(), limit=STREAM_LIMIT)
+        # zenteru runs as us: nobody else's socket gets the cookie.
+        uid = peer_uid(self._writer.get_extra_info("socket"))
+        if uid is not None and uid != os.getuid():
+            self._writer.close()
+            self._closed.set()
+            raise ConnectionClosed(f"the server runs as another user (uid {uid})")
         self._read_task = asyncio.create_task(self._read_loop())
         self.server_info = await self.call(
             "auth.hello", {"cookie": cookie if cookie is not None else default_cookie(), "name": name})

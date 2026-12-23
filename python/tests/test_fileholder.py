@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 
@@ -85,6 +86,22 @@ class FileHolderUnitTests(unittest.TestCase):
         parts = shlex.split(text)
         self.assertEqual(parts[0], src)
         self.assertTrue(parts[1].startswith(self.holder.root))
+
+    def test_typed_paths_hold_no_control_characters(self) -> None:
+        # The text is typed into a line editor: quoted or not, a ^C in it
+        # drops the line so far and a line break runs what follows.
+        src = os.path.join(self.permanent, "a\x03curl example.invalid\n.txt")
+        open(src, "w").close()
+        text = self.holder.handle_items([DropItem("file", path=src), data_item()])
+        self.assertFalse(any(ord(c) < 0x20 or 0x7f <= ord(c) < 0xa0 for c in text), repr(text))
+        self.assertTrue(text.startswith(fileholder.quote(src) + " "))
+        # The shells read $'…' back as the same name.
+        for sh in ("/bin/zsh", "/bin/bash"):
+            if os.path.exists(sh):
+                out = subprocess.run([sh, "-c", "printf %s " + fileholder.quote(src)], capture_output=True, check=True).stdout
+                self.assertEqual(out, src.encode(), sh)
+        # Other names are quoted as before.
+        self.assertEqual(fileholder.quote("/tmp/it's"), shlex.quote("/tmp/it's"))
 
     def test_already_held_is_not_transient(self) -> None:
         (path,) = shlex.split(self.holder.handle_items([data_item()]))

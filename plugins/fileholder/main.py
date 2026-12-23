@@ -68,6 +68,33 @@ IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "tiff", "tif", "heic", "heif", "gif", 
 _SAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def _is_control(c: str) -> bool:
+    return ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0
+
+
+def quote(path: str) -> str:
+    """``shlex.quote``, except that a control character is never left raw.
+
+    The text is typed into a line editor, where ^C or a line break act as
+    keys whatever the quotes say: a file named ``a<^C>cmd<newline>`` would
+    run ``cmd``. Such a name is written as ``$'…'`` with escapes (zsh, bash).
+    """
+    if not any(_is_control(c) for c in path):
+        return shlex.quote(path)
+    out = ["$'"]
+    for c in path:
+        if c == "'":
+            out.append("\\'")
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == "!" or _is_control(c):
+            out.append("".join(f"\\x{b:02x}" for b in c.encode("utf-8", "surrogateescape")))
+        else:
+            out.append(c)
+    out.append("'")
+    return "".join(out)
+
+
 def default_transient_roots() -> list[str]:
     """Directories whose contents are considered short-lived."""
     roots = ["/var/folders", "/private/var/folders", "/tmp", "/private/tmp"]
@@ -326,7 +353,7 @@ class FileHolder:
         if not new:
             return None
         self.evict(protect=new)
-        return " ".join(shlex.quote(p) for p in out) + " "
+        return " ".join(quote(p) for p in out) + " "
 
 
 def _human(n: int) -> str:

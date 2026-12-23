@@ -171,3 +171,18 @@ fn bench_changed_screen_check() {
         println!("bench: changed screen: {label}: with the command line {:.1} us, without {:.1} us", with * 1e3, without * 1e3);
     }
 }
+
+/// How many title changes one read from a program can carry: each used to
+/// become a layout event to every subscriber.
+#[test]
+#[ignore]
+fn bench_titles_in_one_read() {
+    use zenteru_term::term::{Event, Terminal};
+    let mut t = Terminal::new(480, 118);
+    // 64 KiB, the reader's buffer, of a program setting one title again and again.
+    let one = "\x1b]0;building\x07";
+    let read = one.repeat(64 * 1024 / one.len());
+    t.feed(read.as_bytes());
+    let titles = t.take_events().iter().filter(|e| matches!(e, Event::Title(_))).count();
+    println!("bench: titles: one 64 KiB read holds {titles} title sequences: {titles} layout events before, 1 at most now (0 when the title is the one already set)");
+}

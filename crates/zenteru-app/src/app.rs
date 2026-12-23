@@ -977,6 +977,7 @@ impl App {
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
         let mut background_changed: Vec<String> = Vec::new();
         let mut notices_changed: Vec<String> = Vec::new();
+        let mut titles_changed = false;
         for sid in sids {
             let Some(s) = self.sessions.get_mut(&sid) else { continue };
             if s.s.exited.load(Ordering::Acquire) {
@@ -1049,10 +1050,11 @@ impl App {
             for e in events {
                 match e {
                     Event::Title(t) => {
+                        // One layout event for the tick, below: a program
+                        // can set its title thousands of times between two
+                        // ticks, or set the one it already has.
+                        titles_changed |= s.title != t;
                         s.title = t;
-                        if let Some(api) = &self.api {
-                            api.emit("layout", None, Json::obj());
-                        }
                     }
                     Event::Bell => s.bell = Some(Instant::now()),
                     Event::Clipboard(t) => platform::set_clipboard_text(&t),
@@ -1110,6 +1112,9 @@ impl App {
                 }
             }
             s.last_phase = phase;
+        }
+        if titles_changed {
+            self.emit("layout", None, Json::obj());
         }
         if !self.screen_emit_due.is_empty() && self.last_screen_emit.elapsed() > Duration::from_millis(33) {
             let due = std::mem::take(&mut self.screen_emit_due);

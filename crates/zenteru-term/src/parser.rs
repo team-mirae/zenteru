@@ -52,24 +52,15 @@ impl Params {
         self.len == 0
     }
 
-    /// Groups of `[value, sub...]`.
-    pub fn groups(&self) -> Vec<&[u16]> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.len {
-            let mut j = i + 1;
-            while j < self.len && self.sub[j] {
-                j += 1;
-            }
-            out.push(&self.vals[i..j]);
-            i = j;
-        }
-        out
+    /// Groups of `[value, sub...]`, in order. Nothing is allocated: this
+    /// runs for every SGR and cursor move a program sends.
+    pub fn groups(&self) -> Groups<'_> {
+        Groups { params: self, at: 0 }
     }
 
     /// The `i`-th top-level parameter, with `default` used for 0 / missing.
     pub fn get(&self, i: usize, default: u16) -> u16 {
-        match self.groups().get(i).map(|g| g[0]) {
+        match self.raw(i) {
             Some(0) | None => default,
             Some(v) => v,
         }
@@ -77,7 +68,34 @@ impl Params {
 
     /// Like `get` but returns 0 when given as 0.
     pub fn raw(&self, i: usize) -> Option<u16> {
-        self.groups().get(i).map(|g| g[0])
+        // The first entry is never a sub-parameter, so the top-level
+        // parameters are the entries not marked as one.
+        (0..self.len).filter(|&k| !self.sub[k]).nth(i).map(|k| self.vals[k])
+    }
+}
+
+/// Iterator over the parameter groups of a `Params`.
+#[derive(Clone)]
+pub struct Groups<'a> {
+    params: &'a Params,
+    at: usize,
+}
+
+impl<'a> Iterator for Groups<'a> {
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<&'a [u16]> {
+        let p = self.params;
+        let i = self.at;
+        if i >= p.len {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < p.len && p.sub[j] {
+            j += 1;
+        }
+        self.at = j;
+        Some(&p.vals[i..j])
     }
 }
 
@@ -414,7 +432,7 @@ mod tests {
             self.0.push(format!(
                 "csi{}{:?}{action}",
                 String::from_utf8_lossy(inter),
-                params.groups()
+                params.groups().collect::<Vec<_>>()
             ));
         }
         fn esc(&mut self, inter: &[u8], b: u8) {
@@ -448,6 +466,30 @@ mod tests {
         assert_eq!(run(b"\x1b[m"), ["csi[]m"]);
         assert_eq!(run(b"\x1b[;5H"), ["csi[[0], [5]]H"]);
         assert_eq!(run(b"\x1b[2 q"), ["csi [[2]]q"]);
+    }
+
+    #[test]
+    fn params_by_position() {
+        struct Get(Vec<(Option<u16>, u16)>);
+        impl Perform for Get {
+            fn print(&mut self, _: char) {}
+            fn execute(&mut self, _: u8) {}
+            fn csi(&mut self, p: &Params, _: &[u8], _: char) {
+                self.0 = (0..4).map(|i| (p.raw(i), p.get(i, 7))).collect();
+            }
+            fn esc(&mut self, _: &[u8], _: u8) {}
+            fn osc(&mut self, _: &[u8]) {}
+            fn dcs(&mut self, _: &Params, _: &[u8], _: char, _: &[u8]) {}
+        }
+        let get = |bytes: &[u8]| {
+            let mut g = Get(Vec::new());
+            Parser::new().advance(&mut g, bytes);
+            g.0
+        };
+        // Sub-parameters belong to their group and are not counted.
+        assert_eq!(get(b"\x1b[4:3;0;9m"), [(Some(4), 4), (Some(0), 7), (Some(9), 9), (None, 7)]);
+        assert_eq!(get(b"\x1b[;5H"), [(Some(0), 7), (Some(5), 5), (None, 7), (None, 7)]);
+        assert_eq!(get(b"\x1b[m"), [(None, 7); 4]);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use zenteru_text::cwidth::char_width;
 
 use crate::base64;
 use crate::cell::{flags, Attrs, Cell, Color, Row};
-use crate::parser::{Params, Parser, Perform};
+use crate::parser::{MAX_PARAMS, Params, Parser, Perform};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum MouseMode {
@@ -1054,15 +1054,13 @@ impl Terminal {
     }
 
     fn sgr(&mut self, params: &Params) {
-        let groups = params.groups();
-        if groups.is_empty() {
+        if params.is_empty() {
             self.cursor.attrs = Attrs { link: self.cursor.attrs.link, ..Attrs::default() };
             return;
         }
         let a = &mut self.cursor.attrs;
-        let mut i = 0;
-        while i < groups.len() {
-            let g = groups[i];
+        let mut groups = params.groups();
+        while let Some(g) = groups.next() {
             match g[0] {
                 0 => *a = Attrs { link: a.link, ..Attrs::default() },
                 1 => a.flags |= flags::BOLD,
@@ -1100,19 +1098,28 @@ impl Terminal {
                 n @ 90..=97 => a.fg = Color::Indexed((n - 90 + 8) as u8),
                 n @ 100..=107 => a.bg = Color::Indexed((n - 100 + 8) as u8),
                 n @ (38 | 48 | 58) => {
-                    let (color, used) = if g.len() > 1 {
-                        (ext_color(&g[1..], true), 0)
+                    let color = if g.len() > 1 {
+                        ext_color(&g[1..], true)
                     } else {
-                        let rest: Vec<u16> = groups[i + 1..].iter().map(|g| g[0]).collect();
-                        let c = ext_color(&rest, false);
-                        let used = match rest.first() {
+                        // Semicolon form: the colour is in the parameters
+                        // that follow (2;r;g;b or 5;n), which are used up.
+                        let mut rest = [0u16; 4];
+                        let mut len = 0;
+                        for g in groups.clone().take(4) {
+                            rest[len] = g[0];
+                            len += 1;
+                        }
+                        let used = match rest[..len].first() {
                             Some(2) => 4,
                             Some(5) => 2,
-                            _ => rest.len(),
+                            Some(_) => MAX_PARAMS,
+                            None => 0,
                         };
-                        (c, used)
+                        if used > 0 {
+                            groups.nth(used - 1);
+                        }
+                        ext_color(&rest[..len], false)
                     };
-                    i += used;
                     if let Some(c) = color {
                         match n {
                             38 => a.fg = c,
@@ -1123,7 +1130,6 @@ impl Terminal {
                 }
                 _ => {}
             }
-            i += 1;
         }
     }
 

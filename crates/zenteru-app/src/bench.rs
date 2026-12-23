@@ -122,3 +122,23 @@ fn bench_splash_after_the_fonts() {
     });
     println!("bench: startup: splash::render once the fonts are loaded: first {first:.2} ms, best {best:.2} ms");
 }
+
+/// A program started and never waited for (how notifications and the
+/// settings page's buttons ran osascript and open), next to run_detached.
+#[test]
+#[ignore]
+fn bench_detached_programs() {
+    let state = |pid: u32| {
+        let out = std::process::Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let mut pid = 0;
+    let (first, best) = time_ms(5, || {
+        pid = std::process::Command::new("/usr/bin/true").spawn().unwrap().id();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    println!("bench: detached: spawn and forget: caller held first {first:.2} ms, best {best:.2} ms; the program is left as {:?} (Z: a zombie until zenteru quits)", state(pid));
+    let (first, best) = time_ms(5, || crate::platform::run_detached(std::process::Command::new("/usr/bin/true")));
+    println!("bench: detached: run_detached: caller held first {first:.2} ms, best {best:.2} ms; its programs are waited for (platform::tests::a_detached_program_is_reaped)");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}

@@ -91,7 +91,19 @@ pub fn input_source_id() -> String {
 pub fn notify(title: &str, body: &str) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(if title.is_empty() { "zenteru" } else { title }));
-    let _ = Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn();
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(script);
+    run_detached(cmd);
+}
+
+/// Run a program nobody waits for the result of. A thread starts it and
+/// waits for it: a child that is never waited for stays a zombie until
+/// zenteru quits, and starting one is a millisecond the main thread
+/// doesn't have to spend.
+pub fn run_detached(mut cmd: Command) {
+    let _ = std::thread::Builder::new().name("detached".into()).spawn(move || {
+        let _ = cmd.status();
+    });
 }
 
 /// The macOS version, as `sw_vers -productVersion` prints it ("15.2").
@@ -205,6 +217,31 @@ mod tests {
     fn printed(program: &str, args: &[&str]) -> String {
         let out = Command::new(program).args(args).output().unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_detached_program_is_reaped() {
+        let dir = std::env::temp_dir().join(format!("zt-detached-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("echo $$ > \"$0\"").arg(&note);
+        run_detached(cmd);
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // Signal 0 reaches a zombie too: it fails only once the program
+        // has ended and been waited for.
+        let reaped = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let pid = std::fs::read_to_string(&note).ok().and_then(|s| s.trim().parse::<i32>().ok());
+            pid.is_some_and(|pid| {
+                let alive = unsafe { kill(pid, 0) };
+                alive != 0
+            })
+        });
+        assert!(reaped, "the program was left a zombie");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

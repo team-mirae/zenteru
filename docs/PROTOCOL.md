@@ -8,7 +8,11 @@ iTerm2's Python API so iTerm2 scripts port with minimal changes (see
 ## Transport
 
 * Unix domain socket. Path is in `ZENTERU_API_SOCKET`
-  (default `$TMPDIR/zenteru-$UID/api.sock`, directory mode 0700).
+  (default `$TMPDIR/zenteru-$UID/api.sock`, directory mode 0700). zenteru
+  only ever uses a directory of its own: when that path is a symlink or
+  someone else's directory it makes `zenteru-$UID-<random>` next to it
+  instead (and without a usable `$TMPDIR`, in the per-user temporary
+  directory of macOS), so prefer the path in `ZENTERU_API_SOCKET`.
 * Framing: one JSON object per line (UTF-8, `\n` terminated, no embedded
   newlines — JSON escapes them).
 * Auth: the first request **must** be `auth.hello` with the cookie from
@@ -16,6 +20,13 @@ iTerm2's Python API so iTerm2 scripts port with minimal changes (see
   inside zenteru get `ZENTERU_API_SOCKET` and `ZENTERU_SESSION_ID` but NOT
   the cookie; a script run by hand from a zenteru shell can still connect
   by reading the cookie file `$TMPDIR/zenteru-$UID/cookie` (mode 0600).
+* Limits: a request line may be 32 MiB; until `auth.hello` has succeeded
+  (which must happen within 10 s of connecting) only 8 KiB. A longer line
+  is answered with `bad_request` and the connection is closed. One
+  connection may hold 256 subscriptions and 256 registrations. A client
+  that sends requests faster than zenteru handles them waits. zenteru
+  never waits for a client to read: one that lets more than 256 MiB of
+  replies and events pile up is disconnected.
 
 ## Message kinds
 
@@ -159,7 +170,10 @@ Kinds:
 * `command` — appears in the command palette (⌘⇧P) as `title`, with its
   `keybinding` beside it. Its `name` param (default: the handler) finds it
   there too, and what is typed after the name is its arguments (`deploy
-  staging`). `keybinding` like `"cmd+shift+e"` optionally binds it. Invoked
+  staging`). The names of zenteru's own commands (`new-tab`, `clear`,
+  `settings`, …) are all reserved: a command registered with one goes by
+  its handler instead. Handlers may not start with `zenteru.`
+  (`rpc.register` answers `bad_request`). `keybinding` like `"cmd+shift+e"` optionally binds it. Invoked
   with `args: {session_id, window_id, tab_id}` plus, from the palette,
   `{line, argv, source: "black_magic"}` (the text after the name;
   `black_magic` is the palette's name on the wire). Return value ignored.
@@ -175,7 +189,11 @@ Kinds:
   session, or pasted when the clipboard holds an image or files but no
   text. `args: {session_id, source: "drop"|"paste", items: [Item]}`.
   Return `{text}` to type that text into the session, or `null` to decline
-  (the next handler, then the built-in "insert quoted paths" runs).
+  (the next handler, then the built-in "insert quoted paths" runs). The
+  text is typed as keys, so quote paths in a way that leaves no control
+  character raw: a file can be named `a⏎rm -rf ~⏎`. The built-in and
+  fileholder write such names as `$'a\x0arm -rf ~\x0a'`. Dropped *text*
+  (no files) is pasted, bracketed when the program asked for it.
   ```
   Item = {kind: "file", path} | {kind: "data", uti, name, base64}
   ```
@@ -232,6 +250,11 @@ Panel events arrive on subscription kind `panel` (`notify.subscribe {kind:"panel
 (user closed the column; the panel still exists) · `{panel_id, type: "closed"}`
 (destroyed). The core never echoes input into the transcript — the plugin
 decides what to show. `panel.update` with `actions: []` removes buttons.
+
+A panel belongs to the connection that created it: its events go to that
+connection's `panel` subscriptions only (what is typed into a panel can be
+a secret meant for one plugin), and `panel.*` calls from any other
+connection answer `not_found`.
 
 ### The command palette (core behaviour)
 ⌘⇧P, the header's `commands` button, the plugins menu, or left ⌘ + right ⌘
@@ -341,21 +364,32 @@ Item = {text,               # what replaces the deleted span
 
 Applying an item: the core discards the IME preedit (`discardMarkedText`),
 sends `delete_before` × DEL (0x7f), then the text (bracketed-paste is NOT
-used, so the shell sees typed keys). The menu is drawn by the core at the
+used, so the shell sees typed keys). Because it is typed as keys, an item
+whose `text` holds a control character (a newline, ⌃C, ESC …) is never
+applied: it is left out of a menu, and an `insert` of one is a
+passthrough. Quote such names for the shell (`$'a\nb'`). `delete_before`
+is capped at 4096. The menu is drawn by the core at the
 cursor in the zencode gradient; Tab/↓ next, ⇧Tab/↑ previous, Enter/→ accept,
 Esc/typing dismisses (typed key then goes to the shell/IME as usual).
 
 When the provider has an `input_sources` match and the IME has preedit,
 Tab is offered to the provider **before** the IME sees it (so one menu can
 merge IME suggestions with shell candidates). `passthrough` then hands
-Tab back to the IME (via `interpretKeyEvents`), not to the shell.
+Tab back to the IME (via `interpretKeyEvents`), not to the shell. In a
+password field no provider is asked, with or without preedit: the IME
+keeps Tab.
 
 ### Shell candidates
 | method | params | result |
 |---|---|---|
 | `session.complete_shell` | `{session_id, line?, cursor?, timeout_ms?}` | `{candidates: [{text, description|null, kind|null}], prefix}` |
 
-Needs zenteru shell integration (zsh, bash). Without `line`, the core
+Needs zenteru shell integration (zsh, bash), and the shell at its prompt:
+unless the integration has marked the prompt as being edited, with nothing
+else in the foreground, no password field and no alternate screen, the call
+answers `unsupported` at once and nothing is written to the pty (anything
+but the shell's line editor would take the query as typed input, Enter
+included). Without `line`, the core
 writes the private key sequence `ESC [ 9234 ~` to the pty (complete the
 shell's own buffer). With `line`/`cursor` (graphemes) it writes
 `ESC [ 9235 ~ base64(line before cursor) ; base64(line after cursor) \n`

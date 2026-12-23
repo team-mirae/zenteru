@@ -51,15 +51,25 @@ _zenteru_cc_emit() {
   printf '\033]1337;ZenteruCompletions=%s\007' "$b64" >/dev/tty 2>/dev/null
 }
 
-# Shell-quote a candidate for insertion (unless the word opened a quote).
+# Shell-quote a candidate for insertion. After an open quote it stays inside
+# that quote: a file called  x"; rm -rf ~; ".txt  or  $(cmd).txt  must come
+# out as one word, not end the quote or start a substitution.
 _zenteru_cc_quote() {
   local s=$1 q=$2
+  local out= ch i
   if [ -n "$q" ]; then
-    _zenteru_cc_REPLY=$q$s
+    for (( i = 0; i < ${#s}; i++ )); do
+      ch=${s:i:1}
+      case $q$ch in
+        \'\') out+="'\\''" ;;
+        \"[\"\\\$\`]) out+="\\$ch" ;;
+        *) out+=$ch ;;
+      esac
+    done
+    _zenteru_cc_REPLY=$q$out
     return
   fi
   # Backslash-escape shell metacharacters (printf %q mangles UTF-8 in bash 3.2).
-  local out= ch i
   for (( i = 0; i < ${#s}; i++ )); do
     ch=${s:i:1}
     case $ch in
@@ -154,9 +164,13 @@ _zenteru_cc_compute() {
     fi
     local func= opts= nospace=
     if [ -n "$spec" ]; then
+      # `complete -p` ends with the command's name, which bash before 5 prints
+      # bare. It is the word typed on the line (the loader above registers
+      # whatever it is given): cut it off, it must never be evaluated.
+      spec=${spec% *}
       eval "local -a sp=($spec)" 2>/dev/null
       local -a cg=()
-      local j=1 n=$(( ${#sp[@]} - 1 ))  # last element is the command name
+      local j=1 n=${#sp[@]}
       while [ $j -lt $n ]; do
         case ${sp[j]} in
           -F) func=${sp[j+1]}; j=$(( j + 2 )) ;;

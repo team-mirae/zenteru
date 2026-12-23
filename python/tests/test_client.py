@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -12,6 +13,7 @@ from helpers import ServerTestCase
 from mock_server import MockServer
 
 import zenteru
+from zenteru import connection
 from zenteru.connection import default_socket_path, find_cookie
 
 
@@ -44,6 +46,30 @@ class ConnectionTests(ServerTestCase):
         env["TMPDIR"] = "/var/tmp-x/"
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(default_socket_path(), f"/var/tmp-x/zenteru-{os.getuid()}/api.sock")
+
+    def test_default_dir_is_not_a_shared_one(self) -> None:
+        # No TMPDIR, or one that is not absolute: where zenteru itself goes
+        # (the per-user temporary directory), never /tmp or the cwd.
+        base = {k: v for k, v in os.environ.items() if k not in ("ZENTERU_API_SOCKET", "TMPDIR")}
+        for extra in ({}, {"TMPDIR": ""}, {"TMPDIR": "relative/tmp"}):
+            with mock.patch.dict(os.environ, {**base, **extra}, clear=True):
+                path = default_socket_path()
+            self.assertTrue(os.path.isabs(path), path)
+            self.assertTrue(path.endswith(f"/zenteru-{os.getuid()}/api.sock"), path)
+            if sys.platform == "darwin":
+                self.assertEqual(os.path.dirname(os.path.dirname(path)), os.confstr(65537).rstrip("/"))
+                self.assertFalse(path.startswith(("/tmp/", "/private/tmp/")), path)
+
+    async def test_the_cookie_only_goes_to_our_own_server(self) -> None:
+        sock = self.conn._writer.get_extra_info("socket")
+        self.assertEqual(connection.peer_uid(sock), os.getuid())
+        hellos = len(self.server.calls)
+        # A server that runs as someone else: refused before auth.hello.
+        with mock.patch.object(connection, "peer_uid", return_value=os.getuid() + 1):
+            with self.assertRaises(zenteru.AuthenticationError):
+                await zenteru.Connection.async_create(self.server.socket_path, self.server.cookie)
+        await self.settle()
+        self.assertEqual(len(self.server.calls), hellos)
 
     async def test_error_mapping(self) -> None:
         with self.assertRaises(zenteru.RPCError) as cm:

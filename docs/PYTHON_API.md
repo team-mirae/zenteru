@@ -23,6 +23,10 @@ zenteru.run_until_complete(main)   # one-shot script
 The connection uses `ZENTERU_API_SOCKET` / `ZENTERU_COOKIE` (set for
 plugins), falling back to `$TMPDIR/zenteru-$UID/api.sock` and the `cookie`
 file next to the socket (so scripts run by hand from a zenteru shell work).
+Without an absolute `TMPDIR` the fallback is the per-user temporary
+directory of macOS, as in zenteru itself, never `/tmp`. Before it sends
+the cookie the client checks who is behind the socket: a server running
+as another user is refused (`AuthenticationError`).
 `run_forever` returns when zenteru closes the connection or on
 SIGTERM/SIGINT/SIGHUP (after cancelling `main`, so `finally` blocks run).
 

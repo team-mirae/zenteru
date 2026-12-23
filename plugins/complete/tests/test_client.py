@@ -13,9 +13,12 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from unittest import mock  # noqa: E402
+
+from complete import client as clientmod  # noqa: E402
 from complete import config as cfgmod  # noqa: E402
 from complete.app import CompletePlugin  # noqa: E402
-from complete.client import Connection, ProtocolError  # noqa: E402
+from complete.client import Connection, ConnectionClosed, ProtocolError  # noqa: E402
 
 COOKIE = "c00kie"
 NEVER = object()
@@ -123,6 +126,23 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.server.stop()
         os.environ.pop("ZENTERU_COMPLETE_CONFIG", None)
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    async def test_the_cookie_only_goes_to_our_own_server(self):
+        self.assertEqual(clientmod.peer_uid(self.conn._writer.get_extra_info("socket")), os.getuid())
+        hellos = len(self.server.calls)
+        with mock.patch.object(clientmod, "peer_uid", return_value=os.getuid() + 1):
+            with self.assertRaises(ConnectionClosed):
+                await Connection().connect(self.server.path, COOKIE)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.server.calls), hellos)
+
+    def test_default_dir_is_not_a_shared_one(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("ZENTERU_API_SOCKET", "TMPDIR")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            path = clientmod.default_socket_path()
+        self.assertTrue(path.endswith(f"/zenteru-{os.getuid()}/api.sock"), path)
+        if sys.platform == "darwin":
+            self.assertFalse(path.startswith(("/tmp/", "/private/tmp/")), path)
 
     async def test_default_registers_no_provider(self):
         kinds = {h: p["kind"] for h, p in self.server.registered.items()}

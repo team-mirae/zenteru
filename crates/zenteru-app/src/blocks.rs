@@ -82,6 +82,23 @@ fn parse_color(v: &Json) -> TextColor {
     }
 }
 
+/// The bytes of an image file: a regular file of at most 64 MiB (one more
+/// byte is read, so the caller sees that a longer one is too long). The
+/// path comes from a plugin and is read on the main thread: a fifo must
+/// not be waited on, nor a device such as /dev/zero read to its end.
+fn read_image_file(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0x0004;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    f.take(MAX_IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Parse a `blocks` array. Images that can't be read or decoded become an
 /// error so the plugin finds out.
 pub fn parse(v: &Json) -> Result<Vec<Block>, String> {
@@ -109,11 +126,7 @@ pub fn parse(v: &Json) -> Result<Vec<Block>, String> {
                     if !path.starts_with('/') {
                         return Err(format!("blocks[{i}]: path must be absolute"));
                     }
-                    let meta = std::fs::metadata(path).map_err(|e| format!("blocks[{i}]: {path}: {e}"))?;
-                    if meta.len() as usize > MAX_IMAGE_BYTES {
-                        return Err(format!("blocks[{i}]: image larger than 64 MiB"));
-                    }
-                    std::fs::read(path).map_err(|e| format!("blocks[{i}]: {path}: {e}"))?
+                    read_image_file(path).map_err(|e| format!("blocks[{i}]: {path}: {e}"))?
                 } else {
                     return Err(format!("blocks[{i}]: image needs base64 or path"));
                 };
@@ -135,4 +148,31 @@ pub fn parse(v: &Json) -> Result<Vec<Block>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_path_is_a_regular_file_of_bounded_size() {
+        let dir = std::env::temp_dir().join(format!("zt-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(p("a.png"), b"not really a png").unwrap();
+        assert_eq!(read_image_file(&p("a.png")).unwrap(), b"not really a png");
+        // A fifo nobody writes to: an answer at once, not a hang.
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(p("pipe")).status().unwrap().success());
+        assert!(read_image_file(&p("pipe")).is_err());
+        // A device that never ends.
+        assert!(read_image_file("/dev/zero").is_err());
+        // A file that grows past the limit while it is read is cut off one
+        // byte past it (and then refused for its size).
+        std::fs::File::create(p("big")).unwrap().set_len(MAX_IMAGE_BYTES as u64 + 4096).unwrap();
+        assert_eq!(read_image_file(&p("big")).unwrap().len(), MAX_IMAGE_BYTES + 1);
+        let err = parse(&Json::parse(&format!(r#"[{{"type":"image","path":"{}"}}]"#, p("big"))).unwrap()).err().unwrap();
+        assert!(err.contains("larger than 64 MiB"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

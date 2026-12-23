@@ -80,6 +80,28 @@ class ZshTests(Fixture, unittest.TestCase):
         self.assertIsNone(VISIBLE_JUNK.search(_strip_redraw(before + after)))
         self.assertEqual(self.sh.buffer_check(), "ls")
 
+    def test_candidates_stay_inside_an_open_quote(self):
+        names = ['q"; touch ran; ".txt', "q$(touch ran).txt", "q`touch ran`.txt", "q'; touch ran; '.txt",
+                 "q sp.txt", "q\\back.txt"]
+        for n in names:
+            open(os.path.join(self.dir, n), "w").close()
+        for quote, close in (('"', '"'), ("'", "'"), ("$'", "'")):
+            data, _, _ = self.sh.complete("cat " + quote + "q")
+            self.sh.clear_line()
+            self.assertEqual(data["prefix"], quote + "q")
+            texts = self._texts(data)
+            self.assertEqual(len(texts), len(names), texts)
+            for t in texts:
+                # What the line becomes: the candidate in place of the raw word,
+                # then the closing quote. One word, naming the file.
+                out = subprocess.run(["zsh", "-f", "-c", "printf %s " + t + close], cwd=self.dir,
+                                     capture_output=True, text=True)
+                self.assertIn(out.stdout, names, t)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")), quote)
+        # A directory keeps its slash, inside the quote.
+        data, _, _ = self.sh.complete('ls "My')
+        self.assertEqual(self._texts(data), ['"My Docs/'])
+
     def test_prefix_and_buffer_unchanged(self):
         data, _, _ = self.sh.complete("ls My")
         self.assertEqual(data["prefix"], "My")
@@ -198,6 +220,30 @@ class BashTests(Fixture, unittest.TestCase):
         self.sh.drain(0.4)
         _, texts, _ = self._compute("svc st")
         self.assertEqual(sorted(texts), ["start", "status", "stop"])
+
+    def test_the_command_word_is_never_evaluated(self):
+        # A completion spec whose name holds a substitution (bash-completion's
+        # loader registers one for whatever command word it is handed), and
+        # `complete -p`, which bash before 5 prints without quoting it.
+        self.sh.send("_tst() { :; }; complete -F _tst 'x$(touch${IFS}ran)'\n")
+        self.sh.drain(0.4)
+        self._compute("x$(touch${IFS}ran) re")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")))
+
+    def test_candidates_stay_inside_an_open_quote(self):
+        names = ['q"; touch ran; ".txt', "q$(touch ran).txt", "q`touch ran`.txt", "q'; touch ran; '.txt",
+                 "q\\back.txt"]
+        for n in names:
+            open(os.path.join(self.dir, n), "w").close()
+        for quote in ('"', "'"):
+            _, texts, _ = self._compute("cat " + quote + "q")
+            self.assertEqual(len(texts), len(names), texts)
+            for t in texts:
+                # What the line becomes: the candidate, then the closing quote.
+                out = subprocess.run(["/bin/bash", "--norc", "-c", "printf %s " + t + quote], cwd=self.dir,
+                                     capture_output=True, text=True)
+                self.assertIn(out.stdout, names, t)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")), quote)
 
     def test_key_binding(self):
         """bash >= 4: the bound key answers; bash 3.2: an empty answer, at once."""

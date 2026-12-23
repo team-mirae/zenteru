@@ -144,7 +144,9 @@ fn write_str(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+            // (U+0085, U+2028 and U+2029 end a line for some readers, as the
+            // C0 controls do: a string must never look like two messages.)
+            c if (c as u32) < 0x20 || c == '\u{85}' || c == '\u{2028}' || c == '\u{2029}' => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -269,7 +271,8 @@ impl P<'_> {
 
     fn hex4(&mut self) -> Result<u32, String> {
         let h = self.b.get(self.i..self.i + 4).ok_or("short \\u escape")?;
-        let s = std::str::from_utf8(h).map_err(|_| "bad \\u")?;
+        // Four hex digits (from_str_radix alone would take "+123").
+        let s = std::str::from_utf8(h).ok().filter(|_| h.iter().all(u8::is_ascii_hexdigit)).ok_or("bad \\u")?;
         let v = u32::from_str_radix(s, 16).map_err(|_| "bad \\u")?;
         self.i += 4;
         Ok(v)
@@ -308,10 +311,15 @@ impl P<'_> {
                             if (0xD800..0xDC00).contains(&cp)
                                 && self.b.get(self.i..self.i + 2) == Some(b"\\u")
                             {
+                                let next = self.i;
                                 self.i += 2;
                                 let lo = self.hex4()?;
                                 if (0xDC00..0xE000).contains(&lo) {
                                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                } else {
+                                    // Not a pair: that escape is a character
+                                    // of its own, read on the next round.
+                                    self.i = next;
                                 }
                             }
                             out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
@@ -370,6 +378,45 @@ mod tests {
         assert_eq!(v.get("b").as_str(), Some("x\"\n한é"));
         assert_eq!(v.get("a").as_arr()[1].as_f64(), Some(2.5));
         assert_eq!(Json::parse(&v.to_string()).unwrap(), v);
+    }
+
+    #[test]
+    fn one_value_is_one_line() {
+        // Whatever a screen, a title or a plugin puts into a string, the
+        // message stays on one line (for splitlines() too).
+        let hostile = "a\nb\r\u{0}\u{1b}]0;x\u{7}\u{b}\u{c}\u{1c}\u{1e}\u{85}\u{2028}\u{2029}\"\\{\"id\":\"srv1\"}";
+        let v = Json::obj().with(hostile, hostile).with("n", Json::Arr(vec![Json::Num(f64::NAN), Json::Num(f64::INFINITY), Json::Num(1e300)]));
+        let line = v.to_string();
+        assert!(!line.chars().any(|c| (c as u32) < 0x20 || c == '\u{85}' || c == '\u{2028}' || c == '\u{2029}'), "{line}");
+        let back = Json::parse(&line).unwrap();
+        assert_eq!(back.get(hostile).as_str(), Some(hostile));
+        // Numbers JSON has no word for become null; a huge one stays a number.
+        assert!(back.get("n").as_arr()[0].is_null() && back.get("n").as_arr()[1].is_null());
+        assert_eq!(back.get("n").as_arr()[2].as_f64(), Some(1e300));
+    }
+
+    #[test]
+    fn limits_and_odd_input() {
+        // Nesting: 128 levels, not the stack's.
+        assert!(Json::parse(&format!("{}1{}", "[".repeat(127), "]".repeat(127))).is_ok());
+        assert!(Json::parse(&format!("{}1{}", "[".repeat(200_000), "]".repeat(200_000))).is_err());
+        assert!(Json::parse(&"[".repeat(200_000)).is_err());
+        // Numbers: no panic, no wrap-around.
+        assert_eq!(Json::parse("1e999").unwrap().as_i64(), None);
+        assert_eq!(Json::parse("1e300").unwrap().as_i64(), Some(i64::MAX));
+        assert_eq!(Json::parse("-1e300").unwrap().as_i64(), Some(i64::MIN));
+        for bad in ["-", "1e", "+1", "0x10", "NaN", "Infinity", "--1"] {
+            assert!(Json::parse(bad).is_err(), "{bad}");
+        }
+        // A key given twice: the last one counts.
+        assert_eq!(Json::parse(r#"{"a":1,"a":2}"#).unwrap().get("a").as_i64(), Some(2));
+        // An escape takes four hex digits; half a surrogate pair is U+FFFD
+        // and does not swallow the escape after it.
+        for bad in [r#""\u+041""#, r#""\u00g1""#, r#""\u12""#] {
+            assert!(Json::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(Json::parse(r#""\ud83d\u0041\udc00""#).unwrap(), Json::Str("\u{fffd}A\u{fffd}".into()));
+        assert_eq!(Json::parse(r#""\ud83d\ud83d\ude00""#).unwrap(), Json::Str("\u{fffd}😀".into()));
     }
 
     #[test]

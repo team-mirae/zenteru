@@ -13,6 +13,8 @@ import inspect
 import json
 import logging
 import os
+import socket
+import struct
 import sys
 import tempfile
 from typing import Any, Awaitable, Callable, Optional, Union
@@ -36,10 +38,42 @@ Handler = Callable[[dict], Awaitable[Any]]
 _EARLY_EVENT_LIMIT = 256
 
 
+def _temp_root() -> str:
+    """Where zenteru puts its runtime directory: ``$TMPDIR`` when it is an
+    absolute path, else the per-user temporary directory of macOS. Not
+    ``/tmp``, where anyone could have made ``zenteru-$UID`` first."""
+    tmp = os.environ.get("TMPDIR")
+    if tmp and os.path.isabs(tmp):
+        return tmp
+    if sys.platform == "darwin":
+        try:
+            user_tmp = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR
+        except (OSError, ValueError):
+            user_tmp = None
+        if user_tmp and os.path.isabs(user_tmp):
+            return user_tmp
+    return tempfile.gettempdir()
+
+
 def default_runtime_dir() -> str:
     """``$TMPDIR/zenteru-$UID`` — where the socket and cookie live by default."""
-    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
-    return os.path.join(tmp, f"zenteru-{os.getuid()}")
+    return os.path.join(_temp_root(), f"zenteru-{os.getuid()}")
+
+
+def peer_uid(sock: Any) -> Optional[int]:
+    """The user the process at the other end of a Unix socket runs as, or
+    None where the platform doesn't say."""
+    try:
+        if sys.platform == "darwin":
+            # LOCAL_PEERCRED: struct xucred {u_int cr_version; uid_t cr_uid; ...}.
+            cred = sock.getsockopt(0, 0x001, 76)
+            return struct.unpack_from("=II", cred)[1]
+        if sys.platform.startswith("linux"):
+            cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            return struct.unpack("3i", cred)[1]
+    except (OSError, struct.error, AttributeError):
+        pass
+    return None
 
 
 def default_socket_path() -> str:
@@ -145,6 +179,14 @@ class Connection:
         self._reader, self._writer = await asyncio.open_unix_connection(
             self.socket_path, limit=MAX_LINE_BYTES
         )
+        # zenteru runs as us. A socket that someone else is behind (planted
+        # where ours was expected) gets neither the cookie nor a hearing.
+        uid = peer_uid(self._writer.get_extra_info("socket"))
+        if uid is not None and uid != os.getuid():
+            await self.async_close()
+            raise AuthenticationError(
+                "unauthorized", f"the server at {self.socket_path} runs as another user (uid {uid})"
+            )
         self._read_task = asyncio.get_running_loop().create_task(self._read_loop())
         cookie = self._cookie or find_cookie(self.socket_path)
         if not cookie:

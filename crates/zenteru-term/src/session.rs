@@ -213,6 +213,16 @@ impl Session {
         self.pty.foreground_pid().is_none_or(|p| p == self.pty.pid)
     }
 
+    /// The shell itself is reading a command line: its integration marked
+    /// the prompt (OSC 133;B), nothing runs in front of it and the
+    /// alternate screen is off. Only then are zenteru's private key
+    /// sequences (ESC [ 9234 ~ …) read by the widgets bound to them;
+    /// anything else in the foreground would take them as typed text.
+    pub fn at_prompt(&self) -> bool {
+        let t = self.term.lock().unwrap();
+        t.prompt.phase == crate::term::PromptPhase::Editing && !t.alt_screen() && self.is_shell_foreground()
+    }
+
     // ---- setenvvar store ----
 
     pub fn env_set(&mut self, name: &str, value: &str) -> io::Result<()> {
@@ -297,6 +307,40 @@ mod tests {
         assert!(!valid_env_name("1X"));
         assert!(!valid_env_name("A-B"));
         assert!(!valid_env_name("A;rm"));
+    }
+
+    #[test]
+    fn at_prompt_follows_the_shell_marks() {
+        let dir = std::env::temp_dir().join(format!("zt-sess-prompt-{}", std::process::id()));
+        let s = Session::spawn(SessionConfig {
+            id: "s1".into(),
+            cols: 40,
+            rows: 5,
+            cell_px: (8, 16),
+            cwd: None,
+            // Nothing marked; then a prompt (A, B); then a command running (C).
+            command: Some("sleep 0.3; printf '\\033]133;A\\007$ \\033]133;B\\007'; sleep 1.5; printf '\\033]133;C\\007run'; sleep 1"),
+            shell_integration: None,
+            dir: dir.clone(),
+            api_socket: None,
+            extra_env: vec![],
+        })
+        .unwrap();
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..1000 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {what}");
+        };
+        assert!(!s.at_prompt(), "no prompt was marked yet");
+        wait("the prompt", &|| s.at_prompt());
+        wait("the command", &|| s.term.lock().unwrap().screen()[0].text().contains("run"));
+        assert!(!s.at_prompt(), "a command is running");
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -98,6 +98,45 @@ class FileHolderUnitTests(unittest.TestCase):
         (path,) = shlex.split(self.holder.handle_items([DropItem("file", path=d)]))
         self.assertTrue(os.path.isfile(os.path.join(path, "a.txt")))
 
+    def test_names_cannot_type_keys(self) -> None:
+        # A file called "a⌃Ccurl evil|sh⏎.png" next to a held screenshot:
+        # what is typed must not contain ⌃C or Enter.
+        src = os.path.join(self.permanent, "a\x03curl evil|sh\r.png")
+        open(src, "w").close()
+        text = self.holder.handle_items([DropItem("file", path=src), data_item()])
+        self.assertFalse(any(ord(c) < 0x20 or ord(c) == 0x7F for c in text), repr(text))
+        self.assertTrue(text.startswith("$'" + self.permanent + "/a\\x03curl evil|sh\\x0d.png' "), repr(text))
+        # zsh and bash read the name back unchanged.
+        import subprocess
+
+        for shell, plain in (("/bin/zsh", "-f"), ("/bin/bash", "--norc")):
+            for name in (src, "it's\n\\ \x85한글", "$(id) `id`", "wow!\n"):
+                out = subprocess.run([shell, plain, "-c", "printf %s " + fileholder.quote_path(name)], capture_output=True, check=True)
+                self.assertEqual(out.stdout.decode(), name, shell)
+        self.assertEqual(fileholder.quote_path("/tmp/my file's.png"), shlex.quote("/tmp/my file's.png"))
+        self.assertEqual(fileholder.quote_path("a!b\n"), "$'a\\x21b\\x0a'")
+
+    def test_links_in_a_held_directory_are_left_alone(self) -> None:
+        # A dropped folder holding a link to a directory outside it: the
+        # copy keeps the link, and the directory it points to its mode.
+        outside = os.path.join(self.permanent, "shared")
+        os.mkdir(outside, 0o755)
+        d = os.path.join(self.transient, "bundle")
+        os.makedirs(os.path.join(d, "sub"))
+        os.symlink(outside, os.path.join(d, "link"))
+        (path,) = shlex.split(self.holder.handle_items([DropItem("file", path=d)]))
+        self.assertTrue(os.path.islink(os.path.join(path, "link")))
+        self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(path, "sub")).st_mode), 0o700)
+
+    def test_only_regular_files_are_copied(self) -> None:
+        fifo = os.path.join(self.transient, "pipe")
+        os.mkfifo(fifo)
+        # Declined at once (the path is passed on as it is), nothing held.
+        with self.assertLogs("fileholder", level="ERROR"):
+            self.assertIsNone(self.holder.handle_items([DropItem("file", path=fifo)]))
+        self.assertEqual(os.listdir(self.holder.root), [])
+
     def test_cap_evicts_oldest(self) -> None:
         first = shlex.split(self.holder.handle_items([data_item(b"a" * 400)]))[0]
         second = shlex.split(self.holder.handle_items([data_item(b"b" * 400)]))[0]

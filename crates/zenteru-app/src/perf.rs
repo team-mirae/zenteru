@@ -686,9 +686,11 @@ fn perf_atlas() {
     // rasters that are gone.
     let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
     redraw(&mut r, &t, &l);
+    // (Each title at two widths, a raster each: the renderer remembers no
+    // more than 4096 texts, and that many titles don't fill the atlas.)
     let mut n = 0;
     while r.counts().2.0 + r.counts().2.1 + 2 * 19 < 4096 {
-        r.ui_text(&mut f, &title(n), 0.0, 0.0, 31.0, 230.0, [1.0; 4], UiWeight::Regular, 1.0);
+        r.ui_text(&mut f, &title(n / 2), 0.0, 0.0, 31.0, 230.0 + (n % 2) as f32, [1.0; 4], UiWeight::Regular, 1.0);
         n += 1;
     }
     // The last rows now hold text never drawn before.

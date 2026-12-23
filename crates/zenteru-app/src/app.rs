@@ -1759,7 +1759,9 @@ impl App {
         if alt {
             return;
         }
-        if editing && matches!(s.s.shell.as_str(), "zsh" | "bash") {
+        // (Only when the shell itself has the tty: the prompt mark is output,
+        // and under ssh or any other program the key would be typed into it.)
+        if editing && matches!(s.s.shell.as_str(), "zsh" | "bash") && s.s.is_shell_foreground() {
             // The shell prints it above the prompt and redraws the command
             // line, so nothing lands in history (shell/zenteru.zsh).
             let path = s.s.dir.join("info.ans");

@@ -100,7 +100,7 @@ def quote_path(path: str) -> str:
     for c in path:
         if c in "'\\":
             out.append("\\" + c)
-        elif unicodedata.category(c) == "Cc":
+        elif unicodedata.category(c) == "Cc" or c == "!":  # (bash 3.2 expands history inside $'…')
             out.extend(f"\\x{b:02x}" for b in c.encode("utf-8"))
         else:
             out.append(c)

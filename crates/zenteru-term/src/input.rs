@@ -302,7 +302,8 @@ pub fn shell_quote(s: &str) -> String {
         for c in s.chars() {
             match c {
                 '\'' | '\\' => out.extend(['\\', c]),
-                c if c.is_control() => {
+                // (! too: bash 3.2 expands history inside $'…'.)
+                c if c.is_control() || c == '!' => {
                     for b in c.encode_utf8(&mut [0; 4]).bytes() {
                         out.push_str(&format!("\\x{b:02x}"));
                     }
@@ -370,6 +371,8 @@ mod tests {
         // A file called "a⌃Ccurl evil|sh⏎.png" must not type ⌃C and Enter.
         assert_eq!(shell_quote("/tmp/a\x03curl evil|sh\r.png"), r"$'/tmp/a\x03curl evil|sh\x0d.png'");
         assert_eq!(shell_quote("it's\n\\\u{85}"), r"$'it\'s\x0a\\\xc2\x85'");
+        assert_eq!(shell_quote("a!b\n"), r"$'a\x21b\x0a'");
+        assert_eq!(shell_quote("a!b"), "'a!b'");
         for hostile in ["a\nb", "a\x1b[201~b", "a\x15b", "a\x7fb", "\u{9b}"] {
             assert!(!shell_quote(hostile).chars().any(char::is_control), "{hostile:?}");
         }
@@ -378,7 +381,7 @@ mod tests {
     #[test]
     fn a_quoted_name_is_the_same_name_to_the_shell() {
         for (shell, plain) in [("/bin/zsh", "-f"), ("/bin/bash", "--norc")] {
-            for name in ["a\x03b\rc", "it's\n\\ \u{85}한글", "tab\there", "$(id) `id` 'q'"] {
+            for name in ["a\x03b\rc", "it's\n\\ \u{85}한글", "tab\there", "$(id) `id` 'q'", "wow!\n"] {
                 let line = format!("printf %s {}", shell_quote(name));
                 let out = std::process::Command::new(shell).args([plain, "-c", &line]).output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&out.stdout), name, "{shell}: {line}");

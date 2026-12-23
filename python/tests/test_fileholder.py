@@ -110,10 +110,11 @@ class FileHolderUnitTests(unittest.TestCase):
         import subprocess
 
         for shell, plain in (("/bin/zsh", "-f"), ("/bin/bash", "--norc")):
-            for name in (src, "it's\n\\ \x85한글", "$(id) `id`"):
+            for name in (src, "it's\n\\ \x85한글", "$(id) `id`", "wow!\n"):
                 out = subprocess.run([shell, plain, "-c", "printf %s " + fileholder.quote_path(name)], capture_output=True, check=True)
                 self.assertEqual(out.stdout.decode(), name, shell)
         self.assertEqual(fileholder.quote_path("/tmp/my file's.png"), shlex.quote("/tmp/my file's.png"))
+        self.assertEqual(fileholder.quote_path("a!b\n"), "$'a\\x21b\\x0a'")
 
     def test_links_in_a_held_directory_are_left_alone(self) -> None:
         # A dropped folder holding a link to a directory outside it: the

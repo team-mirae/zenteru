@@ -576,7 +576,9 @@ impl Terminal {
     fn split_wide(&mut self, y: usize, x: usize) {
         let a = self.erase_attrs();
         let row = &mut self.grid()[y];
-        if x > 0 && x < row.cells.len() && row.cells[x].is_spacer() {
+        // (A spacer whose left neighbour is not wide is wrap padding: the
+        // cell before it belongs to another character.)
+        if x > 0 && x < row.cells.len() && row.cells[x].is_spacer() && row.cells[x - 1].is_wide() {
             row.cells[x - 1] = Cell::blank(&a);
             row.cells[x] = Cell::blank(&a);
         }
@@ -1774,6 +1776,11 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
             }
         } else {
             let mut used = cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
+            // A zenkaku character that ends the line keeps its second half
+            // (a spacer counts as blank).
+            if used > 0 && cells[used - 1].is_wide() && cells.get(used).is_some_and(Cell::is_spacer) {
+                used += 1;
+            }
             if is_cursor_row {
                 used = used.max(cursor.0);
             }
@@ -2267,5 +2274,23 @@ mod tests {
         // In range it still counts from the margin.
         let mut t = term(10, 10, "\x1b[5;9r\x1b[?6h\x1b[2;3H\x1b[6n");
         assert_eq!(t.take_responses(), b"\x1b[2;3R");
+    }
+
+    #[test]
+    fn a_wide_character_keeps_its_second_half() {
+        // Reflow counted the spacer of a line's last zenkaku character as
+        // trailing blank and dropped it…
+        let mut t = term(10, 3, "ab한\r\nx");
+        t.resize(12, 3);
+        let r = &t.screen()[0];
+        assert!(r.cells[2].is_wide() && r.cells[3].is_spacer());
+        // …so typing over the second half no longer cleared the first.
+        t.feed(b"\x1b[1;4HZ");
+        assert_eq!(lines(&t)[0], "ab Z");
+        // Deleting at the wrap padding in the last column took the cell
+        // before it (another character's spacer) for the padding's first half.
+        let t = term(6, 3, "abc한한\x1b[1;6H\x1b[P");
+        let r = &t.screen()[0];
+        assert!(r.cells[3].is_wide() && r.cells[4].is_spacer());
     }
 }

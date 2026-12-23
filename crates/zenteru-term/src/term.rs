@@ -1879,10 +1879,11 @@ fn hex_encode(s: &str) -> String {
 /// index). `floor` is a row index whose logical line must stay at or below
 /// the top of the screen; its new row index is returned alongside.
 ///
-/// Most rows are lines of their own that fit the new width as well: those
-/// are handed on as they are, buffer and all. Only a line that is
-/// soft-wrapped, too long for the new width or under the cursor has its
-/// cells gathered and laid out again.
+/// Most rows come out as they went in, and those are handed on as they
+/// are, buffer and all: a line of its own that fits the new width, and at
+/// an unchanged width (only the number of rows changed) the rows of a
+/// soft-wrapped line too. Only a line that has to be laid out again, or
+/// is under the cursor, has its cells gathered for `rewrap`.
 fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize, floor: Option<usize>) -> (Vec<Row>, (usize, usize), Option<usize>) {
     let mut out: Vec<Row> = Vec::with_capacity(lines.len());
     let mut new_cursor = (0, 0);
@@ -1891,67 +1892,69 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize,
     let mut first_end = None;
     let mut cursor_end = None;
 
-    // The logical line being gathered: its cells, where each source row's
-    // cells start among them (with that row's stamp), and what is on it.
-    let mut cur: Vec<Cell> = Vec::new();
-    let mut starts: Vec<(usize, u128)> = Vec::new();
-    let mut cur_has = false;
-    let mut cur_floor = false;
-    let mut cursor_off = 0usize;
+    // The logical line at hand. Its rows are handed on one by one for as
+    // long as that is what laying them out again would give (`passed`
+    // counts them); once it is not, they are taken back and gathered.
+    let mut line = Gathered::default();
+    let mut passed = 0;
+    // The row handed on last gave up its padding spacer: the wide
+    // character that did not fit has to be what comes next.
+    let mut wide_next = false;
+    let mut line_floor = false;
 
     let mut lines = lines.into_iter().enumerate().peekable();
     while let Some((i, row)) = lines.next() {
         let is_cursor_row = i == cursor.1;
-        cur_floor |= Some(i) == floor;
+        line_floor |= Some(i) == floor;
         let (wrapped, id) = (row.wrapped, row.id);
-        let mut cells = row.cells.into_vec();
+        let last_of_all = lines.peek().is_none();
+        let (mut cells, pad) = line_cells(row, is_cursor_row.then_some(cursor.0), old_cols);
+        let first = out.len() - passed;
+
+        // Would this row come out of `rewrap` as it is? Not with a wide
+        // character in the last column, which moves to the next row.
+        let in_last_column = cells.len() + pad.is_some() as usize;
+        let mut same = line.rows.is_empty()
+            && !is_cursor_row
+            && (in_last_column < cols || (in_last_column == cols && !cells.last().is_some_and(Cell::is_wide)))
+            && (passed == 0 || (!cells.is_empty() && (!wide_next || cells[0].is_wide())));
         if wrapped {
-            // A row that continues on the next one is as wide as the screen was.
-            if cells.len() < old_cols {
-                cells.resize_with(old_cols, Cell::default);
-            }
-            // Drop a wrap padding spacer (a spacer not preceded by a wide cell).
-            if let Some(last) = cells.last() {
-                let n = cells.len();
-                if last.is_spacer() && !(n >= 2 && cells[n - 2].is_wide()) {
-                    cells.pop();
-                }
-            }
-        } else {
-            let mut used = cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
-            if is_cursor_row {
-                // Blanks up to the cursor stay (a cursor saved at another
-                // size can be past the margin: the row never was).
-                used = used.max(cursor.0.min(old_cols));
-            }
-            if cells.len() < used {
-                cells.resize_with(used, Cell::default);
-            }
-            cells.truncate(used);
+            // A row of a soft-wrapped line stays a row only if it is as
+            // wide as the new screen (so the width has not changed), with
+            // more of the line to come after it, and a padding spacer only
+            // as `rewrap` would put it back.
+            same &= in_last_column == cols && !last_of_all && pad.as_ref().is_none_or(|p| *p == padding_spacer());
         }
-        let first = out.len();
-        // A wide character in the last column is the one thing that has to
-        // move in a row no longer than the new width.
-        let fits = cells.len() < cols || (cells.len() == cols && !cells[cols - 1].is_wide());
-        if !wrapped && starts.is_empty() && !is_cursor_row && fits {
-            out.push(Row { cells: cells.into(), wrapped: false, id });
-        } else {
-            if is_cursor_row {
-                cursor_off = cur.len() + cursor.0;
-                cur_has = true;
-            }
-            starts.push((cur.len(), id));
-            cur.append(&mut cells);
-            if wrapped && lines.peek().is_some() {
+        if same {
+            wide_next = pad.is_some();
+            cells.extend(pad);
+            out.push(Row { cells: cells.into(), wrapped, id });
+            passed += 1;
+            if wrapped {
                 continue;
             }
-            let total = cur.len();
-            let landed = rewrap(&mut cur, &starts, cols, &mut out, cur_has.then_some(cursor_off));
-            if cur_has {
+        } else {
+            // Take back the rows of this line handed on so far.
+            for row in out.drain(first..).collect::<Vec<_>>() {
+                let id = row.id;
+                let (cells, _) = line_cells(row, None, old_cols);
+                line.push(cells, id);
+            }
+            if is_cursor_row {
+                line.cursor = Some(line.total + cursor.0);
+            }
+            line.push(cells, id);
+            if wrapped && !last_of_all {
+                passed = 0;
+                continue;
+            }
+            let (total, at) = (line.total, line.cursor.take());
+            let landed = rewrap(&mut line, cols, &mut out, at);
+            if let Some(off) = at {
                 new_cursor = landed.unwrap_or_else(|| {
                     // Past the end of the content.
                     let last = out.len() - 1;
-                    let x = out[last].cells.len() + cursor_off.saturating_sub(total);
+                    let x = out[last].cells.len() + off.saturating_sub(total);
                     if x >= cols {
                         for _ in 0..x / cols {
                             out.last_mut().unwrap().wrapped = true;
@@ -1964,10 +1967,9 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize,
                 });
                 cursor_end = Some(out.len());
             }
-            starts.clear();
-            cur_has = false;
         }
-        if std::mem::take(&mut cur_floor) {
+        passed = 0;
+        if std::mem::take(&mut line_floor) {
             new_floor = Some(first);
         }
         first_end.get_or_insert(out.len());
@@ -1989,39 +1991,103 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize,
     (out, new_cursor, new_floor)
 }
 
-/// Lay the cells of one logical line out in rows of `cols`, appended to
-/// `out`. `starts` is where each source row's cells begin among them, with
-/// the row's stamp: a rewrapped row lands when its first cell's source row
-/// did. Returns where the cell at index `cursor` went, as (column, row).
-fn rewrap(cells: &mut Vec<Cell>, starts: &[(usize, u128)], cols: usize, out: &mut Vec<Row>, cursor: Option<usize>) -> Option<(usize, usize)> {
-    let total = cells.len();
+/// The cells of a logical line, row by row as they were stored.
+#[derive(Default)]
+struct Gathered {
+    rows: Vec<Vec<Cell>>,
+    /// Where each row's cells start among all of them, and the row's stamp.
+    starts: Vec<(usize, u128)>,
+    total: usize,
+    /// Index of the cell under the cursor, if the cursor is on this line.
+    cursor: Option<usize>,
+}
+
+impl Gathered {
+    fn push(&mut self, cells: Vec<Cell>, id: u128) {
+        self.starts.push((self.total, id));
+        self.total += cells.len();
+        self.rows.push(cells);
+    }
+}
+
+/// The spacer that fills the last column when a wide character has to
+/// wrap (`print_char` gives it the erase colour; reflow makes plain ones).
+fn padding_spacer() -> Cell {
+    Cell { flags: flags::SPACER, ..Cell::default() }
+}
+
+/// What a row adds to its logical line. A row that continues on the next
+/// one counts for the full old width, less the padding spacer a wrapped
+/// wide character left in its last column, which is returned beside the
+/// cells. The last row of a line ends at its last cell that is not blank,
+/// or at the cursor (`cursor` is its column, if it is on this row).
+fn line_cells(row: Row, cursor: Option<usize>, old_cols: usize) -> (Vec<Cell>, Option<Cell>) {
+    let mut cells = row.cells.into_vec();
+    let mut pad = None;
+    if row.wrapped {
+        if cells.len() < old_cols {
+            cells.resize_with(old_cols, Cell::default);
+        }
+        // A padding spacer is a spacer not preceded by a wide cell.
+        let n = cells.len();
+        if cells.last().is_some_and(Cell::is_spacer) && !(n >= 2 && cells[n - 2].is_wide()) {
+            pad = cells.pop();
+        }
+    } else {
+        let mut used = cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
+        if let Some(x) = cursor {
+            // Blanks up to the cursor stay (a cursor saved at another size
+            // can be past the margin: the row never was).
+            used = used.max(x.min(old_cols));
+        }
+        if cells.len() < used {
+            cells.resize_with(used, Cell::default);
+        }
+        cells.truncate(used);
+    }
+    (cells, pad)
+}
+
+/// Lay the cells of a logical line out in rows of `cols`, appended to
+/// `out`, and leave `line` empty. A row lands when the source row of its
+/// first cell did. Returns where the cell at index `cursor` went, as
+/// (column, row).
+fn rewrap(line: &mut Gathered, cols: usize, out: &mut Vec<Row>, cursor: Option<usize>) -> Option<(usize, usize)> {
+    let total = std::mem::take(&mut line.total);
+    let mut cells = line.rows.drain(..).flatten();
     let mut landed = None;
-    let mut source = 0;
-    let mut stamp = starts.first().map_or(0, |s| s.1);
-    let mut row: Vec<Cell> = Vec::with_capacity(cols.min(total));
-    for (i, c) in cells.drain(..).enumerate() {
-        while source + 1 < starts.len() && starts[source + 1].0 <= i {
+    // The wide character that did not fit at the end of the row before.
+    let mut carried: Option<Cell> = None;
+    let (mut first, mut source) = (0, 0);
+    loop {
+        let mut row: Vec<Cell> = Vec::with_capacity(cols.min(total - first));
+        row.extend(carried.take());
+        row.extend(cells.by_ref().take(cols - row.len()));
+        // A wide character in the last column goes on the next row and a
+        // padding spacer takes its place.
+        if row.len() == cols && row[cols - 1].is_wide() && !(row[cols - 1].is_spacer() && row[cols - 2].is_wide()) {
+            carried = row.pop();
+        }
+        let n = row.len();
+        if carried.is_some() {
+            row.push(padding_spacer());
+        }
+        while source + 1 < line.starts.len() && line.starts[source + 1].0 <= first {
             source += 1;
         }
-        let w = if c.is_wide() { 2 } else { 1 };
-        // The second half of a wide character goes where the first did.
-        let second_half = c.is_spacer() && row.last().is_some_and(Cell::is_wide);
-        if !second_half && row.len() + w > cols {
-            if row.len() < cols {
-                let mut pad = Cell::default();
-                pad.flags = flags::SPACER;
-                row.push(pad);
-            }
-            let next = Vec::with_capacity(cols.min(total - i));
-            out.push(Row { cells: std::mem::replace(&mut row, next).into(), wrapped: true, id: stamp });
-            stamp = starts[source].1;
+        let id = line.starts[if first == 0 { 0 } else { source }].1;
+        if let Some(at) = cursor.filter(|at| (first..first + n).contains(at)) {
+            landed = Some((at - first, out.len()));
         }
-        if cursor == Some(i) {
-            landed = Some((row.len(), out.len()));
+        first += n;
+        let more = first < total;
+        out.push(Row { cells: row.into(), wrapped: more, id });
+        if !more {
+            break;
         }
-        row.push(c);
     }
-    out.push(Row { cells: row.into(), wrapped: false, id: stamp });
+    drop(cells);
+    line.starts.clear();
     landed
 }
 
@@ -2178,13 +2244,16 @@ mod tests {
             (seed % n.max(1) as u64) as usize
         };
         let cell = |c: char, f: u16| Cell { c, flags: f, ..Cell::default() };
-        for case in 0..30_000 {
-            let (old_cols, cols) = (2 + below(11), 2 + below(11));
+        for case in 0..60_000 {
+            // A third of the time only the number of rows changes.
+            let old_cols = 2 + below(11);
+            let cols = if below(3) == 0 { old_cols } else { 2 + below(11) };
             let mut rows: Vec<Row> = Vec::new();
             for _ in 0..below(10) {
                 let wrapped = below(10) < 4;
                 let mut cells: Vec<Cell> = Vec::new();
-                let len = if below(4) == 0 { old_cols } else { below(old_cols + 1) };
+                // Soft-wrapped rows are mostly full, as printing leaves them.
+                let len = if below(4) == 0 || (wrapped && below(4) != 0) { old_cols } else { below(old_cols + 1) };
                 while cells.len() < len {
                     match below(20) {
                         0..=7 => cells.push(cell((b'a' + below(26) as u8) as char, 0)),
@@ -2201,6 +2270,15 @@ mod tests {
                         18 if below(3) == 0 => cells.push(cell('日', flags::WIDE)),
                         _ => cells.push(cell('x', flags::BOLD)),
                     }
+                }
+                // A wide character that did not fit left a padding spacer,
+                // plain or in the erase colour, and starts the next row.
+                if wrapped && cells.len() == old_cols && below(3) == 0 {
+                    cells[old_cols - 1] = if below(4) == 0 { Cell { bg: Color::Indexed(4), ..cell(' ', flags::SPACER) } } else { cell(' ', flags::SPACER) };
+                }
+                if rows.last().is_some_and(|r: &Row| r.wrapped && r.cells.last().is_some_and(Cell::is_spacer)) && below(4) != 0 && cells.len() >= 2 {
+                    cells[0] = cell('語', flags::WIDE);
+                    cells[1] = cell(' ', flags::SPACER);
                 }
                 rows.push(Row { cells: cells.into(), wrapped, id: [0, 0, 7, 8, 9, 10][below(6)] });
             }

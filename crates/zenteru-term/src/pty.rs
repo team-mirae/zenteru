@@ -178,9 +178,18 @@ impl Drop for Pty {
     fn drop(&mut self) {
         self.hangup();
         let mut st = 0;
-        unsafe {
-            waitpid(self.pid, &mut st, WNOHANG);
+        let reaped = unsafe { waitpid(self.pid, &mut st, WNOHANG) };
+        if reaped != 0 {
+            return;
         }
+        // The shell is still on its way out (the tab was closed under it).
+        // Wait for it on a thread of its own: left unwaited it stays a
+        // zombie, holding a slot in the process table until zenteru quits.
+        let pid = self.pid;
+        let _ = std::thread::Builder::new().name("pty-reap".into()).stack_size(64 << 10).spawn(move || {
+            let mut st = 0;
+            while unsafe { waitpid(pid, &mut st, 0) } < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+        });
     }
 }
 
@@ -255,5 +264,31 @@ mod tests {
         fn process_cwd_ok(&self) -> bool {
             process_cwd(self.pid).is_some_and(|p| p.ends_with("tmp"))
         }
+    }
+
+    #[test]
+    fn a_shell_hung_up_on_is_reaped() {
+        let pty = Pty::spawn(&SpawnOptions {
+            program: "/bin/sh",
+            args: vec!["-c".into(), "sleep 30".into()],
+            login: false,
+            cwd: None,
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            px: (0, 0),
+        })
+        .unwrap();
+        let pid = pty.pid;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(pty);
+        // Signal 0 reaches a zombie too: it fails only once the process
+        // has been waited for.
+        let gone = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let alive = unsafe { kill(pid, 0) };
+            alive != 0
+        });
+        assert!(gone, "the shell was left a zombie");
     }
 }

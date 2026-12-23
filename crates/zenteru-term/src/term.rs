@@ -1527,6 +1527,12 @@ impl Terminal {
 
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
+        // C1 controls (U+0080..U+009F, two bytes in UTF-8) are not acted
+        // on, and they are not text either: on screen they would be
+        // invisible cells that every copy of the text carries along.
+        if ('\u{80}'..='\u{9f}').contains(&c) {
+            return;
+        }
         self.print_char(c);
     }
 
@@ -2759,6 +2765,20 @@ mod tests {
         t.resize(7, 3);
         assert_eq!(lines(&t)[0], "ok");
         assert!(t.scrollback.iter().any(|r| r.text() == "three"));
+    }
+
+    #[test]
+    fn c1_controls_are_not_text() {
+        // U+0080..U+009F arrive as two UTF-8 bytes and were put on screen
+        // as one-column characters: invisible, but in every copy of the
+        // text (CSI as one character, for whatever reads it next).
+        let mut t = term(10, 1, "a\u{9b}b\u{85}\u{90}c\u{9c}");
+        assert_eq!(lines(&t)[0], "abc");
+        assert_eq!(t.cursor.x, 3);
+        assert_eq!(t.text_range((0, 0), (0, 10)), "abc       ");
+        // Latin-1 letters next to them are text as ever.
+        t.feed("\r\u{a0}é\u{7e}".as_bytes());
+        assert_eq!(t.cursor.x, 3);
     }
 
     #[test]

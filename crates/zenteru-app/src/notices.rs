@@ -103,6 +103,11 @@ impl Board {
         gone
     }
 
+    /// When the next notice goes away on its own.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.notices.iter().filter_map(|n| n.until).min()
+    }
+
     pub fn dismiss(&mut self, id: u64) -> Option<Notice> {
         let i = self.notices.iter().position(|n| n.id == id)?;
         Some(self.notices.remove(i))

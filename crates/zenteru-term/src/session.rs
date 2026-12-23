@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::input::shell_quote;
@@ -151,6 +151,7 @@ pub struct Session {
     pub dir: PathBuf,
     pub exited: Arc<AtomicBool>,
     pub dirty: Arc<AtomicBool>,
+    wake: Arc<OnceLock<crate::Waker>>,
     pub shell: String,
     env_names: Vec<String>,
     pub history: Vec<String>,
@@ -244,6 +245,13 @@ impl Session {
         // survived the hang-up still holds the tty. What such a program
         // prints from then on is read and dropped, as it always was.
         let (term2, exited2, dirty2, tx2) = (Arc::downgrade(&term), exited.clone(), dirty.clone(), tx.clone());
+        let wake = Arc::new(OnceLock::<crate::Waker>::new());
+        let wake2 = wake.clone();
+        let woke = move || {
+            if let Some(w) = wake2.get() {
+                w()
+            }
+        };
         std::thread::Builder::new().name(format!("pty-r-{}", c.id)).spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -256,7 +264,11 @@ impl Session {
                                 let _ = tx2.send((resp, true));
                             }
                         });
-                        dirty2.store(true, Ordering::Release);
+                        // One call for all the output between two looks
+                        // at `dirty`: a flood doesn't wake anyone per read.
+                        if !dirty2.swap(true, Ordering::AcqRel) {
+                            woke();
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -264,9 +276,18 @@ impl Session {
             }
             exited2.store(true, Ordering::Release);
             dirty2.store(true, Ordering::Release);
+            woke();
         })?;
 
-        Ok(Session { id: c.id, term, pty: p, tx, dir: c.dir, exited, dirty, shell: shell_name, env_names: Vec::new(), history: Vec::new() })
+        Ok(Session { id: c.id, term, pty: p, tx, dir: c.dir, exited, dirty, wake, shell: shell_name, env_names: Vec::new(), history: Vec::new() })
+    }
+
+    /// Have `wake` called from the reader thread when the program printed
+    /// and `dirty` was clear (so once, until whoever clears it has looked),
+    /// and when the session ends. The first call wins. Output from before
+    /// this was called is told by `dirty` alone.
+    pub fn on_output(&self, wake: crate::Waker) {
+        let _ = self.wake.set(wake);
     }
 
     /// Bytes typed by the user.
@@ -545,6 +566,67 @@ mod tests {
         wait("the prompt", &|| s.at_prompt());
         wait("the command", &|| s.term.lock().unwrap().screen()[0].text().contains("run"));
         assert!(!s.at_prompt(), "a command is running");
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_and_the_end_are_announced_once_per_look() {
+        // The app's main loop runs on no timer: the reader tells it.
+        let dir = std::env::temp_dir().join(format!("zt-sess-wake-{}", std::process::id()));
+        let s = Session::spawn(SessionConfig {
+            id: "s1".into(),
+            cols: 40,
+            rows: 5,
+            cell_px: (8, 16),
+            cwd: None,
+            // Each line typed at it is answered with a word, the last with its end.
+            command: Some("stty -echo; printf ready; read x; printf one; read x; printf two; read x; printf three; read x"),
+            shell_integration: None,
+            dir: dir.clone(),
+            api_socket: None,
+            extra_env: vec![],
+        })
+        .unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let w = woken.clone();
+        s.on_output(Arc::new(move || {
+            w.fetch_add(1, Ordering::AcqRel);
+        }));
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..1000 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {what}");
+        };
+        let shows = |word: &str| s.term.lock().unwrap().screen()[0].text().contains(word);
+        let calls = || woken.load(Ordering::Acquire);
+        wait("the program", &|| shows("ready"));
+        // (A new session starts out dirty: whatever came so far was not announced, or once.)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        woken.store(0, Ordering::Release);
+        // Looked at, as a tick does; then output: one call.
+        s.dirty.store(false, Ordering::Release);
+        s.write(b"\n");
+        wait("the first call", &|| calls() == 1);
+        assert!(shows("one") && s.dirty.load(Ordering::Acquire));
+        // More output before anyone has looked: no second call.
+        s.write(b"\n");
+        wait("more output", &|| shows("two"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(calls(), 1);
+        // Looked at again: the next output is announced again.
+        s.dirty.store(false, Ordering::Release);
+        s.write(b"\n");
+        wait("the second call", &|| calls() == 2);
+        assert!(shows("three"));
+        // The end is announced whether or not anyone has looked.
+        s.write(b"\n");
+        wait("the end", &|| s.exited.load(Ordering::Acquire) && calls() == 3);
+        assert!(s.dirty.load(Ordering::Acquire));
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }

@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::json::Json;
@@ -109,6 +109,8 @@ struct Shared {
     unauthed: AtomicUsize,
     /// Unanswered `rpc.invoke` calls, and the connection each went to.
     calls: Mutex<HashMap<String, ConnId>>,
+    /// See `ApiServer::on_incoming`.
+    wake: OnceLock<crate::Waker>,
 }
 
 pub struct ApiServer {
@@ -214,6 +216,7 @@ impl ApiServer {
             unauthed: AtomicUsize::new(0),
             calls: Mutex::new(HashMap::new()),
             limits,
+            wake: OnceLock::new(),
         });
         let (tx, rx) = sync_channel(shared.limits.inbox);
         let sh = shared.clone();
@@ -279,6 +282,15 @@ impl ApiServer {
     /// time: the rest waits, and so do the clients sending it).
     pub fn poll(&self) -> Vec<Incoming> {
         self.inbox.try_iter().take(self.shared.limits.inbox).collect()
+    }
+
+    /// Have `wake` called from a connection's thread each time it has put
+    /// something where `poll` finds it: a request, the answer to a call, a
+    /// closed connection. The first call wins. (A thread that waits for
+    /// room in a full inbox calls it once it has got in: what was put there
+    /// before it was announced the same way.)
+    pub fn on_incoming(&self, wake: crate::Waker) {
+        let _ = self.shared.wake.set(wake);
     }
 
     pub fn conn_name(&self, conn: ConnId) -> String {
@@ -447,6 +459,13 @@ fn read_line(r: &mut BufReader<&UnixStream>, max: usize, until: Option<Instant>,
 }
 
 fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>) {
+    // Hand something to the main loop, and say so.
+    let post = |inc: Incoming| {
+        let _ = tx.send(inc);
+        if let Some(w) = sh.wake.get() {
+            w()
+        }
+    };
     let mut reader = BufReader::new(&*conn.stream);
     // Until auth.hello succeeds: short lines only, and not for long.
     let hello_by = Instant::now() + sh.limits.hello_timeout;
@@ -483,7 +502,7 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
                 };
                 if asked && conn.authed.load(Ordering::Acquire) {
                     let result = if msg.get("error").is_null() { Ok(msg.get("result").clone()) } else { Err(msg.get("error").clone()) };
-                    let _ = tx.send(Incoming::Response { conn: id, id: s.to_string(), result });
+                    post(Incoming::Response { conn: id, id: s.to_string(), result });
                 }
             }
             continue;
@@ -565,16 +584,14 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
                 drop(regs);
                 reply(Ok(Json::obj()));
                 // Let the app refresh menus / keybindings.
-                let _ = tx.send(Incoming::Request { conn: id, id: Json::Null, method: "_registered".into(), params });
+                post(Incoming::Request { conn: id, id: Json::Null, method: "_registered".into(), params });
             }
             "rpc.unregister" => {
                 let handler = params.get("handler").as_str().unwrap_or("");
                 sh.regs.lock().unwrap().retain(|r| !(r.conn == id && r.handler == handler));
                 reply(Ok(Json::obj()));
             }
-            _ => {
-                let _ = tx.send(Incoming::Request { conn: id, id: rid, method, params });
-            }
+            _ => post(Incoming::Request { conn: id, id: rid, method, params }),
         }
     }
     sh.conns.lock().unwrap().remove(&id);
@@ -582,7 +599,7 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
     sh.regs.lock().unwrap().retain(|r| r.conn != id);
     sh.calls.lock().unwrap().retain(|_, c| *c != id);
     if conn.authed.load(Ordering::Acquire) {
-        let _ = tx.send(Incoming::Closed(id));
+        post(Incoming::Closed(id));
     } else {
         // It never got as far as the app: nothing there to tidy up.
         sh.unauthed.fetch_sub(1, Ordering::AcqRel);
@@ -872,6 +889,43 @@ mod tests {
         plugin.send(&format!(r#"{{"id":"{late}","result":{{}}}}"#));
         plugin.call(r#"{"id":3,"method":"notify.unsubscribe","params":{"subscription":0}}"#);
         assert!(srv.poll().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app's main loop runs on no timer: whatever `poll` will hand it
+    /// is announced, once it is there to be found.
+    #[test]
+    fn what_poll_will_find_is_announced() {
+        let dir = scratch("wake");
+        let srv = ApiServer::start(&dir, "secret".into(), "0").unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let w = woken.clone();
+        srv.on_incoming(Arc::new(move || {
+            w.fetch_add(1, Ordering::AcqRel);
+        }));
+        // The n-th call has come: the one thing it was for is in the inbox.
+        let announced = |n: usize, what: &str| {
+            wait(what, || woken.load(Ordering::Acquire) >= n);
+            let found = srv.poll();
+            assert_eq!((woken.load(Ordering::Acquire), found.len()), (n, 1), "{what}");
+            found.into_iter().next().unwrap()
+        };
+        let mut c = Client::hello(&srv);
+        // auth.hello is answered on the connection's own thread: nothing for the app.
+        assert_eq!((woken.load(Ordering::Acquire), srv.poll().len()), (0, 0));
+        c.send(r#"{"id":1,"method":"app.get","params":{}}"#);
+        let Incoming::Request { conn, .. } = announced(1, "a request") else { panic!("not a request") };
+        // A handler registered: the app lists it in its menus.
+        c.call(r#"{"id":2,"method":"rpc.register","params":{"handler":"h","kind":"command"}}"#);
+        assert!(matches!(announced(2, "a registration"), Incoming::Request { method, .. } if method == "_registered"));
+        // The answer to a call of the app's.
+        let id = srv.call(conn, "h", Json::obj());
+        assert_eq!(c.recv().unwrap().get("id").as_str(), Some(id.as_str()));
+        c.send(&format!(r#"{{"id":"{id}","result":{{}}}}"#));
+        assert!(matches!(announced(3, "an answer"), Incoming::Response { .. }));
+        // The connection going away.
+        drop(c);
+        assert!(matches!(announced(4, "a closed connection"), Incoming::Closed(gone) if gone == conn));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

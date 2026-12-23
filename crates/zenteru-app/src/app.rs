@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use zenteru_term::api::{ApiServer, ConnId, Incoming};
@@ -29,6 +30,34 @@ pub const TRAFFIC_LIGHTS_PT: f64 = 78.0;
 /// that never holds a tab, however many there are: the window is dragged
 /// by it.
 pub const BAR_GRIP_PT: f64 = 64.0;
+/// How long a tab that isn't showing wears 🔔 after its bell rang.
+pub const BELL_SHOWN: Duration = Duration::from_millis(1200);
+/// After something happened, `tick` runs a few more times, this long
+/// after it. The tty's modes change without an event to say so: a
+/// password prompt turns echo off, and on again once it has its line.
+const SETTLE: [Duration; 4] = [Duration::from_millis(16), Duration::from_millis(66), Duration::from_millis(250), Duration::from_secs(1)];
+
+/// A program that brackets a repaint (synchronized output, mode 2026) is
+/// not drawn in the middle of it, unless the repaint takes longer than
+/// this: then it is drawn as it stands, so that a program that never
+/// ends one can't freeze the window.
+const SYNC_MAX: Duration = Duration::from_millis(150);
+
+/// The least time between two looks at what the sessions printed, and
+/// between two ticks by the clock (the timer this replaced ran at 120 Hz).
+const TICK_MIN: Duration = Duration::from_micros(8333);
+
+/// How often output that nobody can see is looked at.
+const UNSEEN_POLL: Duration = Duration::from_millis(33);
+
+/// What the main loop (view.rs) is to do about `App::tick`.
+pub enum Due {
+    /// There is work for it, no earlier than this (ticks and frames are
+    /// paced).
+    Work(Instant),
+    /// Nothing until the clock says this.
+    Later(Instant),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -97,6 +126,8 @@ pub struct TabDrag {
 pub struct Hits {
     /// (tab id, x, w) in pixels.
     pub tabs: Vec<(String, f32, f32)>,
+    /// (tab id, the title drawn for it).
+    pub titles: Vec<(String, String)>,
     pub close: Vec<(String, f32, f32, f32, f32)>,
     pub new_tab: (f32, f32, f32, f32),
     /// Header buttons: `commands` and `settings`.
@@ -182,6 +213,16 @@ pub struct Win {
     pub layout: Layout,
     pub hits: Hits,
     pub dirty: bool,
+    /// When the oldest output of the active tab that no frame has shown
+    /// yet arrived (`render::media_ns`; 0: all of it is on screen).
+    pub unseen: u64,
+    /// Its display has no use for another frame before this (`ui::draw`
+    /// sets it, a frame's time ahead).
+    pub next_frame: Instant,
+    /// When its last frame was begun, and whether one more may come before
+    /// `next_frame`: the first frame after a rest earns that (`frame_at`).
+    pub drawn: Instant,
+    pub spare: bool,
     /// A selection drag in the panel input is in progress.
     pub panel_drag: bool,
     /// Dragging the panel's edge: (pointer x at press in px, width pt at press).
@@ -202,6 +243,15 @@ impl Win {
 
     pub fn active_tab_id(&self) -> Option<String> {
         self.tabs.get(self.active).map(|t| t.id.clone())
+    }
+
+    /// When it may be drawn next. Frames keep the display's frame time
+    /// apart, but the first one after a rest may be followed by a second
+    /// at once: it is often not the one that matters (a key marks the
+    /// window before the program has answered; a repaint arrives in two
+    /// pieces), and the display has room for both.
+    pub fn frame_at(&self, now: Instant) -> Instant {
+        if self.spare { now.min(self.next_frame) } else { self.next_frame }
     }
 }
 
@@ -263,6 +313,12 @@ impl PasswordUi {
 
 pub struct Sess {
     pub s: Session,
+    /// When the oldest output `poll_sessions` hasn't looked at yet
+    /// arrived, stamped by the reader thread (0: none).
+    pub fresh: Arc<AtomicU64>,
+    /// Since when a tick has seen it in the middle of a synchronized
+    /// update (`mid_update`).
+    pub sync_since: Option<Instant>,
     pub window_id: String,
     pub tab_id: String,
     pub title: String,
@@ -469,6 +525,17 @@ pub struct App {
     jobs_rx: std::sync::mpsc::Receiver<JobDone>,
     last_screen_emit: Instant,
     screen_emit_due: Vec<String>,
+    /// When `tick` last ran, and when one last found that a session had
+    /// printed: what they pace is in `due`.
+    ticked: Instant,
+    heard: Instant,
+    /// When the status bar's clock next shows another minute.
+    minute_at: Instant,
+    /// Something happened since the last tick (output, typing, a request):
+    /// the `SETTLE` ticks start over.
+    stirred: bool,
+    /// Since when things are settling, and the `SETTLE` tick that is next.
+    settle: (Instant, usize),
 }
 
 /// A background job finished: where it was started, what came of it, and
@@ -508,7 +575,11 @@ impl App {
         // Without randomness for the cookie there is no API at all.
         let api = rt.as_deref().map(|rt| zenteru_term::api::random_cookie().and_then(|c| Ok((ApiServer::start(rt, c.clone(), zenteru_text::brand::VERSION)?, c))));
         let (api, cookie) = match api {
-            Some(Ok((a, c))) => (Some(a), c),
+            Some(Ok((a, c))) => {
+                // Requests are answered as they arrive (`service`).
+                a.on_incoming(Arc::new(crate::view::wake_service));
+                (Some(a), c)
+            }
             Some(Err(e)) => {
                 eprintln!("zenteru: plugin API unavailable: {e}");
                 (None, String::new())
@@ -569,6 +640,11 @@ impl App {
             splash_pending: std::env::var("ZENTERU_SPLASH").map_or(splash_on, |v| v != "0"),
             last_screen_emit: Instant::now(),
             screen_emit_due: Vec::new(),
+            ticked: Instant::now(),
+            heard: Instant::now(),
+            minute_at: Instant::now(),
+            stirred: true,
+            settle: (Instant::now(), 0),
         }
     }
 
@@ -624,6 +700,10 @@ impl App {
             layout: Layout::default(),
             hits: Hits::default(),
             dirty: true,
+            unseen: 0,
+            next_frame: Instant::now(),
+            drawn: Instant::now(),
+            spare: false,
             panel_drag: false,
             panel_resize: None,
             edge_hover: false,
@@ -670,10 +750,21 @@ impl App {
                 return None;
             }
         };
+        // The reader thread says when output arrives.
+        let fresh = Arc::new(AtomicU64::new(0));
+        session.on_output({
+            let fresh = fresh.clone();
+            Arc::new(move || {
+                let _ = fresh.compare_exchange(0, crate::render::media_ns(), Ordering::AcqRel, Ordering::Relaxed);
+                crate::view::wake();
+            })
+        });
         self.sessions.insert(
             sid.clone(),
             Sess {
                 s: session,
+                fresh,
+                sync_since: None,
                 window_id: wid.to_string(),
                 tab_id: tid.clone(),
                 title: String::new(),
@@ -832,6 +923,10 @@ impl App {
                     layout: Layout::default(),
                     hits: Hits::default(),
                     dirty: true,
+                    unseen: 0,
+                    next_frame: Instant::now(),
+                    drawn: Instant::now(),
+                    spare: false,
                     panel_drag: false,
                             panel_resize: None,
                     edge_hover: false,
@@ -947,27 +1042,34 @@ impl App {
 
     // ---- the main loop ------------------------------------------------
 
+    // Nothing here runs unless there is a reason to (see "The main loop"
+    // in view.rs). Whatever changes the picture must be one of:
+    // - a dirty window (`Win::dirty`), set by whatever changed it on the
+    //   main thread: keys, the mouse, the IME, focus, resizing, commands,
+    //   settings, panels, API handlers;
+    // - a dirty session (`Session::dirty`): the reader thread wakes the
+    //   loop when it sets it, the main thread sets it for its own changes
+    //   (scrolling, the selection, a countdown's line);
+    // - a request or a finished job (`service`, woken by their threads);
+    // - time: `next_deadline` names the next of the clock's minute, a
+    //   fading notice, a call's timeout, a countdown's second, a bell
+    //   wearing off, held-back screen_update events and the `SETTLE` ticks;
+    // - a frame that asks for another (the bell's flash) leaves its window
+    //   dirty.
+    // `due` turns these into when to run `tick`.
+
     pub fn tick(&mut self) {
+        let started = Instant::now();
+        self.ticked = started;
+        self.tick_inner(started);
+        self.renderer.stats.ticks += 1;
+        self.renderer.stats.tick_ns += started.elapsed().as_nanos() as u64;
+    }
+
+    /// What doesn't wait for a tick: API requests are answered as they
+    /// arrive, and a finished background job becomes its notice.
+    pub fn service(&mut self) {
         self.poll_api();
-        self.poll_sessions();
-        self.expire_waits();
-        self.run_countdowns();
-        // The status bar clock: redraw when the minute turns.
-        let (_, minute) = crate::clock::now();
-        if minute != self.last_minute {
-            self.last_minute = minute;
-            self.windows.iter_mut().for_each(|w| w.dirty = true);
-        }
-        let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
-        for id in ids {
-            let needs = {
-                let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
-                w.dirty || w.tabs.iter().any(|t| t.session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire)))
-            };
-            if needs {
-                crate::ui::draw(self, &id);
-            }
-        }
         // Background job results → notices next to where they started.
         while let Ok(j) = self.jobs_rx.try_recv() {
             match j.result {
@@ -978,6 +1080,122 @@ impl App {
             if let Some(w) = self.win(&j.window) {
                 w.dirty = true;
             }
+        }
+    }
+
+    /// When `tick` has something to do.
+    pub fn due(&self, now: Instant) -> Due {
+        let mut work: Option<Instant> = None;
+        let mut want = |at: Instant| work = Some(work.map_or(at, |w| w.min(at)));
+        // A dirty window is drawn when its display can show another frame.
+        // One nobody can see waits, dirty, until it shows again.
+        // One in the middle of a synchronized update waits for its end (a
+        // session's output brings that) or for `SYNC_MAX`.
+        let held = |w: &Win| w.active_session().and_then(|sid| self.sessions.get(sid)).and_then(|s| s.sync_since).map(|t| t + SYNC_MAX).filter(|t| *t > now);
+        // Its frame waits for nothing else: not for a tick that drew nothing.
+        if let Some(at) = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| held(w).unwrap_or(w.frame_at(now))).min() {
+            want(at);
+        }
+        // What a session printed is looked at when its window can draw it,
+        // and during a flood no more often than `TICK_MIN`. Where nobody
+        // sees it (a tab that isn't showing, a hidden window) `UNSEEN_POLL`
+        // is soon enough: all that is waiting there is a title, a bell, an
+        // event for a plugin.
+        for (sid, s) in self.sessions.iter().filter(|(_, s)| s.s.dirty.load(Ordering::Acquire)) {
+            let shows = self.windows.iter().find(|w| w.id == s.window_id && w.active_session() == Some(sid.as_str()) && w.handle.is_visible());
+            want(shows.map_or(self.heard + UNSEEN_POLL, |w| w.frame_at(now).max(self.heard + TICK_MIN)));
+        }
+        // What is due by the clock keeps `TICK_MIN` from the last tick,
+        // whatever else goes wrong.
+        let next = self.next_deadline();
+        if next <= now || self.quit_requested || (self.windows.is_empty() && self.quit_when_empty()) || !self.pending_alerts.is_empty() {
+            want(self.ticked + TICK_MIN);
+        }
+        work.map_or(Due::Later(next), Due::Work)
+    }
+
+    /// Is the window's active tab in the middle of a synchronized update
+    /// (mode 2026: the program has said "hold on" and not yet "done")? Then
+    /// its frame waits: what is on screen now is half the old picture and
+    /// half the new.
+    fn mid_update(&mut self, wid: &str, now: Instant) -> bool {
+        let sid = self.windows.iter().find(|w| w.id == wid).and_then(|w| w.active_session());
+        let Some(s) = sid.and_then(|sid| self.sessions.get_mut(sid)) else { return false };
+        if !s.s.term.lock().unwrap().modes.sync_output {
+            s.sync_since = None;
+            return false;
+        }
+        now < *s.sync_since.get_or_insert(now) + SYNC_MAX
+    }
+
+    /// The next thing that happens by the clock alone.
+    fn next_deadline(&self) -> Instant {
+        let mut at = self.minute_at;
+        let mut by = |t: Instant| at = at.min(t);
+        // ZENTERU_HEARTBEAT=1 keeps ticking whatever happens, as the timer
+        // this loop replaced did: if something only redraws with it set,
+        // a source of change is missing from the list above.
+        static HEARTBEAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HEARTBEAT.get_or_init(|| std::env::var_os("ZENTERU_HEARTBEAT").is_some()) {
+            by(self.ticked + TICK_MIN);
+        }
+        self.calls.values().for_each(|c| by(c.deadline));
+        self.shell_waiters.iter().for_each(|w| by(w.deadline));
+        if let Some(t) = self.notices.next_expiry() {
+            by(t);
+        }
+        for s in self.sessions.values() {
+            // A clicked script's countdown shows the seconds left.
+            if let Some(c) = &s.countdown {
+                by(c.started + Duration::from_secs(c.started.elapsed().as_secs() + 1));
+            }
+            if let Some(b) = s.bell {
+                by(b + BELL_SHOWN);
+            }
+        }
+        if !self.screen_emit_due.is_empty() {
+            by(self.last_screen_emit + Duration::from_millis(34));
+        }
+        if let Some(d) = SETTLE.get(self.settle.1) {
+            by(self.settle.0 + *d);
+        }
+        at
+    }
+
+    fn tick_inner(&mut self, now: Instant) {
+        self.service();
+        self.poll_sessions();
+        self.expire_waits();
+        self.run_countdowns();
+        // The status bar clock: redraw when the minute turns.
+        let (_, minute) = crate::clock::now();
+        if minute != self.last_minute || now >= self.minute_at {
+            if minute != self.last_minute {
+                self.windows.iter_mut().for_each(|w| w.dirty = true);
+            }
+            self.last_minute = minute;
+            // A moment into the next minute, so that it has surely begun.
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            self.minute_at = now + Duration::from_secs_f64(60.0 - secs % 60.0 + 0.02);
+        }
+        let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
+        for id in ids {
+            let needs = {
+                let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
+                // A window nobody can see is not drawn: it stays dirty, and
+                // the first tick after it shows again draws it. Nor is one
+                // drawn more often than its display shows frames.
+                (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible() && now >= w.frame_at(now)
+            };
+            if needs && !self.mid_update(&id, now) {
+                crate::ui::draw(self, &id);
+            }
+        }
+        if std::mem::take(&mut self.stirred) {
+            self.settle = (now, 0);
+        }
+        while SETTLE.get(self.settle.1).is_some_and(|d| self.settle.0 + *d <= now) {
+            self.settle.1 += 1;
         }
         for wid in self.notices.expire(Instant::now()) {
             if let Some(w) = self.win(&wid) {
@@ -995,12 +1213,35 @@ impl App {
         }
     }
 
+    /// Password mode: echo off + canonical input (or a raw secret prompt).
+    /// The tty doesn't say when that changes, so this asks it: at every
+    /// tick, and before anything that goes by it (typing, an API request).
+    fn sync_password_mode(&mut self, sid: &str) {
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let pw = s.s.password_mode() || s.raw_pw;
+        if pw != s.pwd.active {
+            if !pw {
+                s.pwd.wipe();
+            }
+            s.pwd.active = pw;
+            let w = s.window_id.clone();
+            if let Some(api) = &self.api {
+                api.emit("password_mode", Some(sid), Json::obj().with("session_id", sid).with("active", pw));
+            }
+            if let Some(win) = self.windows.iter_mut().find(|x| x.id == w) {
+                win.dirty = true;
+            }
+        }
+    }
+
     fn poll_sessions(&mut self) {
         let mut exited = Vec::new();
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
-        let mut background_changed: Vec<String> = Vec::new();
-        let mut notices_changed: Vec<String> = Vec::new();
+        // (window, tab) of the sessions that printed, and the windows to
+        // draw again for another reason.
+        let mut printed: Vec<(String, String, u64)> = Vec::new();
+        let mut redraw: Vec<String> = Vec::new();
         let mut titles_changed = false;
         for sid in sids {
             let Some(s) = self.sessions.get_mut(&sid) else { continue };
@@ -1013,28 +1254,22 @@ impl App {
                 let ev = t.take_events();
                 (ev, t.prompt.phase, t.prompt.command.clone(), t.prompt.exit_status, t.prompt.cwd.clone())
             };
-            // Password mode: echo off + canonical input.
-            let pw = s.s.password_mode() || s.raw_pw;
-            if pw != s.pwd.active {
-                if !pw {
-                    s.pwd.wipe();
-                }
-                s.pwd.active = pw;
-                let w = s.window_id.clone();
-                if let Some(api) = &self.api {
-                    api.emit("password_mode", Some(&sid), Json::obj().with("session_id", sid.as_str()).with("active", pw));
-                }
-                if let Some(win) = self.windows.iter_mut().find(|x| x.id == w) {
-                    win.dirty = true;
-                }
-            }
+            self.sync_password_mode(&sid);
+            let Some(s) = self.sessions.get_mut(&sid) else { continue };
+            let pw = s.pwd.active;
             // The flag is taken here for every tab, and the window marked
             // for a redraw instead: output that lands between this check and
             // the draw would otherwise be drawn but never checked (the
             // password warnings below would miss the last keystroke).
             let changed = s.s.dirty.swap(false, Ordering::AcqRel);
             if changed {
-                background_changed.push(s.window_id.clone());
+                printed.push((s.window_id.clone(), s.tab_id.clone(), s.fresh.swap(0, Ordering::AcqRel)));
+                (self.stirred, self.heard) = (true, self.ticked);
+            }
+            // The bell on a tab's title goes away by itself.
+            if s.bell.is_some_and(|b| b.elapsed() >= BELL_SHOWN) {
+                s.bell = None;
+                redraw.push(s.window_id.clone());
             }
             if changed {
                 // Warnings depend on what's on screen. The command line is
@@ -1074,13 +1309,20 @@ impl App {
             for e in events {
                 match e {
                     Event::Title(t) => {
-                        // One layout event for the tick, below: a program
-                        // can set its title thousands of times between two
-                        // ticks, or set the one it already has.
-                        titles_changed |= s.title != t;
+                        // One layout event for the tick, below, and one
+                        // redraw of its tab bar: a program can set its title
+                        // thousands of times between two ticks, or set the
+                        // one it already has.
+                        if s.title != t {
+                            titles_changed = true;
+                            redraw.push(s.window_id.clone());
+                        }
                         s.title = t;
                     }
-                    Event::Bell => s.bell = Some(Instant::now()),
+                    Event::Bell => {
+                        s.bell = Some(Instant::now());
+                        redraw.push(s.window_id.clone());
+                    }
                     Event::Clipboard(t) => platform::set_clipboard_text(&t),
                     Event::Cwd(_) => {}
                     Event::Notify(t, b) => {
@@ -1096,7 +1338,7 @@ impl App {
                     }
                     Event::Prompt(p) => {
                         if self.notices.on_prompt(&s.tab_id, p) {
-                            notices_changed.push(s.window_id.clone());
+                            redraw.push(s.window_id.clone());
                         }
                         if let Some(api) = &self.api {
                             let state = phase_name(p);
@@ -1153,9 +1395,19 @@ impl App {
             }
             self.last_screen_emit = Instant::now();
         }
+        // What a tab prints shows only while it is the window's active
+        // tab. In any other tab it changes the picture only through what
+        // the tab bar says about it: its title (the job running in it,
+        // when the program set none), and a question bar's list of jobs.
+        let asking = self.close_guard.asking();
         for w in &mut self.windows {
-            if background_changed.contains(&w.id) || notices_changed.contains(&w.id) {
+            let showing = |tid: &str| w.tabs.get(w.active).is_some_and(|t| t.id == tid);
+            let retitled = |tid: &str| w.tabs.iter().find(|t| t.id == tid).is_some_and(|t| !w.hits.titles.iter().any(|(id, title)| id == tid && *title == crate::ui::tab_title(t, &self.sessions)));
+            if redraw.contains(&w.id) || printed.iter().any(|(wid, tid, _)| *wid == w.id && (asking || showing(tid) || retitled(tid))) {
                 w.dirty = true;
+            }
+            if let Some(at) = printed.iter().filter(|(wid, tid, at)| *wid == w.id && *at != 0 && showing(tid)).map(|p| p.2).min() {
+                w.unseen = if w.unseen == 0 { at } else { w.unseen.min(at) };
             }
         }
         for tid in exited {
@@ -1220,6 +1472,7 @@ impl App {
             return self.settings_key(wid, &key, mods);
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return true };
+        self.sync_password_mode(&sid);
 
         // Any key cancels a clicked script's countdown (and is spent on it).
         if let Some(c) = self.sessions.get_mut(&sid).and_then(|s| s.countdown.take()) {
@@ -1680,6 +1933,7 @@ impl App {
     pub fn open_agent(&mut self, wid: &str) {
         let password = {
             let sid = self.win(wid).and_then(|w| w.active_session()).map(String::from);
+            sid.iter().for_each(|sid| self.sync_password_mode(sid));
             sid.and_then(|sid| self.sessions.get(&sid)).is_some_and(|s| s.pwd.active)
         };
         let Some(w) = self.win(wid) else { return };
@@ -1812,6 +2066,7 @@ impl App {
             let result = crate::music::run(&line);
             let retry = result.as_ref().err().filter(|e| !crate::music::is_usage(e)).map(|_| crate::notices::NoticeAction::RetryMusic(line.trim().to_string()));
             let _ = tx.send(JobDone { window: wid, tab, result, retry, fade: false });
+            crate::view::wake_service();
         });
     }
 
@@ -1843,6 +2098,7 @@ impl App {
             return;
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
+        self.sync_password_mode(&sid);
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.preedit.clear();
             s.menu = None;
@@ -1877,6 +2133,8 @@ impl App {
     /// Bytes typed by the user: scroll to bottom, clear selection, queue
     /// behind a pending completion.
     pub fn send_user(&mut self, sid: &str, bytes: &[u8]) {
+        self.stirred = true;
+        self.sync_password_mode(sid);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.comp_pending.is_some() {
             s.queued.push(bytes.to_vec());
@@ -1914,10 +2172,11 @@ impl App {
         s.sending(bytes);
         s.s.term.lock().unwrap().scroll_to_bottom();
         if let Some(api) = &self.api {
-            // `pwd.active` is as of the last tick. The tty may have turned
-            // echo off since (sudo has just printed its prompt): ask it, so
-            // the first keys of a password never reach a keystroke monitor.
-            if !s.pwd.active && api.has_subscribers("keystroke") && !s.s.password_mode() {
+            // `pwd.active` is what the tty says now, not as of the last
+            // tick (`sync_password_mode` above): echo may have been turned
+            // off since (sudo has just printed its prompt), and the first
+            // keys of a password never reach a keystroke monitor.
+            if !s.pwd.active && api.has_subscribers("keystroke") {
                 api.emit(
                     "keystroke",
                     Some(sid),
@@ -2369,7 +2628,11 @@ impl App {
     /// by key (the clipboard, a dropped selection): sent as a paste, in
     /// brackets when the program asked for them, so it can't run by itself.
     fn paste_into_session(&mut self, wid: &str, text: &str) {
-        let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
+        let Some(w) = self.win(wid) else { return };
+        // Drawn whether or not the program answers: the selection goes,
+        // and the view returns to the bottom.
+        w.dirty = true;
+        let Some(sid) = w.active_session().map(String::from) else { return };
         let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
         let bytes = input::encode_paste(text, &modes);
         self.send_user(&sid, &bytes);
@@ -2479,8 +2742,13 @@ impl App {
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
         let (col, row) = self.cell_at(wi, x, y);
+        // The pointer merely passing over (no button) changes nothing to
+        // draw, unless it brings the focus back from the side panel.
+        let passing = action == MouseAction::Motion && btn == MouseButton::None;
+        if !passing || self.windows[wi].focus != Focus::Terminal {
+            self.windows[wi].dirty = true;
+        }
         self.windows[wi].focus = Focus::Terminal;
-        self.windows[wi].dirty = true;
         if self.open_click(wid, &sid, btn, action, col, row, mods) {
             return;
         }
@@ -2597,6 +2865,7 @@ impl App {
                 Err(e) => Err(format!("couldn't open {label}: {e}")),
             };
             let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None, fade: true });
+            crate::view::wake_service();
         });
     }
 
@@ -2912,6 +3181,7 @@ impl App {
             return;
         }
         let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
+        self.sync_password_mode(&sid);
         let Some(s) = self.sessions.get_mut(&sid) else { return };
         if s.pwd.active {
             // A password field: type it (one line) into the hidden field.
@@ -3060,6 +3330,10 @@ impl App {
         let Some(api) = &self.api else { return };
         let incoming = api.poll();
         if !incoming.is_empty() {
+            self.stirred = true;
+            // Requests go by password mode (send_text, get_screen).
+            let sids: Vec<String> = self.sessions.keys().cloned().collect();
+            sids.iter().for_each(|sid| self.sync_password_mode(sid));
             // Registrations may have changed: the settings page shows them.
             self.windows.iter_mut().filter(|w| w.on_settings()).for_each(|w| w.dirty = true);
         }
@@ -3706,6 +3980,32 @@ impl App {
                                 .unwrap_or_default(),
                         ),
                     )
+                    .with("perf", {
+                        // `perf_reset`: the longest waits start over.
+                        if p.get("perf_reset").as_bool() == Some(true) {
+                            (self.renderer.stats.drawable_max_ns, self.renderer.stats.wait_max_ns) = (0, 0);
+                            crate::render::ON_GLASS[2].store(0, Ordering::Relaxed);
+                        }
+                        let s = &self.renderer.stats;
+                        Json::obj()
+                            .with("ticks", s.ticks)
+                            .with("tick_ns", s.tick_ns)
+                            .with("frames", s.frames)
+                            .with("presented", s.presented)
+                            .with("build_ns", s.build_ns)
+                            .with("render_ns", s.render_ns)
+                            .with("drawable_ns", s.drawable_ns)
+                            .with("drawable_max_ns", s.drawable_max_ns)
+                            .with("insts", s.insts)
+                            .with("bytes", s.bytes)
+                            .with("buffers", s.buffers)
+                            .with("waits", s.waits)
+                            .with("wait_ns", s.wait_ns)
+                            .with("wait_max_ns", s.wait_max_ns)
+                            .with("glass", crate::render::ON_GLASS[0].load(Ordering::Relaxed))
+                            .with("glass_ns", crate::render::ON_GLASS[1].load(Ordering::Relaxed))
+                            .with("glass_max_ns", crate::render::ON_GLASS[2].load(Ordering::Relaxed))
+                    })
                     .with("tabs_asking", self.close_guard.bulk.as_ref().map(|b| b.tabs.len()))
                     .with("glass", self.glass.as_str())
                     .with("commands_open", pal.is_some())

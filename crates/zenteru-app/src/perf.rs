@@ -721,6 +721,13 @@ fn perf_chrome() {
         }
     });
     println!("ui_width of a label: {:.0} ns", per(100, min));
+    for (text, weight, pt) in [("commands", UiWeight::Regular, 13.0), ("commands", UiWeight::Semibold, 13.0), ("설정 · 設定 😀", UiWeight::Regular, 13.0), ("settings", UiWeight::Semibold, 20.0)] {
+        for scale in [1.0, 2.0] {
+            let fresh = r.fonts(scale).ui_width(text, weight, pt * scale);
+            assert_eq!(r.ui_width_pt(text, weight, pt, scale), fresh, "{text} measured anew");
+            assert_eq!(r.ui_width_pt(text, weight, pt, scale), fresh, "{text} remembered");
+        }
+    }
     // Drawing a label that is in the cache.
     r.ui_text(&mut f, "commands", 0.0, 0.0, 26.0, 200.0, [1.0; 4], UiWeight::Regular, 1.0);
     let rasters = r.counts().1;

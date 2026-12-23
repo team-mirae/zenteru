@@ -372,6 +372,9 @@ pub struct Renderer {
     ui: HashMap<(String, UiWeight, u32, u32, [u8; 4], u32), Option<(GlyphEntry, f32)>>,
     /// UI font (ascent, descent) by size in tenths of a pixel.
     ui_metrics: HashMap<u32, (f32, f32)>,
+    /// Widths of UI text already measured: by text, then (weight, size in
+    /// pixels as bits, width).
+    ui_widths: HashMap<Box<str>, Vec<(UiWeight, u64, f32)>>,
     /// The instance buffer of the last frame drawn, for the next one.
     spare: Vec<Inst>,
     /// How many times rasters have been dropped from the atlas.
@@ -384,6 +387,9 @@ pub struct Renderer {
 /// Point size of UI text (tab titles, the window header, Settings). It
 /// doesn't follow the terminal's font size.
 pub const UI_PT: f64 = 13.0;
+
+/// How many strings' widths are remembered (see `ui_width_pt`).
+const UI_WIDTHS_MAX: usize = 4096;
 
 impl Renderer {
     pub fn new(font_size: f64) -> Renderer {
@@ -421,6 +427,7 @@ impl Renderer {
             fonts: HashMap::new(),
             ui: HashMap::new(),
             ui_metrics: HashMap::new(),
+            ui_widths: HashMap::new(),
             spare: Vec::new(),
             epoch: 0,
             font_size,
@@ -488,6 +495,7 @@ impl Renderer {
     /// Forget every font, glyph and image, so all are rasterized afresh.
     pub fn reset(&mut self) {
         self.fonts.clear();
+        self.ui_widths.clear();
         self.drop_glyphs();
         self.drop_others();
     }
@@ -707,8 +715,26 @@ impl Renderer {
     }
 
     /// `ui_width` at another point size (the settings page's headings).
+    /// Measured once: laying a line out costs as much as a few hundred
+    /// cells, and the same labels are asked about in every frame.
     pub fn ui_width_pt(&mut self, s: &str, weight: UiWeight, pt: f64, scale: f64) -> f32 {
-        self.fonts(scale).ui_width(s, weight, pt * scale)
+        let size = (pt * scale).to_bits();
+        if let Some(m) = self.ui_widths.get(s).and_then(|v| v.iter().find(|m| m.0 == weight && m.1 == size)) {
+            return m.2;
+        }
+        let w = self.fonts(scale).ui_width(s, weight, pt * scale);
+        // Text that is typed or generated is measured too: start over
+        // rather than keep every string there ever was.
+        if self.ui_widths.len() >= UI_WIDTHS_MAX {
+            self.ui_widths.clear();
+        }
+        match self.ui_widths.get_mut(s) {
+            Some(v) => v.push((weight, size, w)),
+            None => {
+                self.ui_widths.insert(s.into(), vec![(weight, size, w)]);
+            }
+        }
+        w
     }
 
     /// Draw one line of SF Pro UI text, vertically centred in the band

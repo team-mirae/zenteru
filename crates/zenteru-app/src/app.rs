@@ -1242,7 +1242,10 @@ impl App {
             return false;
         }
         if has_marked {
-            if key == Key::Tab && self.ime_provider_for_current().is_some() {
+            // Never in a password field (the request carries the line and
+            // the preedit: the syllable being composed): the IME keeps Tab.
+            let password = self.sessions.get(&sid).is_some_and(|s| s.pwd.active);
+            if key == Key::Tab && !password && self.ime_provider_for_current().is_some() {
                 self.start_completion(&sid, mods.shift, true);
                 return true;
             }
@@ -1286,9 +1289,7 @@ impl App {
         }
 
         if key == Key::Tab && !mods.ctrl && !alt_screen {
-            let shell_editing = self.sessions.get(&sid).is_some_and(|s| {
-                s.s.term.lock().unwrap().prompt.phase == PromptPhase::Editing && s.s.is_shell_foreground() && !s.pwd.active
-            });
+            let shell_editing = self.sessions.get(&sid).is_some_and(|s| !s.pwd.active && s.s.at_prompt());
             if shell_editing && self.completion_provider().is_some() {
                 self.start_completion(&sid, mods.shift, false);
                 return true;
@@ -3325,6 +3326,12 @@ impl App {
             "session.complete_shell" => {
                 let s = sess!();
                 let sess = &self.sessions[&s];
+                // The query is typed into the pty. Only the shell's line
+                // editor reads it as a query: a password prompt, ssh or a
+                // REPL would take it as a line of input, Enter included.
+                if sess.pwd.active || !sess.s.at_prompt() {
+                    return Some(Err(("unsupported", "the shell is not at its prompt".into())));
+                }
                 // With an explicit line: ESC[9235~ b64(before);b64(after)\n
                 // (IME_CONTRACT §11); else complete the shell's own buffer.
                 match p.get("line").as_str() {

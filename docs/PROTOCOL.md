@@ -368,14 +368,21 @@ Esc/typing dismisses (typed key then goes to the shell/IME as usual).
 When the provider has an `input_sources` match and the IME has preedit,
 Tab is offered to the provider **before** the IME sees it (so one menu can
 merge IME suggestions with shell candidates). `passthrough` then hands
-Tab back to the IME (via `interpretKeyEvents`), not to the shell.
+Tab back to the IME (via `interpretKeyEvents`), not to the shell. In a
+password field no provider is asked, with or without preedit: the IME
+keeps Tab.
 
 ### Shell candidates
 | method | params | result |
 |---|---|---|
 | `session.complete_shell` | `{session_id, line?, cursor?, timeout_ms?}` | `{candidates: [{text, description|null, kind|null}], prefix}` |
 
-Needs zenteru shell integration (zsh, bash). Without `line`, the core
+Needs zenteru shell integration (zsh, bash), and the shell at its prompt:
+unless the integration has marked the prompt as being edited, with nothing
+else in the foreground, no password field and no alternate screen, the call
+answers `unsupported` at once and nothing is written to the pty (anything
+but the shell's line editor would take the query as typed input, Enter
+included). Without `line`, the core
 writes the private key sequence `ESC [ 9234 ~` to the pty (complete the
 shell's own buffer). With `line`/`cursor` (graphemes) it writes
 `ESC [ 9235 ~ base64(line before cursor) ; base64(line after cursor) \n`

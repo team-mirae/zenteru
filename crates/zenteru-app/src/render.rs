@@ -881,8 +881,8 @@ impl Renderer {
 /// Grapheme iteration without pulling unicode-segmentation into this crate
 /// directly (it comes through zenteru-text).
 mod unicode_segmentation_shim {
-    pub fn graphemes(s: &str) -> Vec<&str> {
-        zenteru_text::seg::graphemes(s)
+    pub fn graphemes(s: &str) -> impl Iterator<Item = &str> {
+        zenteru_text::seg::iter(s)
     }
 }
 

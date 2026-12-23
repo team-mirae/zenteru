@@ -193,6 +193,72 @@ impl Hasher for KeyHasher {
     }
 }
 
+/// Where rasters go in the atlas. Glyphs are packed in shelves from the
+/// top down; what comes and goes (UI text, which is a new raster for
+/// every new title, and panel images, one for every size) from the bottom
+/// up. So the second kind can be dropped when it has filled its end
+/// without one glyph being drawn again.
+struct Shelves {
+    size: u32,
+    /// The open shelf of glyphs: (next x, its top row, its height). Each
+    /// raster's top is the shelf's top.
+    top: (u32, u32, u32),
+    /// The open shelf at the other end: (next x, the row under it, its
+    /// height). Each raster's bottom is the shelf's bottom.
+    bottom: (u32, u32, u32),
+}
+
+impl Shelves {
+    fn new(size: u32) -> Self {
+        Shelves { size, top: (0, 0, 0), bottom: (0, size, 0) }
+    }
+
+    /// A place for a glyph raster of `w` × `h` (no larger than the
+    /// atlas), or None when the glyphs have reached the other end.
+    fn glyph(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (mut x, mut y, mut height) = self.top;
+        if x + w > self.size {
+            (x, y, height) = (0, y + height, 0);
+        }
+        height = height.max(h);
+        if y + height + self.bottom.2 > self.bottom.1 {
+            return None;
+        }
+        self.top = (x + w, y, height);
+        Some((x, y))
+    }
+
+    /// The same at the other end.
+    fn other(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (mut x, mut floor, mut height) = self.bottom;
+        if x + w > self.size {
+            (x, floor, height) = (0, floor - height, 0);
+        }
+        height = height.max(h);
+        if self.top.1 + self.top.2 + height > floor {
+            return None;
+        }
+        self.bottom = (x + w, floor, height);
+        Some((x, floor - h))
+    }
+
+    fn no_others(&self) -> bool {
+        self.bottom == (0, self.size, 0)
+    }
+
+    fn clear_glyphs(&mut self) {
+        self.top = (0, 0, 0);
+    }
+
+    fn clear_others(&mut self) {
+        self.bottom = (0, self.size, 0);
+    }
+}
+
+/// More glyph rasters than this are dropped whether or not the atlas has
+/// room: text that draws nothing takes none, and nothing else bounds it.
+const GLYPHS_MAX: usize = 1 << 17;
+
 /// Gradient span for glyph tinting: screen x range mapped to color → color2.
 #[derive(Clone, Copy, Debug)]
 pub struct Grad {
@@ -289,9 +355,7 @@ pub struct Renderer {
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     atlas: Retained<ProtocolObject<dyn MTLTexture>>,
     atlas_size: u32,
-    shelf_x: u32,
-    shelf_y: u32,
-    shelf_h: u32,
+    shelves: Shelves,
     glyphs: HashMap<GlyphKey, Option<GlyphEntry>, BuildHasherDefault<KeyHasher>>,
     /// Clusters of more than one code point (emoji sequences, combining
     /// marks) by text, each with its glyph id.
@@ -348,9 +412,7 @@ impl Renderer {
             pipeline,
             atlas,
             atlas_size,
-            shelf_x: 0,
-            shelf_y: 0,
-            shelf_h: 0,
+            shelves: Shelves::new(atlas_size),
             glyphs: HashMap::default(),
             clusters: HashMap::new(),
             next_cluster: CLUSTER,
@@ -425,15 +487,25 @@ impl Renderer {
 
     /// Forget every font, glyph and image, so all are rasterized afresh.
     pub fn reset(&mut self) {
-        self.epoch += 1;
         self.fonts.clear();
+        self.drop_glyphs();
+        self.drop_others();
+    }
+
+    /// Forget every glyph raster: each is drawn again when next needed.
+    fn drop_glyphs(&mut self) {
+        self.epoch += 1;
         self.glyphs.clear();
         self.clusters.clear();
+        self.shelves.clear_glyphs();
+    }
+
+    /// Forget the rasters of UI text and images, likewise.
+    fn drop_others(&mut self) {
+        self.epoch += 1;
         self.images.clear();
         self.ui.clear();
-        self.shelf_x = 0;
-        self.shelf_y = 0;
-        self.shelf_h = 0;
+        self.shelves.clear_others();
     }
 
     fn glyph_key(id: u64, style: Style, cells: u32, scale: f64) -> GlyphKey {
@@ -463,6 +535,9 @@ impl Renderer {
 
     /// Draw a glyph into the atlas and remember it under `key`.
     fn rasterize(&mut self, key: GlyphKey, text: &str, style: Style, cells: u32, scale: f64) -> Option<GlyphEntry> {
+        if self.glyphs.len() >= GLYPHS_MAX {
+            self.drop_glyphs();
+        }
         let raster = {
             let fonts = self.fonts(scale);
             fonts.rasterize(text, style, cells)
@@ -471,7 +546,7 @@ impl Renderer {
             if r.w == 0 || r.h == 0 {
                 return None;
             }
-            let (x, y) = self.alloc(r.w + 1, r.h + 1)?;
+            let (x, y) = self.alloc(r.w + 1, r.h + 1, true)?;
             let region = MTLRegion { origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 }, size: MTLSize { width: r.w as usize, height: r.h as usize, depth: 1 } };
             unsafe {
                 self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
@@ -495,30 +570,27 @@ impl Renderer {
         entry
     }
 
-    /// Shelf packing; when the atlas is full it is cleared and refilled lazily.
-    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    /// A place in the atlas for a raster: among the glyphs, or at the
+    /// other end (see `Shelves`). When the two ends meet, UI text and
+    /// images are dropped first: a frame needs a handful of them, and
+    /// thousands of glyphs. Only if that makes no room are the glyphs
+    /// dropped too. Either way the rasters are made again as needed.
+    fn alloc(&mut self, w: u32, h: u32, glyph: bool) -> Option<(u32, u32)> {
         if w > self.atlas_size || h > self.atlas_size {
             return None;
         }
-        if self.shelf_x + w > self.atlas_size {
-            self.shelf_y += self.shelf_h;
-            self.shelf_x = 0;
-            self.shelf_h = 0;
+        let place = |s: &mut Shelves| if glyph { s.glyph(w, h) } else { s.other(w, h) };
+        if let Some(at) = place(&mut self.shelves) {
+            return Some(at);
         }
-        if self.shelf_y + h > self.atlas_size {
-            self.epoch += 1;
-            self.glyphs.clear();
-            self.clusters.clear();
-            self.images.clear();
-            self.ui.clear();
-            self.shelf_x = 0;
-            self.shelf_y = 0;
-            self.shelf_h = 0;
+        if !self.shelves.no_others() {
+            self.drop_others();
+            if let Some(at) = place(&mut self.shelves) {
+                return Some(at);
+            }
         }
-        let pos = (self.shelf_x, self.shelf_y);
-        self.shelf_x += w;
-        self.shelf_h = self.shelf_h.max(h);
-        Some(pos)
+        self.drop_glyphs();
+        place(&mut self.shelves)
     }
 
     /// Queue a glyph whose cell's top-left is at (x, y).
@@ -591,7 +663,7 @@ impl Renderer {
                     let rect = objc2_core_foundation::CGRect::new(objc2_core_foundation::CGPoint::new(0.0, 0.0), objc2_core_foundation::CGSize::new(w as f64, h as f64));
                     CGContext::draw_image(Some(&ctx), rect, Some(img));
                     drop(ctx);
-                    let (ax, ay) = self.alloc(w + 1, h + 1)?;
+                    let (ax, ay) = self.alloc(w + 1, h + 1, false)?;
                     let region = MTLRegion { origin: MTLOrigin { x: ax as usize, y: ay as usize, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
                     unsafe { self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(data.as_ptr() as *mut _).unwrap(), w as usize * 4) };
                     let sz = self.atlas_size as f32;
@@ -662,7 +734,7 @@ impl Renderer {
                     if r.w == 0 || r.h == 0 {
                         return None;
                     }
-                    let (ax, ay) = self.alloc(r.w + 1, r.h + 1)?;
+                    let (ax, ay) = self.alloc(r.w + 1, r.h + 1, false)?;
                     let region = MTLRegion { origin: MTLOrigin { x: ax as usize, y: ay as usize, z: 0 }, size: MTLSize { width: r.w as usize, height: r.h as usize, depth: 1 } };
                     unsafe { self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(r.data.as_ptr() as *mut _).unwrap(), r.w as usize * 4) };
                     let sz = self.atlas_size as f32;
@@ -727,9 +799,10 @@ impl Renderer {
 /// What perf.rs reads back.
 #[cfg(test)]
 impl Renderer {
-    /// (glyph rasters, ui rasters, (shelf x, shelf y, shelf height)).
-    pub fn counts(&self) -> (usize, usize, (u32, u32, u32)) {
-        (self.glyphs.len(), self.ui.len(), (self.shelf_x, self.shelf_y, self.shelf_h))
+    /// (glyph rasters, ui rasters, (atlas rows of glyphs, rows of the rest)).
+    pub fn counts(&self) -> (usize, usize, (u32, u32)) {
+        let s = &self.shelves;
+        (self.glyphs.len(), self.ui.len(), (s.top.1 + s.top.2, s.size - s.bottom.1 + s.bottom.2))
     }
 
     /// The atlas as BGRA bytes, and its side in pixels.
@@ -756,6 +829,71 @@ pub fn _unused(_: &dyn CAMetalDrawable) {}
 mod tests {
     use super::*;
     use std::hash::{BuildHasher, BuildHasherDefault};
+
+    /// Rasters placed at either end of the atlas never overlap one
+    /// another, whatever is asked for and whenever an end is cleared.
+    #[test]
+    fn shelves_never_overlap() {
+        let size = 256;
+        let mut s = Shelves::new(size);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as u32
+        };
+        // Live rects: (x, y, w, h, a glyph?).
+        let mut live: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+        let (mut cleared_glyphs, mut cleared_others) = (0, 0);
+        for _ in 0..20_000 {
+            let glyph = next(3) != 0;
+            let (w, h) = if next(40) == 0 { (1 + next(size as u64), 1 + next(size as u64)) } else { (1 + next(40), 1 + next(24)) };
+            let place = |s: &mut Shelves| if glyph { s.glyph(w, h) } else { s.other(w, h) };
+            // As Renderer::alloc does.
+            let mut at = place(&mut s);
+            if at.is_none() && !s.no_others() {
+                s.clear_others();
+                live.retain(|r| r.4);
+                cleared_others += 1;
+                at = place(&mut s);
+            }
+            if at.is_none() {
+                s.clear_glyphs();
+                live.retain(|r| !r.4);
+                cleared_glyphs += 1;
+                at = place(&mut s);
+            }
+            let (x, y) = at.expect("an empty atlas has room for anything its size");
+            assert!(x + w <= size && y + h <= size, "{w} x {h} at ({x}, {y}) leaves the atlas");
+            for &(ox, oy, ow, oh, _) in &live {
+                assert!(x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y, "{w} x {h} at ({x}, {y}) overlaps {ow} x {oh} at ({ox}, {oy})");
+            }
+            live.push((x, y, w, h, glyph));
+        }
+        assert!(cleared_glyphs > 10 && cleared_others > cleared_glyphs, "both ends filled: {cleared_glyphs} and {cleared_others} times");
+    }
+
+    /// Glyphs keep their shelves when the other end fills, and the other
+    /// end is given up before any glyph is.
+    #[test]
+    fn shelves_drop_the_other_end_first() {
+        let mut s = Shelves::new(64);
+        assert_eq!(s.glyph(10, 10), Some((0, 0)));
+        assert_eq!(s.other(64, 40), Some((0, 24)));
+        // Full at the bottom: glyphs are untouched by clearing it.
+        assert_eq!(s.other(64, 20), None);
+        s.clear_others();
+        assert!(s.no_others());
+        assert_eq!(s.other(64, 20), Some((0, 44)));
+        assert_eq!(s.glyph(10, 12), Some((10, 0)));
+        // A second shelf of glyphs has to fit above the bottom's.
+        assert_eq!(s.glyph(60, 30), Some((0, 12)));
+        assert_eq!(s.glyph(60, 30), None);
+        s.clear_others();
+        assert_eq!(s.glyph(60, 22), Some((0, 42)));
+        assert_eq!(s.other(1, 1), None);
+    }
 
     /// The glyph cache's hasher has to spread keys that differ in any one
     /// field over the table: its low bits pick the bucket, its top seven

@@ -439,7 +439,7 @@ fn perf_frame() {
         );
     }
     let (glyphs, ui, shelf) = r.counts();
-    println!("atlas: {glyphs} glyph rasters, {ui} ui rasters, shelf at {shelf:?}");
+    println!("atlas: {glyphs} glyph rasters, {ui} ui rasters, rows used at each end {shelf:?} of 4096");
     // The same with a font chosen in settings, as most people have.
     r.latin_font = Some("Menlo".into());
     r.reset();
@@ -509,7 +509,7 @@ fn perf_cold() {
         println!("a screen of unseen {name}: {new} new glyphs, frame {ms:.1} ms ({:.1} us per glyph); the same frame again {again:.3} ms; {} instances", ms * 1e3 / new as f64, f.insts.len());
     }
     let (glyphs, ui, shelf) = r.counts();
-    println!("atlas: {glyphs} glyph rasters, {ui} ui rasters, shelf at {shelf:?} of 4096");
+    println!("atlas: {glyphs} glyph rasters, {ui} ui rasters, rows used at each end {shelf:?} of 4096");
 }
 
 /// The cell walk as it was first written, one cell at a time with nothing
@@ -649,26 +649,26 @@ fn perf_atlas() {
     let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
     let l = layout(&mut r, COLS, ROWS, 1.0);
     let t = screen(&typical(COLS, ROWS), COLS, ROWS);
-    let right = frame(&mut r, &t, &l);
-    let want = digest(&r, &right, &l);
+    redraw(&mut r, &t, &l);
     let glyphs = r.counts().0;
     // Titles that keep changing (a build's progress, a spinner): each is a
     // raster that is never used again.
     let mut f = Frame::new(rgba(pal::BG, 1.0));
     let t0 = Instant::now();
-    let mut n = 0;
-    while r.counts().0 >= glyphs && n < 100_000 {
+    let (mut n, mut most) = (0, 0);
+    while r.counts().1 >= most && r.counts().0 >= glyphs && n < 100_000 {
+        most = r.counts().1;
         r.ui_text(&mut f, &title(n), 0.0, 0.0, 31.0, 230.0, [1.0; 4], UiWeight::Regular, 1.0);
         n += 1;
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
-    println!("{n} changing titles (230 px, {:.0} us each) fill the 4096 px atlas beside {glyphs} glyphs; then everything in it is dropped", ms * 1e3 / n as f64);
-    // The frame in which the atlas fills: rows drawn before that keep
-    // pointing at where their glyphs were.
+    println!("{n} changing titles (230 px, {:.0} us each) fill the 4096 px atlas beside {glyphs} glyphs; dropped then: {} of the glyphs, {} of the titles", ms * 1e3 / n as f64, glyphs - r.counts().0.min(glyphs), most + 1 - r.counts().1);
+    // The frame in which the atlas fills: rows drawn before that point at
+    // rasters that are gone.
     let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
-    std::hint::black_box(frame(&mut r, &t, &l));
+    redraw(&mut r, &t, &l);
     let mut n = 0;
-    while r.counts().2.1 + 2 * 19 < 4096 {
+    while r.counts().2.0 + r.counts().2.1 + 2 * 19 < 4096 {
         r.ui_text(&mut f, &title(n), 0.0, 0.0, 31.0, 230.0, [1.0; 4], UiWeight::Regular, 1.0);
         n += 1;
     }
@@ -694,8 +694,16 @@ fn perf_atlas() {
     let (atlas, asize) = r.atlas_pixels();
     let correct = composite(&again.insts, &atlas, asize, l.w as usize, l.h as usize, again.clear);
     let wrong = shown.chunks(4).zip(correct.chunks(4)).filter(|(a, b)| a != b).count();
-    println!("the frame in which it fills: {} glyphs and {} ui rasters before, {} glyphs after, {ms:.1} ms{}; {wrong} of its {} pixels are wrong", before.0, before.1, after.0, if rebuilt { " (built twice)" } else { "" }, shown.len() / 4);
-    let _ = want;
+    println!(
+        "the frame in which it fills: {} glyphs and {} ui rasters before, {} and {} after ({} glyphs drawn in it), {ms:.1} ms{}; {wrong} of its {} pixels are wrong",
+        before.0,
+        before.1,
+        after.0,
+        after.1,
+        if after.0 >= before.0 { after.0 - before.0 } else { after.0 },
+        if rebuilt { " (built twice)" } else { "" },
+        shown.len() / 4
+    );
 }
 
 #[test]
@@ -791,13 +799,13 @@ fn perf_chrome() {
 /// blank) or `unseen` (every hangul syllable and kanji once per style);
 /// `ZENTERU_PERF_SECS` how long.
 ///
-///   ZENTERU_PERF_SPIN=dense cargo test --release -p zenteru-app -- --ignored --nocapture perf_spin &
+///   ZENTERU_PERF_SPIN=dense cargo test --release -p zenteru-app -- --ignored --nocapture spin_for_a_profiler &
 ///   sample <pid> 5 -file /tmp/zenteru.sample.txt
 ///
 /// (with CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1 for names).
 #[test]
 #[ignore = "a profiling aid: spins for seconds"]
-fn perf_spin() {
+fn spin_for_a_profiler() {
     let mode = std::env::var("ZENTERU_PERF_SPIN").unwrap_or_default();
     let secs: f64 = std::env::var("ZENTERU_PERF_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(8.0);
     let mut r = Renderer::new(crate::settings::FONT_DEFAULT);

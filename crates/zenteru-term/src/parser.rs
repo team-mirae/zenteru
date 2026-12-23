@@ -174,11 +174,11 @@ impl Parser {
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
-            // Most of what a terminal reads is text and the digits of CSI
-            // parameters. Both are taken here without a trip through the
-            // state machine for every byte; `byte` does everything else,
-            // and gives the same result for these when it gets them (a
-            // sequence cut short by the end of a read, say).
+            // Most of what a terminal reads is text and plain CSI sequences
+            // (ESC [ digits ; digits final). Both are taken here without a
+            // trip through the state machine for every byte; `byte` does
+            // everything else, and gives the same result for these when it
+            // gets them (a sequence cut short by the end of a read, say).
             if self.utf8_need == 0 {
                 match self.state {
                     State::Ground if (0x20..0x7F).contains(&b) => {
@@ -197,6 +197,12 @@ impl Parser {
                             continue;
                         }
                     }
+                    State::Ground if b == 0x1B && bytes.get(i + 1) == Some(&b'[') => {
+                        self.clear();
+                        self.state = State::CsiEntry;
+                        i += 2;
+                        continue;
+                    }
                     State::CsiEntry | State::CsiParam if b.is_ascii_digit() || b == b';' => {
                         self.state = State::CsiParam;
                         while i < bytes.len() {
@@ -207,6 +213,13 @@ impl Parser {
                             }
                             i += 1;
                         }
+                        continue;
+                    }
+                    State::CsiEntry | State::CsiParam if (0x40..=0x7E).contains(&b) => {
+                        self.params.finish();
+                        p.csi(&self.params, &self.inter, b as char);
+                        self.state = State::Ground;
+                        i += 1;
                         continue;
                     }
                     _ => {}

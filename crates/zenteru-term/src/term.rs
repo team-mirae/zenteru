@@ -562,10 +562,14 @@ impl Terminal {
         if x >= cols || x >= row.cells.len() {
             return;
         }
-        if row.cells[x].is_spacer() && x > 0 && row.cells[x - 1].is_wide() {
+        let half = row.cells[x].flags & (flags::WIDE | flags::SPACER);
+        if half == 0 {
+            return;
+        }
+        if half & flags::SPACER != 0 && x > 0 && row.cells[x - 1].is_wide() {
             row.cells[x - 1] = Cell::blank(&a);
         }
-        if row.cells[x].is_wide() && x + 1 < cols {
+        if half & flags::WIDE != 0 && x + 1 < cols {
             row.cells[x + 1] = Cell::blank(&a);
         }
     }
@@ -629,14 +633,16 @@ impl Terminal {
                 }
             }
         }
-        self.unsplit(y, x);
-        if w == 2 {
-            self.unsplit(y, x + 1);
+        let end = self.grid()[y].cells.len();
+        if x < end {
+            self.unsplit(y, x);
+            if w == 2 {
+                self.unsplit(y, x + 1);
+            }
         }
         let at = self.cursor.attrs;
         let mut cell = Cell { c, extra: None, fg: at.fg, bg: at.bg, ul: at.ul, flags: at.flags, link: at.link };
         let row = &mut self.grid()[y];
-        let end = row.cells.len();
         if w == 2 {
             cell.flags |= flags::WIDE;
             let mut sp = cell.clone();

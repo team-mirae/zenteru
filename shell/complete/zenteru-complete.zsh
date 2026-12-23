@@ -86,6 +86,16 @@ _zenteru_cc_compadd() {
 
   local i hit desc text cpath kind jt jd jk
   local ap=${(v)apre} hp=${(v)hpre}
+  # Inside an open quote ("…, '…, $'…) a candidate is quoted for that quote,
+  # and what it replaces (the raw word, see _zenteru_cc_rawprefix) starts
+  # with the quote: it has to start with it too. Without it, a file called
+  # x"; rm -rf ~; ".txt  came out as  x\"; rm -rf ~; \".txt  outside any quote.
+  local oq=${compstate[quote]-} cq=
+  case $oq in
+    \") cq=\" ;;
+    \'|\$\') cq=\' ;;
+    *) oq= ;;
+  esac
   for (( i = 1; i <= $#__hits; i++ )); do
     (( $#_zenteru_cc_json >= _zenteru_cc_max )) && break
     hit=$__hits[i]
@@ -98,9 +108,15 @@ _zenteru_cc_compadd() {
     if (( $#isquoted )); then
       text=$IPREFIX$ap$hp$hit
     else
-      text=$IPREFIX${ap:+${(q)ap}}${hp:+${(q)hp}}${(q)hit}
+      case $oq in
+        \") text=$IPREFIX${${(qqq):-$ap$hp$hit}[2,-2]} ;;
+        \') text=$IPREFIX${${(qq):-$ap$hp$hit}[2,-2]} ;;
+        \$\') text=$IPREFIX${${(qqqq):-$ap$hp$hit}[3,-2]} ;;
+        *) text=$IPREFIX${ap:+${(q)ap}}${hp:+${(q)hp}}${(q)hit} ;;
+      esac
     fi
-    if (( $#isquoted )); then cpath=${(Q)text}; else cpath=${(Q)IPREFIX}$ap$hp$hit; fi
+    text=$oq$text
+    if (( $#isquoted )); then cpath=${(Q)${:-$text$cq}}; else cpath=${(Q)IPREFIX}$ap$hp$hit; fi
     _zenteru_cc_kind "$curtag" "${isfile[1]-}" "$cpath"; kind=$REPLY
     [[ $kind == directory && $text != */ ]] && text+=/
     (( ${+_zenteru_cc_seen[$text]} )) && continue

@@ -473,21 +473,28 @@ impl App {
     pub fn new() -> App {
         let resources = platform::resources_dir();
         let rt = platform::runtime_dir();
-        clean_stale_runs(&rt);
-        let run_dir = rt.join(format!("run-{}", std::process::id()));
+        let run_dir = match &rt {
+            Some(rt) => {
+                clean_stale_runs(rt);
+                rt.join(format!("run-{}", std::process::id()))
+            }
+            // No directory of our own: nothing is written anywhere else
+            // (shells can't start; the notice says so).
+            None => PathBuf::from("/dev/null/zenteru"),
+        };
         let transient_dir = run_dir.join("transient");
         let _ = std::fs::create_dir_all(&transient_dir);
-        set_private(&rt);
         set_private(&run_dir);
         set_private(&transient_dir);
         let cookie = zenteru_term::api::random_cookie();
         let jobs = std::sync::mpsc::channel();
-        let api = match ApiServer::start(&rt, cookie.clone(), zenteru_text::brand::VERSION) {
-            Ok(a) => Some(a),
-            Err(e) => {
+        let api = match rt.as_deref().map(|rt| ApiServer::start(rt, cookie.clone(), zenteru_text::brand::VERSION)) {
+            Some(Ok(a)) => Some(a),
+            Some(Err(e)) => {
                 eprintln!("zenteru: plugin API unavailable: {e}");
                 None
             }
+            None => None,
         };
         let saved = crate::settings::load();
         // Settings win over the environment; the environment over defaults.
@@ -2959,7 +2966,7 @@ impl App {
         self.sessions.clear();
         let _ = std::fs::remove_dir_all(&self.run_dir);
         if let Some(api) = &self.api {
-            let _ = std::fs::remove_file(&api.socket_path);
+            api.remove_files();
         }
     }
 

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,20 +60,89 @@ pub struct ApiServer {
     inbox: Receiver<Incoming>,
     next_call: AtomicU64,
     pub socket_path: PathBuf,
+    /// The socket and the cookie file as this server made them (device and
+    /// inode), so quitting removes only its own.
+    files: Vec<(PathBuf, Option<(u64, u64)>)>,
+}
+
+/// `dir` as a directory only this user can reach: made 0700 if it is
+/// missing. One that is already there is accepted only when it is a real
+/// directory (not a symlink) that this user owns, and is then set to 0700;
+/// anything else was put there by someone else, and is refused untouched.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::other(format!("{} is not a directory", dir.display())));
+    }
+    if meta.uid() != own_uid() {
+        return Err(io::Error::other(format!("{} belongs to another user", dir.display())));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The runtime directory `root/name` (see `private_dir`). When that path
+/// holds something that is not ours (a symlink, or a directory another user
+/// made first, which a shared `root` such as /tmp allows), it is left alone
+/// and a fresh `root/name-<random>` is made instead. A `root` in which
+/// other users could swap the directory afterwards is refused.
+pub fn claim_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let _ = std::fs::create_dir_all(root);
+    let meta = std::fs::metadata(root)?;
+    let shared = meta.mode() & 0o022 != 0;
+    let sticky = meta.mode() & 0o1000 != 0;
+    if !(meta.uid() == own_uid() || meta.uid() == 0) || (shared && !sticky) {
+        return Err(io::Error::other(format!("{} lets other users replace what is in it", root.display())));
+    }
+    let dir = root.join(name);
+    let refused = match private_dir(&dir) {
+        Ok(()) => return Ok(dir),
+        Err(e) => e,
+    };
+    for _ in 0..8 {
+        let fresh = root.join(format!("{name}-{}", &random_cookie()[..12]));
+        match std::fs::DirBuilder::new().mode(0o700).create(&fresh) {
+            Ok(()) => return Ok(fresh),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(refused)
+}
+
+fn own_uid() -> u32 {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+fn file_id(p: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
 }
 
 impl ApiServer {
-    /// Bind `dir/api.sock` (dir is created 0700) and start accepting.
+    /// Bind `dir/api.sock` and start accepting. `dir` must be (or become)
+    /// a private directory of this user: see `private_dir`.
     pub fn start(dir: &Path, cookie: String, version: &str) -> io::Result<ApiServer> {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        private_dir(dir)?;
         let socket_path = dir.join("api.sock");
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        // The cookie: a new 0600 file (never one that is already there, or
+        // whatever a link of that name points to).
         let cookie_path = dir.join("cookie");
-        std::fs::write(&cookie_path, &cookie)?;
-        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))?;
+        let _ = std::fs::remove_file(&cookie_path);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&cookie_path)?.write_all(cookie.as_bytes())?;
+        let files = [&socket_path, &cookie_path].map(|p| (p.clone(), file_id(p))).to_vec();
 
         let shared = Arc::new(Shared {
             conns: Mutex::new(HashMap::new()),
@@ -100,7 +169,17 @@ impl ApiServer {
                 let _ = std::thread::Builder::new().name(format!("api-conn-{id}")).spawn(move || serve(id, stream, conn, sh2, tx2));
             }
         })?;
-        Ok(ApiServer { shared, inbox: rx, next_call: AtomicU64::new(1), socket_path })
+        Ok(ApiServer { shared, inbox: rx, next_call: AtomicU64::new(1), socket_path, files })
+    }
+
+    /// Remove the socket and the cookie file (at quit): each only while it
+    /// is still the one this server made, not a later instance's.
+    pub fn remove_files(&self) {
+        for (path, id) in &self.files {
+            if id.is_some() && file_id(path) == *id {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     /// Everything that arrived since the last poll.
@@ -305,6 +384,90 @@ pub fn random_cookie() -> String {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    /// An empty scratch directory for one test of this process.
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_planted_runtime_dir_is_refused_untouched() {
+        // Someone else got to the path first: a link to a directory of ours.
+        let base = scratch("planted");
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(target.join("cookie"), "keep me").unwrap();
+        let link = base.join("rt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ApiServer::start(&link, "secret".into(), "0").is_err());
+        assert_eq!(std::fs::read_to_string(target.join("cookie")).unwrap(), "keep me");
+        assert!(!target.join("api.sock").exists());
+        assert_eq!(mode(&target), 0o755);
+        // A file in its place is no better.
+        let file = base.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(ApiServer::start(&file, "secret".into(), "0").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_cookie_is_a_new_private_file() {
+        let base = scratch("cookie");
+        // Our own directory from an earlier run, with looser permissions,
+        // and a link where the cookie goes.
+        let dir = base.join("rt");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = base.join("other");
+        std::fs::write(&other, "not a cookie").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("cookie")).unwrap();
+        let srv = ApiServer::start(&dir, "secret".into(), "0").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "not a cookie");
+        assert_eq!(mode(&dir), 0o700);
+        let cookie = dir.join("cookie");
+        assert!(std::fs::symlink_metadata(&cookie).unwrap().is_file());
+        assert_eq!((mode(&cookie), mode(&srv.socket_path)), (0o600, 0o600));
+        assert_eq!(std::fs::read_to_string(&cookie).unwrap(), "secret");
+        // Quitting removes its own files, but not a later instance's.
+        std::fs::remove_file(&cookie).unwrap();
+        std::fs::write(&cookie, "a later instance's").unwrap();
+        srv.remove_files();
+        assert!(cookie.exists() && !srv.socket_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claim_dir_makes_its_own_when_the_path_is_taken() {
+        let root = scratch("claim");
+        let d = claim_dir(&root, "zenteru-1").unwrap();
+        assert_eq!((d.clone(), mode(&d)), (root.join("zenteru-1"), 0o700));
+        // Taken by a link: a fresh directory instead, the link left alone.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("zenteru-2")).unwrap();
+        let d = claim_dir(&root, "zenteru-2").unwrap();
+        assert!(d.file_name().unwrap().to_str().unwrap().starts_with("zenteru-2-"), "{d:?}");
+        assert!(std::fs::symlink_metadata(&d).unwrap().is_dir());
+        assert_eq!(mode(&d), 0o700);
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // A root where others could swap the directory afterwards (anyone
+        // may write, nothing is sticky) is refused; /tmp's mode is fine.
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(claim_dir(&open, "zenteru-3").is_err());
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(claim_dir(&open, "zenteru-3").unwrap(), open.join("zenteru-3"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn auth_subscribe_and_request() {

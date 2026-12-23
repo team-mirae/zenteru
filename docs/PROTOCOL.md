@@ -8,7 +8,11 @@ iTerm2's Python API so iTerm2 scripts port with minimal changes (see
 ## Transport
 
 * Unix domain socket. Path is in `ZENTERU_API_SOCKET`
-  (default `$TMPDIR/zenteru-$UID/api.sock`, directory mode 0700).
+  (default `$TMPDIR/zenteru-$UID/api.sock`, directory mode 0700). zenteru
+  only ever uses a directory of its own: when that path is a symlink or
+  someone else's directory it makes `zenteru-$UID-<random>` next to it
+  instead (and without a usable `$TMPDIR`, in the per-user temporary
+  directory of macOS), so prefer the path in `ZENTERU_API_SOCKET`.
 * Framing: one JSON object per line (UTF-8, `\n` terminated, no embedded
   newlines — JSON escapes them).
 * Auth: the first request **must** be `auth.hello` with the cookie from

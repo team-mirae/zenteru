@@ -114,12 +114,47 @@ pub fn resources_dir() -> PathBuf {
 }
 
 /// Per-user runtime dir: `$TMPDIR/zenteru-$UID` (0700), holding the API
-/// socket and cookie.
-pub fn runtime_dir() -> PathBuf {
+/// socket and cookie and the per-session files. It is only ever a
+/// directory of our own (`zenteru_term::api::claim_dir`): when someone
+/// else got to that path first, a fresh one next to it; when `$TMPDIR` is
+/// unset, not absolute or open to tampering, the temporary directory macOS
+/// keeps for this user, then /tmp. `None`: nowhere to put one.
+pub fn runtime_dir() -> Option<PathBuf> {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
-    std::env::temp_dir().join(format!("zenteru-{}", unsafe { getuid() }))
+    let name = format!("zenteru-{}", unsafe { getuid() });
+    let mut roots: Vec<PathBuf> = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|t| t.is_absolute()).into_iter().collect();
+    roots.extend(user_temp_dir());
+    roots.push("/tmp".into());
+    for root in roots {
+        match zenteru_term::api::claim_dir(&root, &name) {
+            Ok(dir) => {
+                if dir != root.join(&name) {
+                    eprintln!("zenteru: {} is not ours; using {}", root.join(&name).display(), dir.display());
+                }
+                return Some(dir);
+            }
+            Err(e) => eprintln!("zenteru: no runtime dir in {}: {e}", root.display()),
+        }
+    }
+    None
+}
+
+/// The per-user temporary directory of macOS (`getconf DARWIN_USER_TEMP_DIR`).
+fn user_temp_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    unsafe extern "C" {
+        fn confstr(name: i32, buf: *mut u8, len: usize) -> usize;
+    }
+    const CS_DARWIN_USER_TEMP_DIR: i32 = 65537;
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: confstr writes at most `len` bytes (NUL included) into `buf`.
+    let n = unsafe { confstr(CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr(), buf.len()) };
+    (n > 1 && n <= buf.len()).then(|| {
+        buf.truncate(n - 1);
+        PathBuf::from(std::ffi::OsString::from_vec(buf))
+    })
 }
 
 pub fn support_dir() -> PathBuf {

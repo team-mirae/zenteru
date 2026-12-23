@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -30,11 +30,28 @@ pub struct SessionConfig<'a> {
     pub extra_env: Vec<(String, Option<String>)>,
 }
 
+/// Replies to the program's queries that wait to be written to the pty.
+/// They wait for as long as the program does not read its tty, and output
+/// can ask for them without end (three bytes of query for nine of reply):
+/// past this many bytes, new ones are dropped.
+const MAX_REPLY_BACKLOG: usize = 256 * 1024;
+
+/// Room for `n` more bytes of replies in the writer's queue? Takes it.
+/// (Only the reader thread adds, so checking first cannot overshoot.)
+fn reserve_reply(backlog: &AtomicUsize, n: usize) -> bool {
+    if backlog.load(Ordering::Acquire) + n > MAX_REPLY_BACKLOG {
+        return false;
+    }
+    backlog.fetch_add(n, Ordering::AcqRel);
+    true
+}
+
 pub struct Session {
     pub id: String,
     pub term: Arc<Mutex<Terminal>>,
     pty: Pty,
-    tx: Sender<Vec<u8>>,
+    /// Bytes for the pty, and whether they are a reply (counted in the backlog).
+    tx: Sender<(Vec<u8>, bool)>,
     pub dir: PathBuf,
     pub exited: Arc<AtomicBool>,
     pub dirty: Arc<AtomicBool>,
@@ -109,11 +126,17 @@ impl Session {
         let exited = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(true));
 
-        let (tx, rx) = channel::<Vec<u8>>();
+        let (tx, rx) = channel::<(Vec<u8>, bool)>();
+        let backlog = Arc::new(AtomicUsize::new(0));
         let mut w = p.writer()?;
+        let written = backlog.clone();
         std::thread::Builder::new().name(format!("pty-w-{}", c.id)).spawn(move || {
-            for buf in rx {
-                if w.write_all(&buf).is_err() {
+            for (buf, reply) in rx {
+                let r = w.write_all(&buf);
+                if reply {
+                    written.fetch_sub(buf.len(), Ordering::AcqRel);
+                }
+                if r.is_err() {
                     break;
                 }
             }
@@ -132,8 +155,8 @@ impl Session {
                             t.feed(&buf[..n]);
                             t.take_responses()
                         };
-                        if !resp.is_empty() {
-                            let _ = tx2.send(resp);
+                        if !resp.is_empty() && reserve_reply(&backlog, resp.len()) {
+                            let _ = tx2.send((resp, true));
                         }
                         dirty2.store(true, Ordering::Release);
                     }
@@ -151,7 +174,7 @@ impl Session {
     /// Bytes typed by the user.
     pub fn write(&self, bytes: &[u8]) {
         if !bytes.is_empty() {
-            let _ = self.tx.send(bytes.to_vec());
+            let _ = self.tx.send((bytes.to_vec(), false));
         }
     }
 
@@ -290,6 +313,19 @@ pub fn valid_env_name(n: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backlog_of_unwritten_replies_is_bounded() {
+        // The writer is stuck (the program does not read its tty) while
+        // output keeps asking: replies are queued up to the limit, then dropped.
+        let backlog = AtomicUsize::new(0);
+        let queued = (0..100_000).filter(|_| reserve_reply(&backlog, 9)).count();
+        assert_eq!(queued, MAX_REPLY_BACKLOG / 9);
+        assert!(backlog.load(Ordering::Acquire) <= MAX_REPLY_BACKLOG);
+        // Once some are written there is room again.
+        backlog.fetch_sub(900, Ordering::AcqRel);
+        assert_eq!((0..1000).filter(|_| reserve_reply(&backlog, 9)).count(), 100);
+    }
 
     #[test]
     fn env_names_validated() {

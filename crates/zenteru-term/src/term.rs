@@ -226,6 +226,10 @@ const MAX_LINKS: usize = u16::MAX as usize - 1;
 /// Longest hyperlink target taken (bytes); what browsers accept.
 const MAX_LINK_LEN: usize = 2083;
 
+/// Replies held for the pty between two reads of them (bytes). A program
+/// asks a handful of questions at a time; past this they go unanswered.
+const MAX_REPLIES: usize = 64 * 1024;
+
 /// Events held for the app between two reads of the queue.
 const MAX_EVENTS: usize = 1024;
 
@@ -1065,7 +1069,10 @@ impl Terminal {
     }
 
     fn respond(&mut self, s: &str) {
-        self.responses.extend_from_slice(s.as_bytes());
+        // Whole replies or none: half of one would leave a string open.
+        if self.responses.len() + s.len() <= MAX_REPLIES {
+            self.responses.extend_from_slice(s.as_bytes());
+        }
     }
 
     /// Queue an event for the app. The queue is read once a tick, or not
@@ -2545,6 +2552,28 @@ mod tests {
         assert_eq!(t.take_events(), [Event::Title("abc".into())]);
         t.feed(format!("\x1b]7;file:///{}\x07", "d/".repeat(5000)).as_bytes());
         assert!(t.prompt.cwd.is_none() && t.take_events().is_empty());
+    }
+
+    #[test]
+    fn replies_to_a_flood_of_queries_are_bounded() {
+        // Each query is answered with more bytes than it has (an OSC 4
+        // query five times over), all into the pty.
+        let mut t = Terminal::new(10, 1);
+        let mut flood = b"\x1b]4".to_vec();
+        for _ in 0..100_000 {
+            flood.extend(b";1;?");
+        }
+        flood.push(7);
+        for _ in 0..100_000 {
+            flood.extend(b"\x1b[c\x1b[6n");
+        }
+        t.feed(&flood);
+        let r = t.take_responses();
+        assert!(r.len() <= MAX_REPLIES, "{} bytes of replies", r.len());
+        // Whole replies only, and the next query is answered again.
+        assert!(r.ends_with(b"\x1b\\") || r.ends_with(b"c") || r.ends_with(b"R"));
+        t.feed(b"\x1b[c");
+        assert_eq!(t.take_responses(), b"\x1b[?62;22c");
     }
 
     #[test]

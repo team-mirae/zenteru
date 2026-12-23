@@ -46,6 +46,25 @@ fn reserve_reply(backlog: &AtomicUsize, n: usize) -> bool {
     true
 }
 
+/// Printed in a tab whose output made the terminal code panic.
+const PANIC_NOTICE: &[u8] = b"\r\n\x1b[0;7m zenteru: a bug in the terminal was hit here, and some of this output was lost \x1b[0m\r\n";
+
+/// Run `f` on the terminal, stopping a panic in it here. A panic in the
+/// parser or the grid code is a bug, and output from anywhere can be what
+/// finds it. Left alone it ends the pty reader thread with the terminal's
+/// lock held, which poisons the lock: the main thread's next `lock().unwrap()`
+/// then takes down the app and every tab in it. Contained, it costs this
+/// tab the rest of that read: the grid is put back into shape and says so.
+pub fn contained(t: &mut Terminal, f: impl FnOnce(&mut Terminal)) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if catch_unwind(AssertUnwindSafe(|| f(t))).is_err() {
+        t.recover();
+        if catch_unwind(AssertUnwindSafe(|| t.feed(PANIC_NOTICE))).is_err() {
+            t.recover();
+        }
+    }
+}
+
 pub struct Session {
     pub id: String,
     pub term: Arc<Mutex<Terminal>>,
@@ -152,7 +171,7 @@ impl Session {
                     Ok(n) => {
                         let resp = {
                             let mut t = term2.lock().unwrap();
-                            t.feed(&buf[..n]);
+                            contained(&mut t, |t| t.feed(&buf[..n]));
                             t.take_responses()
                         };
                         if !resp.is_empty() && reserve_reply(&backlog, resp.len()) {
@@ -191,6 +210,10 @@ impl Session {
         {
             let mut t = self.term.lock().unwrap();
             t.cell_px = px;
+            // Reflow walks everything the output has put on screen: a
+            // panic in it would be on the main thread. Should the first
+            // try fail, the second works on a grid put back into shape.
+            contained(&mut t, |t| t.resize(cols as usize, rows as usize));
             t.resize(cols as usize, rows as usize);
         }
         self.pty.resize(cols, rows, (cols * px.0, rows * px.1));
@@ -325,6 +348,28 @@ mod tests {
         // Once some are written there is room again.
         backlog.fetch_sub(900, Ordering::AcqRel);
         assert_eq!((0..1000).filter(|_| reserve_reply(&backlog, 9)).count(), 100);
+    }
+
+    #[test]
+    fn a_panic_while_feeding_stays_in_its_tab() {
+        let term = Mutex::new(Terminal::new(100, 4));
+        {
+            let mut t = term.lock().unwrap();
+            t.feed(b"before\r\n");
+            // What a bug in the parser would do, half way through a read.
+            contained(&mut t, |t| {
+                t.feed(b"half a li");
+                panic!("simulated terminal bug");
+            });
+        }
+        // The lock is not poisoned (that is what took every tab down)…
+        assert!(!term.is_poisoned());
+        let mut t = term.lock().unwrap();
+        // …the tab says what happened, and goes on working.
+        let text: String = t.scrollback.iter().chain(t.screen()).map(|r| r.text() + "\n").collect();
+        assert!(text.contains("before") && text.contains("a bug in the terminal was hit here"), "{text}");
+        contained(&mut t, |t| t.feed(b"\x1b[2J\x1b[Hafter"));
+        assert_eq!(t.screen()[0].text(), "after");
     }
 
     #[test]

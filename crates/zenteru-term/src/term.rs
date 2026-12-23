@@ -466,6 +466,31 @@ impl Terminal {
         (all, cursor)
     }
 
+    /// Put the terminal back into shape after a panic in the middle of
+    /// changing it (`session::contained`): as many rows as the screen
+    /// has, each as wide as it, cursor and margins inside it, and a parser
+    /// that starts afresh. What was on screen stays where it can.
+    pub fn recover(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        for grid in [&mut self.primary, &mut self.alt] {
+            grid.truncate(rows);
+            grid.resize(rows, Row::new(cols, &Attrs::default()));
+            grid.iter_mut().for_each(|r| r.resize(cols));
+        }
+        self.scrollback.iter_mut().for_each(|r| r.resize(cols));
+        self.alt_stack.clear();
+        self.cursor.x = self.cursor.x.min(cols - 1);
+        self.cursor.y = self.cursor.y.min(rows - 1);
+        self.cursor.pending_wrap = false;
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.tabs = (0..cols).map(|i| i % 8 == 0).collect();
+        self.display_offset = self.display_offset.min(self.scrollback.len());
+        self.parser = Some(Parser::new());
+        self.responses.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Rows a command line of `MAX_COMMAND` cells takes at this width.
     fn command_rows(&self) -> u64 {
         (MAX_COMMAND / self.cols).max(1) as u64
@@ -2710,6 +2735,30 @@ mod tests {
         t.line_entered();
         t.feed(b"\r\n\x1b]133;C\x07");
         assert_eq!(ran(&mut t), ["ls -la"]);
+    }
+
+    #[test]
+    fn recover_puts_a_broken_grid_back_into_shape() {
+        // As a panic half way through an edit could leave it.
+        let mut t = term(10, 4, "one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        t.primary.pop();
+        t.primary[0].cells.truncate(3);
+        t.alt.clear();
+        t.scrollback[0].cells.push(Cell::default());
+        (t.cursor.x, t.cursor.y, t.top, t.bottom) = (99, 99, 7, 2);
+        t.tabs.clear();
+        t.display_offset = 1000;
+        t.parser = None;
+        t.recover();
+        assert!(t.primary.len() == 4 && t.alt.len() == 4);
+        assert!(t.primary.iter().chain(&t.alt).chain(&t.scrollback).all(|r| r.cells.len() == 10));
+        assert!(t.cursor.x < 10 && t.cursor.y < 4 && (t.top, t.bottom) == (0, 3));
+        assert!(t.tabs.len() == 10 && t.display_offset <= t.scrollback.len());
+        // It works again, and what was there is still there.
+        t.feed(b"\x1b[4;1Hsix\n\x1b[2J\x1b[Hok");
+        t.resize(7, 3);
+        assert_eq!(lines(&t)[0], "ok");
+        assert!(t.scrollback.iter().any(|r| r.text() == "three"));
     }
 
     #[test]

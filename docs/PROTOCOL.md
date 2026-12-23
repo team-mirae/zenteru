@@ -357,7 +357,11 @@ Item = {text,               # what replaces the deleted span
 
 Applying an item: the core discards the IME preedit (`discardMarkedText`),
 sends `delete_before` × DEL (0x7f), then the text (bracketed-paste is NOT
-used, so the shell sees typed keys). The menu is drawn by the core at the
+used, so the shell sees typed keys). Because it is typed as keys, an item
+whose `text` holds a control character (a newline, ⌃C, ESC …) is never
+applied: it is left out of a menu, and an `insert` of one is a
+passthrough. Quote such names for the shell (`$'a\nb'`). `delete_before`
+is capped at 4096. The menu is drawn by the core at the
 cursor in the zencode gradient; Tab/↓ next, ⇧Tab/↑ previous, Enter/→ accept,
 Esc/typing dismisses (typed key then goes to the shell/IME as usual).
 

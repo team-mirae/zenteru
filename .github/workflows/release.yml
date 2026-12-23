@@ -27,6 +27,11 @@ jobs:
       HAS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The token can write releases and tags. Publishing passes it to
+          # gh explicitly; left in .git/config it would be there for every
+          # dependency's build script to read.
+          persist-credentials: false
 
       - name: Check the tag matches Cargo.toml
         run: |
@@ -73,10 +78,11 @@ jobs:
       - name: Bundle and sign
         env:
           ZENTERU_BINARY: target/universal/zenteru
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          if [ -z "$MACOS_CERT_P12" ]; then
+          # HAS_CERT, not the certificate itself: this step only needs to
+          # know whether there is one.
+          if [ "$HAS_CERT" != "true" ]; then
             export ZENTERU_SIGN_IDENTITY=-
           elif [ "${{ steps.cert.outcome }}" != "success" ]; then
             echo "::warning title=Signed ad hoc::The signing certificate could not be imported (wrong MACOS_CERT_PASSWORD?); this release is signed ad hoc."

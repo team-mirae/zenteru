@@ -146,8 +146,10 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
     warning.
 - **Touch ID / YubiKey for sudo.** `zenteru sudo-auth [--yubikey]` sets up
   `/etc/pam.d/sudo_local` (`pam_tid`, `pam_u2f`) after showing the file
-  and asking first. Settings → touch id for sudo shows whether it's on
-  and runs it in a new tab.
+  and asking first. Rules you put there yourself stay as they are, and
+  its own lines go below any that must pass (`required`, `requisite`).
+  Settings → touch id for sudo shows whether it's on and runs it in a
+  new tab.
 - **Minimal dependencies.**
   - The core (`crates/zenteru-term`) is self-engineered Rust: VT parser,
     grid, pty, JSON and the API server.
@@ -164,8 +166,11 @@ curl -fsSL https://raw.githubusercontent.com/team-mirae/zenteru/main/install.sh 
 This installs the latest release's universal `zenteru.app` into
 `/Applications` (or `~/Applications` when `/Applications` isn't writable),
 verifies its SHA-256 checksum and code signature, and links the `zenteru`
-command into `~/.local/bin`. No sudo is needed. Set the variables on the
-`sh` side of the pipe to change where things go:
+command into `~/.local/bin`. No sudo is needed. Over an older copy, the
+new one is unpacked beside it, checked and run once (`--version`) before
+the two trade places, so an install that fails or is interrupted leaves
+the copy you had. Set the variables on the `sh` side of the pipe to change
+where things go:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/team-mirae/zenteru/main/install.sh | ZENTERU_VERSION=v0.1.0 ZENTERU_APP_DIR=~/Applications sh

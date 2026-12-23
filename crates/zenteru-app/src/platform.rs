@@ -91,7 +91,20 @@ pub fn input_source_id() -> String {
 pub fn notify(title: &str, body: &str) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(if title.is_empty() { "zenteru" } else { title }));
-    let _ = Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn();
+    spawn_detached(Command::new("/usr/bin/osascript").arg("-e").arg(script));
+}
+
+/// Start a helper (osascript, open) without waiting for it here, and wait
+/// for it on a thread of its own: a child that is spawned and let go of is
+/// never reaped, and stays a zombie until zenteru quits (one for every
+/// notification a program in a tab sends). Returns its pid.
+pub fn spawn_detached(cmd: &mut Command) -> Option<u32> {
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new().name("reap".into()).stack_size(128 << 10).spawn(move || {
+        let _ = child.wait();
+    });
+    Some(pid)
 }
 
 /// Where `plugins/`, `python/` and `shell/` live: the app bundle's
@@ -245,5 +258,19 @@ mod tests {
     fn python_is_not_looked_for_in_the_working_directory() {
         let dirs: Vec<&Path> = path_dirs("/opt/homebrew/bin::.:bin:../x:/usr/bin:").collect();
         assert_eq!(dirs, [Path::new("/opt/homebrew/bin"), Path::new("/usr/bin")]);
+    }
+
+    #[test]
+    fn a_helper_nobody_waits_for_is_still_reaped() {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = spawn_detached(&mut Command::new("/usr/bin/true")).unwrap() as i32;
+        // kill(pid, 0) answers for a zombie too; only a reaped child is gone.
+        let gone = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            (unsafe { kill(pid, 0) }) != 0
+        });
+        assert!(gone, "pid {pid} is still there (a zombie)");
     }
 }

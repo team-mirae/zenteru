@@ -767,11 +767,11 @@ impl App {
     fn settings_button(&mut self, wid: &str, b: Btn) {
         let open = |what: &std::path::Path| {
             let _ = std::fs::create_dir_all(what);
-            let _ = std::process::Command::new("/usr/bin/open").arg(what).spawn();
+            crate::platform::spawn_detached(std::process::Command::new("/usr/bin/open").arg(what));
         };
         match b {
             Btn::TimeZone => {
-                let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Date-Time-Settings.extension").spawn();
+                crate::platform::spawn_detached(std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Date-Time-Settings.extension"));
             }
             Btn::ShowPlugins => open(&crate::platform::support_dir().join("plugins")),
             Btn::OpenLogs => open(&crate::platform::log_dir()),

@@ -50,9 +50,13 @@ pub fn playing_pids() -> Vec<i32> {
             return Vec::new();
         }
         let mut ids = vec![0u32; size as usize / 4];
+        // The room there is, in whole ids (never more than the buffer holds);
+        // on return, how much of it was filled.
+        size = (ids.len() * 4) as u32;
         if AudioObjectGetPropertyData(SYSTEM_OBJECT, &a, 0, std::ptr::null(), &mut size, ids.as_mut_ptr().cast()) != 0 {
             return Vec::new();
         }
+        ids.truncate(size as usize / 4);
         ids.into_iter()
             .filter_map(|id| {
                 let (mut running, mut pid) = (0u32, 0i32);
@@ -268,8 +272,10 @@ fn media(cmd: MediaCommand) -> bool {
         if f.is_null() {
             return false;
         }
-        let send: extern "C" fn(u32, *const c_void) -> bool = std::mem::transmute(f);
-        send(cmd as u32, std::ptr::null())
+        // It returns a Boolean (unsigned char), where anything but 0 is
+        // true; a Rust bool may only ever be 0 or 1.
+        let send: extern "C" fn(u32, *const c_void) -> u8 = std::mem::transmute(f);
+        send(cmd as u32, std::ptr::null()) != 0
     }
 }
 

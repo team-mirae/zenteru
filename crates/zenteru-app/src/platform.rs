@@ -157,19 +157,30 @@ fn user_temp_dir() -> Option<PathBuf> {
     })
 }
 
+/// The home directory: `$HOME` when it is an absolute path, else the
+/// account's own. Plugins, settings and Python's bytecode cache are loaded
+/// from under it, so it is never a place others can write to (/tmp) or one
+/// that depends on where the app was started (a relative path).
+fn home_dir() -> PathBuf {
+    home_from(std::env::var_os("HOME"), || Some(PathBuf::from(objc2_foundation::NSHomeDirectory().to_string())))
+}
+
+fn home_from(env: Option<std::ffi::OsString>, account: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    let absolute = |p: &PathBuf| p.is_absolute();
+    // Nothing usable at all: a directory nobody can write to.
+    env.map(PathBuf::from).filter(absolute).or_else(|| account().filter(absolute)).unwrap_or_else(|| PathBuf::from("/var/empty"))
+}
+
 pub fn support_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join("Library/Application Support/zenteru")
+    home_dir().join("Library/Application Support/zenteru")
 }
 
 pub fn cache_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join("Library/Caches/zenteru")
+    home_dir().join("Library/Caches/zenteru")
 }
 
 pub fn log_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join("Library/Logs/zenteru")
+    home_dir().join("Library/Logs/zenteru")
 }
 
 /// A Python 3.11+ for plugins. GUI apps get a minimal PATH, so look in the
@@ -183,7 +194,7 @@ pub fn find_python() -> Option<PathBuf> {
         cands.push(p.into());
     }
     if let Ok(path) = std::env::var("PATH") {
-        cands.extend(path.split(':').map(|d| Path::new(d).join("python3")));
+        cands.extend(path_dirs(&path).map(|d| d.join("python3")));
     }
     cands.push("/usr/bin/python3".into());
     cands.into_iter().find(|p| {
@@ -197,9 +208,42 @@ pub fn find_python() -> Option<PathBuf> {
     })
 }
 
+/// The directories of a `PATH` that are absolute. An empty or relative
+/// entry means the working directory, and each candidate found is run
+/// (to ask its version): not whatever `python3` lies where the app was
+/// started.
+fn path_dirs(path: &str) -> impl Iterator<Item = &Path> {
+    path.split(':').map(Path::new).filter(|d| d.is_absolute())
+}
+
 /// The enclosing `.app` bundle of the running binary, if any.
 pub fn app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let bundle = exe.parent()?.parent()?.parent()?;
     (bundle.extension().is_some_and(|e| e == "app")).then(|| bundle.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_is_never_shared_or_relative() {
+        let account = || Some(PathBuf::from("/Users/account"));
+        assert_eq!(home_from(Some("/Users/me".into()), account), Path::new("/Users/me"));
+        // Unset, empty or relative: the account's home, not /tmp or the cwd.
+        assert_eq!(home_from(None, account), Path::new("/Users/account"));
+        assert_eq!(home_from(Some("".into()), account), Path::new("/Users/account"));
+        assert_eq!(home_from(Some("somewhere/else".into()), account), Path::new("/Users/account"));
+        assert_eq!(home_from(None, || None), Path::new("/var/empty"));
+        assert_eq!(home_from(None, || Some("".into())), Path::new("/var/empty"));
+        // What the app uses on this machine is absolute too.
+        assert!(support_dir().is_absolute() && log_dir().is_absolute() && cache_dir().is_absolute());
+    }
+
+    #[test]
+    fn python_is_not_looked_for_in_the_working_directory() {
+        let dirs: Vec<&Path> = path_dirs("/opt/homebrew/bin::.:bin:../x:/usr/bin:").collect();
+        assert_eq!(dirs, [Path::new("/opt/homebrew/bin"), Path::new("/usr/bin")]);
+    }
 }

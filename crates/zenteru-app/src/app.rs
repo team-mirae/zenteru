@@ -2967,7 +2967,8 @@ impl App {
         let _ = std::fs::create_dir_all(&logs);
         let pythonpath = self.resources.join("python");
         for (name, entry, dir) in entries {
-            let log = std::fs::File::create(logs.join(format!("{name}.log")));
+            use std::os::unix::fs::OpenOptionsExt;
+            let log = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(logs.join(log_file_name(&name)));
             let mut cmd = std::process::Command::new(&python);
             cmd.arg(&entry)
                 .current_dir(&dir)
@@ -3773,6 +3774,23 @@ pub fn opt_chord_usage(arg: &str) -> String {
 
 fn inside(r: [f32; 4], x: f32, y: f32) -> bool {
     x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
+/// A plugin's log file, in the logs folder whatever its `plugin.json`
+/// calls it: "../../x" must not name a file anywhere else.
+fn log_file_name(plugin: &str) -> String {
+    let safe: String = plugin.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    format!("{}.log", if safe.is_empty() || safe.starts_with('.') { format!("plugin{safe}") } else { safe })
+}
+
+#[test]
+fn plugin_logs_stay_in_the_logs_folder() {
+    assert_eq!(log_file_name("fileholder"), "fileholder.log");
+    assert_eq!(log_file_name("한글 helper"), "한글_helper.log");
+    for name in ["../../Library/LaunchAgents/x", "/etc/x", "..", ".", "", "a/b"] {
+        let f = log_file_name(name);
+        assert!(!f.contains('/') && !f.starts_with('.') && f.ends_with(".log"), "{name:?} -> {f:?}");
+    }
 }
 
 /// The most a completion may delete before the cursor (graphemes).

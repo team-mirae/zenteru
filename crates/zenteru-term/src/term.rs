@@ -1342,10 +1342,17 @@ impl Terminal {
                     Some(r) => r.find('/').map_or((r, ""), |i| (&r[..i], &r[i..])),
                     None => ("", rest),
                 };
-                if is_local_host(host) && path.len() <= MAX_CWD {
+                if is_local_host(host) && !path.is_empty() && path.len() <= MAX_CWD {
                     let path = percent_decode(path);
                     self.prompt.cwd = Some(path.clone());
                     self.event(Event::Cwd(path));
+                } else {
+                    // Whoever reports now is not a shell of this machine
+                    // (or this machine has changed its name under a shell
+                    // that still uses the old one): the last report no
+                    // longer says where the session is. Without one, the
+                    // kernel is asked (`Session::cwd`).
+                    self.prompt.cwd = None;
                 }
             }
             "8" => {
@@ -1432,6 +1439,9 @@ impl Terminal {
                 } else if let Some(h) = rest.strip_prefix("RemoteHost=") {
                     // iTerm2's integration: user@host, sent with CurrentDir.
                     self.remote_host = !is_local_host(h.rsplit('@').next().unwrap_or(""));
+                    if self.remote_host {
+                        self.prompt.cwd = None;
+                    }
                 } else if let Some(p) = rest.strip_prefix("CurrentDir=").filter(|p| !self.remote_host && p.len() <= MAX_CWD) {
                     self.prompt.cwd = Some(p.to_string());
                     self.event(Event::Cwd(p.to_string()));
@@ -2574,7 +2584,9 @@ mod tests {
         // as this session's: new tabs started in the local folder of that
         // name and paths on screen were looked up there.
         t.feed(b"\x1b]7;file://build.example.net/tmp/work\x07");
-        assert_eq!(t.prompt.cwd.as_deref(), Some("/Users/me/src"));
+        // Not taken, and the last local report no longer stands either:
+        // with none, the session's folder is the kernel's answer.
+        assert_eq!(t.prompt.cwd, None);
         assert!(t.take_events().is_empty());
         // No host, and localhost, are this machine.
         t.feed(b"\x1b]7;file:///tmp/a\x07");
@@ -2583,7 +2595,7 @@ mod tests {
         assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/b"));
         // iTerm2's pair: CurrentDir counts only when RemoteHost is us.
         t.feed(b"\x1b]1337;RemoteHost=me@build.example.net\x07\x1b]1337;CurrentDir=/srv\x07");
-        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/b"));
+        assert_eq!(t.prompt.cwd, None);
         t.feed(format!("\x1b]1337;RemoteHost=me@{me}\x07\x1b]1337;CurrentDir=/srv\x07").as_bytes());
         assert_eq!(t.prompt.cwd.as_deref(), Some("/srv"));
     }

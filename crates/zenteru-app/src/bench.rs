@@ -189,3 +189,17 @@ fn bench_titles_in_one_read() {
     let titles = t.take_events().iter().filter(|e| matches!(e, Event::Title(_))).count();
     println!("bench: titles: one 64 KiB read holds {titles} title sequences: {titles} layout events before, 1 at most now (0 when the title is the one already set)");
 }
+
+/// The status bar's clock: the tick asks it for the minute 120 times a
+/// second, to redraw when it turns.
+#[test]
+#[ignore]
+fn bench_clock() {
+    const N: usize = 200_000;
+    let (_, best) = time_ms(5, || {
+        for _ in 0..N {
+            std::hint::black_box(crate::clock::now());
+        }
+    });
+    println!("bench: clock: clock::now {:.0} ns ({:.3} ms of every second at 120 Hz)", best * 1e6 / N as f64, best / N as f64 * 120.0);
+}

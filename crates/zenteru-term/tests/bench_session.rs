@@ -80,6 +80,14 @@ fn new_tab_cost() {
         best.as_secs_f64() * 1e3,
         first_byte.as_secs_f64() * 1e3
     );
+    // The two grids (primary and alternate screen) are most of it.
+    let mut grid = Duration::MAX;
+    for _ in 0..15 {
+        let t = Instant::now();
+        std::hint::black_box(Terminal::new(480, 118));
+        grid = grid.min(t.elapsed());
+    }
+    println!("bench: new_tab_cost: of which Terminal::new(480, 118): {:.2} ms", grid.as_secs_f64() * 1e3);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -129,6 +137,48 @@ fn idle_tick_cost() {
         SESSIONS * 120
     );
     drop(sessions);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What the frame and the tick ask the system about a session: each is a
+/// system call or two.
+#[test]
+#[ignore]
+fn session_queries() {
+    let d = dir("queries");
+    let s = spawn(&d, "s1", "sleep 30", 80, 24);
+    std::thread::sleep(Duration::from_millis(300));
+    const N: usize = 20_000;
+    let time = |f: &dyn Fn()| {
+        let mut best = Duration::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for _ in 0..N {
+                f();
+            }
+            best = best.min(t.elapsed());
+        }
+        best.as_secs_f64() * 1e9 / N as f64
+    };
+    println!(
+        "bench: session_queries: password_mode {:.0} ns, echo_on {:.0} ns, is_shell_foreground {:.0} ns, job_name {:.0} ns, cwd (no OSC 7) {:.0} ns",
+        time(&|| {
+            std::hint::black_box(s.password_mode());
+        }),
+        time(&|| {
+            std::hint::black_box(s.echo_on());
+        }),
+        time(&|| {
+            std::hint::black_box(s.is_shell_foreground());
+        }),
+        time(&|| {
+            std::hint::black_box(s.job_name());
+        }),
+        time(&|| {
+            std::hint::black_box(s.cwd());
+        }),
+    );
+    drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
 

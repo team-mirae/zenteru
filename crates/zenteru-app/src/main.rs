@@ -2,6 +2,8 @@
 //! 全角 support, tabs, and an iTerm2-style Python plugin API.
 
 mod app;
+#[cfg(test)]
+mod bench;
 mod chord;
 mod clock;
 mod close_guard;

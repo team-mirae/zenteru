@@ -46,6 +46,9 @@ const SYNC_MAX: Duration = Duration::from_millis(150);
 /// The least time between two ticks (the timer this replaced ran at 120 Hz).
 const TICK_MIN: Duration = Duration::from_micros(8333);
 
+/// How often output that nobody can see is looked at.
+const UNSEEN_POLL: Duration = Duration::from_millis(33);
+
 /// What the main loop (view.rs) is to do about `App::tick`.
 pub enum Due {
     /// There is work for it, no earlier than this (ticks and frames are
@@ -1049,11 +1052,13 @@ impl App {
         if let Some(at) = frame {
             want(at);
         }
-        // What a session printed is looked at when its window can draw it
-        // (where nobody sees it, as often as ticks go).
+        // What a session printed is looked at when its window can draw it.
+        // Where nobody sees it (a tab that isn't showing, a hidden window)
+        // `UNSEEN_POLL` is soon enough: all that is waiting there is a
+        // title, a bell, an event for a plugin.
         for (sid, s) in self.sessions.iter().filter(|(_, s)| s.s.dirty.load(Ordering::Acquire)) {
             let shows = self.windows.iter().find(|w| w.id == s.window_id && w.active_session() == Some(sid.as_str()) && w.handle.is_visible());
-            want(shows.map_or(floor, |w| w.next_frame.max(floor)));
+            want(shows.map_or(self.ticked + UNSEEN_POLL, |w| w.next_frame.max(floor)));
         }
         let next = self.next_deadline();
         if next <= now || self.quit_requested || (self.windows.is_empty() && self.quit_when_empty()) || !self.pending_alerts.is_empty() {

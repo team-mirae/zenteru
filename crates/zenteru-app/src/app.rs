@@ -2331,10 +2331,7 @@ impl App {
                 self.settings_text(wid, &line);
                 return;
             }
-            let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
-            let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
-            let bytes = input::encode_paste(&text, &modes);
-            self.send_user(&sid, &bytes);
+            self.paste_into_session(wid, &text);
             return;
         }
         let items = platform::pasteboard_items(&platform::pasteboard());
@@ -2342,6 +2339,31 @@ impl App {
             if let Some(sid) = self.windows[wi].active_session().map(String::from) {
                 self.drop_items(&sid, Json::Arr(items), "paste");
             }
+        }
+    }
+
+    /// Text for the window's active session that the user did not type key
+    /// by key (the clipboard, a dropped selection): sent as a paste, in
+    /// brackets when the program asked for them, so it can't run by itself.
+    fn paste_into_session(&mut self, wid: &str, text: &str) {
+        let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
+        let modes = self.sessions[&sid].s.term.lock().unwrap().modes.clone();
+        let bytes = input::encode_paste(text, &modes);
+        self.send_user(&sid, &bytes);
+    }
+
+    /// Text dropped on the window (a selection dragged from a browser or
+    /// an editor). Into the terminal it is a paste: typed as keys, every
+    /// line break in it would be Enter and run the line before it.
+    pub fn drop_text(&mut self, wid: &str, text: &str) {
+        let Some(wi) = self.win_index(wid) else { return };
+        let w = &self.windows[wi];
+        if w.palette.is_some() || w.focus == Focus::Panel || w.on_settings() {
+            // A field of zenteru's own takes it as typed text, as before.
+            self.insert_text(wid, text);
+        } else {
+            self.windows[wi].dirty = true;
+            self.paste_into_session(wid, text);
         }
     }
 

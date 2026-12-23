@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use zenteru_text::cwidth::char_width;
 
 use crate::base64;
-use crate::cell::{flags, Attrs, Cell, Color, Row};
+use crate::cell::{flags, Attrs, Cell, Cells, Color, Row};
 use crate::parser::{MAX_PARAMS, Params, Parser, Perform};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -102,6 +102,8 @@ const MAX_ALT_DEPTH: usize = 8;
 #[derive(Clone, Debug)]
 struct AltFrame {
     rows: Vec<Row>,
+    /// Columns of the screen when it was set aside.
+    cols: usize,
     cursor: Cursor,
     saved: Saved,
     /// Scroll region (top, bottom).
@@ -356,9 +358,10 @@ impl Terminal {
         for abs in start.0..=end.0 {
             let Some(row) = self.line(abs) else { continue };
             let from = if abs == start.0 { start.1 } else { 0 };
-            let to = if abs == end.0 { end.1.min(row.cells.len()) } else { row.cells.len() };
+            let to = if abs == end.0 { end.1.min(self.cols) } else { self.cols };
+            let stored = to.min(row.cells.len());
             let mut s = String::new();
-            for c in row.cells.get(from..to).unwrap_or(&[]) {
+            for c in row.cells.get(from..stored).unwrap_or(&[]) {
                 if !c.is_spacer() {
                     c.push_text(&mut s);
                 }
@@ -368,7 +371,9 @@ impl Terminal {
                 out.push_str(&s);
                 out.push('\n');
             } else {
+                // The columns the row does not store are blanks.
                 out.push_str(&s);
+                out.extend(std::iter::repeat_n(' ', to.saturating_sub(from.max(stored))));
             }
         }
         out
@@ -422,7 +427,7 @@ impl Terminal {
         lines.append(&mut self.primary);
         let dropped_before = self.dropped;
         let floor_row = self.screen_floor.and_then(|f| f.checked_sub(dropped_before)).map(|f| f as usize).filter(|&f| f <= sb_len + pcy);
-        let (mut new_lines, (nx, ny), new_floor) = reflow(lines, (pcx, sb_len + pcy), cols, floor_row);
+        let (mut new_lines, (nx, ny), new_floor) = reflow(lines, (pcx, sb_len + pcy), self.cols, cols, floor_row);
         // Split into scrollback + screen with the cursor on screen.
         let total = new_lines.len();
         let mut start = total.saturating_sub(rows);
@@ -435,6 +440,9 @@ impl Terminal {
         }
         new_lines.truncate((start + rows).max(ny + 1).min(total));
         let screen: Vec<Row> = new_lines.split_off(start);
+        for r in &mut new_lines {
+            r.cells.shrink_to_fit();
+        }
         self.scrollback = new_lines.into();
         self.primary = screen;
         while self.primary.len() < rows {
@@ -487,49 +495,44 @@ impl Terminal {
         }
     }
 
-    fn blank_row(&self) -> Row {
-        let a = Attrs { bg: self.cursor.attrs.bg, ..Attrs::default() };
-        Row::new(self.cols, &a)
-    }
-
     fn erase_attrs(&self) -> Attrs {
         Attrs { bg: self.cursor.attrs.bg, ..Attrs::default() }
     }
 
-    /// Scroll lines `top..=bottom` up by `n`.
+    /// Blank the rows `from..to` of the screen in place.
+    fn clear_rows(&mut self, from: usize, to: usize) {
+        let (cols, a) = (self.cols, self.erase_attrs());
+        for row in &mut self.grid()[from..to] {
+            row.clear(cols, &a);
+        }
+    }
+
+    /// Scroll lines `top..=bottom` up by `n`. No row is allocated or
+    /// freed for the screen: the rows that leave are blanked and come back
+    /// in at the bottom.
     fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.top, self.bottom);
         let n = n.min(bottom - top + 1);
-        let to_history = !self.alt_active && top == 0;
-        for _ in 0..n {
-            let blank = self.blank_row();
-            let row = self.grid().remove(top);
-            self.grid().insert(bottom, blank);
-            if to_history {
-                self.scrollback.push_back(row);
+        if !self.alt_active && top == 0 {
+            for row in &mut self.primary[..n] {
+                self.scrollback.push_back(history_row(row));
                 if self.display_offset > 0 {
                     // Keep the viewed content in place while scrolled back.
                     self.display_offset += 1;
                 }
             }
-        }
-        if to_history {
-            let before = self.scrollback.len();
             self.trim_scrollback();
-            let trimmed = before - self.scrollback.len();
             self.display_offset = self.display_offset.min(self.scrollback.len());
-            let _ = trimmed;
         }
+        self.clear_rows(top, top + n);
+        self.grid()[top..=bottom].rotate_left(n);
     }
 
     fn scroll_down(&mut self, n: usize) {
         let (top, bottom) = (self.top, self.bottom);
         let n = n.min(bottom - top + 1);
-        for _ in 0..n {
-            let blank = self.blank_row();
-            self.grid().remove(bottom);
-            self.grid().insert(top, blank);
-        }
+        self.clear_rows(bottom + 1 - n, bottom + 1);
+        self.grid()[top..=bottom].rotate_right(n);
     }
 
     fn linefeed(&mut self) {
@@ -614,12 +617,15 @@ impl Terminal {
             self.split_wide(y, x);
             let a = self.erase_attrs();
             let row = &mut self.grid()[y];
-            for _ in 0..w {
-                row.cells.insert(x, Cell::blank(&a));
-                row.cells.pop();
-            }
-            if row.cells.last().is_some_and(Cell::is_wide) {
-                *row.cells.last_mut().unwrap() = Cell::blank(&a);
+            // Past the end of the row there is nothing to push right.
+            if x < row.cells.len() {
+                for _ in 0..w {
+                    row.cells.insert(x, Cell::blank(&a));
+                }
+                row.cells.truncate(cols);
+                if row.cells.len() == cols && row.cells[cols - 1].is_wide() {
+                    row.cells[cols - 1] = Cell::blank(&a);
+                }
             }
         }
         self.unsplit(y, x);
@@ -696,8 +702,18 @@ impl Terminal {
         if to > 0 {
             self.unsplit(y, to - 1);
         }
-        for c in &mut self.grid()[y].cells[from..to] {
-            *c = Cell::blank(&a);
+        let blank = Cell::blank(&a);
+        let row = &mut self.grid()[y];
+        if blank.is_default() && to >= row.cells.len() {
+            // Blank to the end of what the row holds: the row ends here.
+            row.cells.truncate(from);
+            return;
+        }
+        row.cells.pad_to(from);
+        let stored = to.min(row.cells.len());
+        row.cells[from..stored].fill(blank.clone());
+        if stored < to {
+            row.cells.resize(to, blank);
         }
     }
 
@@ -707,16 +723,10 @@ impl Terminal {
             0 => {
                 self.erase_cells(y, x, self.cols);
                 self.grid()[y].wrapped = false;
-                for r in y + 1..self.rows {
-                    let b = self.blank_row();
-                    self.grid()[r] = b;
-                }
+                self.clear_rows(y + 1, self.rows);
             }
             1 => {
-                for r in 0..y {
-                    let b = self.blank_row();
-                    self.grid()[r] = b;
-                }
+                self.clear_rows(0, y);
                 self.erase_cells(y, 0, x + 1);
             }
             2 => {
@@ -728,23 +738,17 @@ impl Terminal {
                 if !self.alt_active {
                     let used = self.primary.iter().rposition(|r| r.used() > 0).filter(|_| !self.scrollback_just_erased);
                     if let Some(last) = used {
-                        let mut rows = self.primary[..=last].to_vec();
                         // What was on screen ends here: don't let reflow join
                         // it to whatever is printed after the clear.
-                        if let Some(r) = rows.last_mut() {
-                            r.wrapped = false;
-                        }
-                        for r in rows {
-                            self.scrollback.push_back(r);
+                        self.primary[last].wrapped = false;
+                        for row in &mut self.primary[..=last] {
+                            self.scrollback.push_back(history_row(row));
                         }
                         self.trim_scrollback();
                     }
                     self.screen_floor = Some(self.screen_base());
                 }
-                for r in 0..self.rows {
-                    let b = self.blank_row();
-                    self.grid()[r] = b;
-                }
+                self.clear_rows(0, self.rows);
             }
             3 => {
                 self.dropped += self.scrollback.len() as u64;
@@ -781,13 +785,10 @@ impl Terminal {
         if y < self.top || y > self.bottom {
             return;
         }
-        let n = n.min(self.bottom - y + 1);
-        for _ in 0..n {
-            let b = self.blank_row();
-            let bottom = self.bottom;
-            self.grid().remove(bottom);
-            self.grid().insert(y, b);
-        }
+        let bottom = self.bottom;
+        let n = n.min(bottom - y + 1);
+        self.clear_rows(bottom + 1 - n, bottom + 1);
+        self.grid()[y..=bottom].rotate_right(n);
         self.cursor.x = 0;
         self.cursor.pending_wrap = false;
     }
@@ -797,13 +798,10 @@ impl Terminal {
         if y < self.top || y > self.bottom {
             return;
         }
-        let n = n.min(self.bottom - y + 1);
-        for _ in 0..n {
-            let b = self.blank_row();
-            let bottom = self.bottom;
-            self.grid().remove(y);
-            self.grid().insert(bottom, b);
-        }
+        let bottom = self.bottom;
+        let n = n.min(bottom - y + 1);
+        self.clear_rows(y, y + n);
+        self.grid()[y..=bottom].rotate_left(n);
         self.cursor.x = 0;
         self.cursor.pending_wrap = false;
     }
@@ -815,12 +813,17 @@ impl Terminal {
         let cols = self.cols;
         let row = &mut self.grid()[y];
         let n = n.min(cols - x);
-        for _ in 0..n {
-            row.cells.insert(x, Cell::blank(&a));
-        }
-        row.cells.truncate(cols);
-        if row.cells[cols - 1].is_wide() {
-            row.cells[cols - 1] = Cell::blank(&a);
+        let blank = Cell::blank(&a);
+        if x < row.cells.len() {
+            row.cells.splice(x..x, std::iter::repeat_n(blank.clone(), n));
+            row.cells.truncate(cols);
+            if row.cells.len() == cols && row.cells[cols - 1].is_wide() {
+                row.cells[cols - 1] = blank;
+            }
+        } else if !blank.is_default() {
+            // The row ends before the cursor: only the colour of the blanks shows.
+            row.cells.pad_to(x);
+            row.cells.resize(x + n, blank);
         }
         self.cursor.pending_wrap = false;
     }
@@ -833,8 +836,16 @@ impl Terminal {
         let n = n.min(cols - x);
         self.split_wide(y, x + n);
         let row = &mut self.grid()[y];
-        row.cells.drain(x..x + n);
-        row.cells.resize(cols, Cell::blank(&a));
+        let stored = row.cells.len();
+        if x < stored {
+            row.cells.drain(x..(x + n).min(stored));
+        }
+        // The blanks that come in at the right margin have the erase colour.
+        let blank = Cell::blank(&a);
+        if !blank.is_default() {
+            row.cells.pad_to(cols - n);
+            row.cells.resize(cols, blank);
+        }
         self.cursor.pending_wrap = false;
     }
 
@@ -874,6 +885,7 @@ impl Terminal {
             if !own && !empty && self.alt_stack.len() < MAX_ALT_DEPTH {
                 self.alt_stack.push(AltFrame {
                     rows: self.alt.clone(),
+                    cols: self.cols,
                     cursor: self.cursor.clone(),
                     saved: self.saved[1].clone(),
                     region: (self.top, self.bottom),
@@ -891,9 +903,8 @@ impl Terminal {
             self.display_offset = 0;
         }
         if clear {
-            for r in 0..self.rows {
-                let b = Row::new(self.cols, &Attrs::default());
-                self.alt[r] = b;
+            for row in &mut self.alt {
+                row.clear(self.cols, &Attrs::default());
             }
         }
     }
@@ -906,7 +917,7 @@ impl Terminal {
         }
         if let Some(f) = self.alt_stack.pop() {
             let (cols, rows) = (self.cols, self.rows);
-            let same_size = f.rows.len() == rows && f.rows.first().is_some_and(|r| r.cells.len() == cols);
+            let same_size = f.rows.len() == rows && f.cols == cols;
             self.alt = f.rows;
             self.alt.truncate(rows);
             self.alt.resize(rows, Row::new(cols, &Attrs::default()));
@@ -997,8 +1008,8 @@ impl Terminal {
                     self.enter_alt(false, mode == 1047)
                 } else {
                     if mode == 1047 {
-                        for r in 0..self.rows {
-                            self.alt[r] = Row::new(self.cols, &Attrs::default());
+                        for row in &mut self.alt {
+                            row.clear(self.cols, &Attrs::default());
                         }
                     }
                     self.leave_alt(false)
@@ -1740,7 +1751,7 @@ fn hex_encode(s: &str) -> String {
 /// index). Returns the new lines and the cursor's new (x, line index).
 /// `floor` is a row index whose logical line must stay at or below the top
 /// of the screen; its new row index is returned alongside.
-fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<usize>) -> (Vec<Row>, (usize, usize), Option<usize>) {
+fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize, floor: Option<usize>) -> (Vec<Row>, (usize, usize), Option<usize>) {
     // Gather logical lines.
     let mut logical: Vec<(Vec<Cell>, bool, Vec<u128>, u128)> = Vec::new(); // (cells, holds cursor, per-cell stamps, first row's stamp)
     let mut cur: Vec<Cell> = Vec::new();
@@ -1755,9 +1766,13 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
         if Some(i) == floor {
             floor_logical = Some(logical.len());
         }
-        let mut cells = row.cells;
+        let mut cells = row.cells.into_vec();
         // Drop a wrap padding spacer (a spacer not preceded by a wide cell).
         if row.wrapped {
+            // A row that continues on the next one is as wide as the screen was.
+            if cells.len() < old_cols {
+                cells.resize_with(old_cols, Cell::default);
+            }
             if let Some(last) = cells.last() {
                 let n = cells.len();
                 if last.is_spacer() && !(n >= 2 && cells[n - 2].is_wide()) {
@@ -1767,7 +1782,12 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
         } else {
             let mut used = cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
             if is_cursor_row {
-                used = used.max(cursor.0);
+                // Blanks up to the cursor stay (a cursor saved at another
+                // size can be past the margin: the row never was).
+                used = used.max(cursor.0.min(old_cols));
+            }
+            if cells.len() < used {
+                cells.resize_with(used, Cell::default);
             }
             cells.truncate(used);
         }
@@ -1822,13 +1842,13 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
                     pad.flags = flags::SPACER;
                     row.push(pad);
                 }
-                out.push(Row { cells: std::mem::take(&mut row), wrapped: true, id: row_stamp });
+                out.push(Row { cells: std::mem::take(&mut row).into(), wrapped: true, id: row_stamp });
                 row_stamp = stamps.get(i).copied().unwrap_or(0);
             }
             offsets.push((i, out.len(), row.len()));
             row.push(c);
         }
-        out.push(Row { cells: row, wrapped: false, id: row_stamp });
+        out.push(Row { cells: row.into(), wrapped: false, id: row_stamp });
         if has {
             new_cursor = match offsets.iter().find(|(i, _, _)| *i == cursor_off) {
                 Some(&(_, r, c)) => (c, r),
@@ -1843,7 +1863,7 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
                         let more = x / cols;
                         for _ in 0..more {
                             out.last_mut().unwrap().wrapped = true;
-                            out.push(Row { cells: Vec::new(), wrapped: false, id: 0 });
+                            out.push(Row { cells: Cells::default(), wrapped: false, id: 0 });
                         }
                         (x % cols, out.len() - 1)
                     } else {
@@ -1854,12 +1874,17 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
         }
     }
     if out.is_empty() {
-        out.push(Row { cells: Vec::new(), wrapped: false, id: 0 });
-    }
-    for r in &mut out {
-        r.resize(cols);
+        out.push(Row { cells: Cells::default(), wrapped: false, id: 0 });
     }
     (out, new_cursor, new_floor)
+}
+
+/// The row as scrollback keeps it: its cells, without the blank ones at
+/// the end, moved into a buffer of just their size. `row` is left empty
+/// with its own buffer, ready to be written on again.
+fn history_row(row: &mut Row) -> Row {
+    row.cells.trim();
+    Row { cells: row.cells.drain(..).collect::<Vec<Cell>>().into(), wrapped: row.wrapped, id: row.id }
 }
 
 #[cfg(test)]

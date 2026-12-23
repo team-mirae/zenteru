@@ -3764,11 +3764,13 @@ fn word_right_chars(s: &str, cursor: usize) -> usize {
 }
 
 /// Columns of the letterblock under `col` in `row` (for double click).
-fn block_cols(row: &zenteru_term::cell::Row, col: usize) -> (usize, usize) {
-    // Map cells → graphemes.
+fn block_cols(row: &zenteru_term::cell::Row, cols: usize, col: usize) -> (usize, usize) {
+    // Map cells → graphemes. A row stores only what was written on it:
+    // the columns after that are blanks, up to the margin.
     let mut text = String::new();
     let mut starts: Vec<usize> = Vec::new();
-    for (i, c) in row.cells.iter().enumerate() {
+    for i in 0..cols {
+        let c = &row.cells[i];
         if c.is_spacer() {
             continue;
         }
@@ -3778,7 +3780,7 @@ fn block_cols(row: &zenteru_term::cell::Row, col: usize) -> (usize, usize) {
     let gidx = starts.iter().rposition(|&s| s <= col).unwrap_or(0);
     let r = zenteru_text::letterblock::block_at(&text, gidx);
     let start = starts.get(r.start).copied().unwrap_or(col);
-    let end = starts.get(r.end).copied().unwrap_or(row.cells.len());
+    let end = starts.get(r.end).copied().unwrap_or(cols);
     (start, end)
 }
 
@@ -3804,7 +3806,7 @@ pub fn unit_range(t: &zenteru_term::term::Terminal, unit: u8, line: u64, col: us
     let r = t.line(line);
     match unit {
         1 => {
-            let (a, b) = r.map(|r| block_cols(r, col)).unwrap_or((col, col + 1));
+            let (a, b) = r.map(|r| block_cols(r, t.cols, col)).unwrap_or((col, col + 1));
             (Pos { line, col: a }, Pos { line, col: b })
         }
         2 => (Pos { line, col: 0 }, Pos { line, col: t.cols }),
@@ -3940,6 +3942,21 @@ mod selection_tests {
         t.feed("echo 한국어를 배웁니다".as_bytes());
         // Double-click on 배 then drag back onto 한국어: whole blocks.
         assert_eq!(select(&t, 1, 14, 6), "한국어를 배웁니다");
+    }
+
+    #[test]
+    fn double_click_past_the_end_of_a_line_selects_the_blank_run() {
+        let mut t = Terminal::new(20, 3);
+        t.feed("echo 한국어  x".as_bytes());
+        let cols = |unit, line, col| {
+            let (a, b) = unit_range(&t, unit, line, col);
+            (a.col, b.col)
+        };
+        assert_eq!((cols(1, 0, 6), cols(1, 0, 12), cols(1, 0, 13)), ((5, 11), (11, 13), (13, 14)));
+        // Nothing is stored there, and it still selects to the margin.
+        assert!(t.line(0).unwrap().cells.len() < 20);
+        assert_eq!((cols(1, 0, 14), cols(1, 0, 19), cols(1, 1, 7)), ((14, 20), (14, 20), (0, 20)));
+        assert_eq!((cols(0, 0, 19), cols(0, 0, 6), cols(2, 1, 3)), ((19, 20), (5, 7), (0, 20)));
     }
 
     #[test]

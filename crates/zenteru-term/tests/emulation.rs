@@ -10,8 +10,11 @@
 //! and answers lost to a reset), before the hot paths were rewritten for
 //! speed. A mismatch means what a program draws has changed.
 //!
-//! ZT_SEED=n prints a readable dump of one seed's final state (run it on
-//! two builds and diff); ZT_GOLDEN_PRINT=1 prints the table below.
+//! To find what changed, run two builds and diff: ZT_SEED=n prints a
+//! readable dump of one seed's final state (with ZT_TRACE set, of the lines
+//! at every resize on the way as well), and ZT_SEEDS=from..to prints one
+//! hash per seed for any range, beyond the 1000 of the table.
+//! ZT_GOLDEN_PRINT=1 prints the table.
 
 use zenteru_term::cell::{Cell, Color};
 use zenteru_term::term::{Event, Terminal};
@@ -303,7 +306,15 @@ fn run(seed: u64, cut: u64) -> String {
             events.extend(t.take_events());
             i = end;
         }
+        let trace = |t: &Terminal, what: &str| {
+            if std::env::var("ZT_TRACE").is_ok() {
+                let mut s = String::new();
+                lines_into(t, &mut s);
+                println!("@@ {what} byte {stop}\n{s}");
+            }
+        };
         if stop < data.len() {
+            trace(&t, "before the step at");
             match r.below(8) {
                 0..=2 => t.resize(r.pick(COLS), r.pick(ROWS)),
                 3 => t.resize(t.cols, r.pick(ROWS)),
@@ -311,6 +322,7 @@ fn run(seed: u64, cut: u64) -> String {
                 6 => t.scroll_to_bottom(),
                 _ => t.jump_to_prompt(if r.chance(50) { -1 } else { 1 }),
             }
+            trace(&t, "after the step at");
         }
     }
     dump(&mut t, &mut log, &mut events)
@@ -376,6 +388,13 @@ fn random_streams_end_in_the_state_they_did_at_v0_1_37() {
     if let Ok(seed) = std::env::var("ZT_SEED") {
         let seed: u64 = seed.parse().expect("ZT_SEED is a number");
         println!("{}", run(seed, seed + 1));
+        return;
+    }
+    if let Ok(range) = std::env::var("ZT_SEEDS") {
+        let (from, to) = range.split_once("..").expect("ZT_SEEDS=from..to");
+        for seed in from.parse::<u64>().unwrap()..to.parse::<u64>().unwrap() {
+            println!("{seed} {:016x}", fnv(&run(seed, seed + 1)));
+        }
         return;
     }
     if std::env::var("ZT_GOLDEN_PRINT").is_ok() {

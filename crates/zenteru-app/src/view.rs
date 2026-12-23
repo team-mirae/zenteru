@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSColor, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
     NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSResponder,
-    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
     NSWindowTabbingMode, NSWindowButton, NSWindowOrderingMode, NSWindowCollectionBehavior, NSAutoresizingMaskOptions,
 };
 use objc2_core_foundation::CGSize;
@@ -124,6 +124,12 @@ impl WinHandle {
 
     pub fn is_key(&self) -> bool {
         self.window.isKeyWindow()
+    }
+
+    /// Can any part of the window be seen? Not when it is minimised, on
+    /// another Space, covered by opaque windows, or its display sleeps.
+    pub fn is_visible(&self) -> bool {
+        self.window.occlusionState().contains(NSWindowOcclusionState::Visible)
     }
 
     /// Screen frame in points (x, y from bottom-left, w, h).

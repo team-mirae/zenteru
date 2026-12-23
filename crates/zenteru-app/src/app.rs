@@ -939,7 +939,9 @@ impl App {
         for id in ids {
             let needs = {
                 let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
-                w.dirty || w.tabs.iter().any(|t| t.session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire)))
+                // A window nobody can see is not drawn: it stays dirty, and
+                // the first tick after it shows again draws it.
+                (w.dirty || w.tabs.iter().any(|t| t.session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire)))) && w.handle.is_visible()
             };
             if needs {
                 crate::ui::draw(self, &id);

@@ -192,8 +192,7 @@ pub fn encode_edit(action: EditAction, line: &str, cursor: usize, alt_screen: bo
 /// the end of the line leave no trace on screen, so trailing ones are only
 /// seen up to the cursor; with the cursor inside the text they stay.
 pub fn trim_keys(line: &str, cursor: usize) -> Vec<u8> {
-    use zenteru_text::text::{byte_index, grapheme_count};
-    let g: Vec<&str> = (0..grapheme_count(line)).map(|i| &line[byte_index(line, i)..byte_index(line, i + 1)]).collect();
+    let g: Vec<&str> = zenteru_text::seg::graphemes(line);
     let space = |s: &&&str| s.chars().all(char::is_whitespace);
     let lead = g.iter().take_while(space).count();
     if lead == g.len() {

@@ -97,6 +97,14 @@ The VM's GPU is paravirtualised: trust the counts and the CPU times, not
 GPU timings. The display comes up at 1920×1080; `up --display 3840x2160`
 plus a mode switch inside the VM gives a 4K screen at 1x.
 
+`redraw_check.py` is the other half: it walks zenteru through typing, the
+palette, tabs, a background tab's title and bell, settings, zooming, a
+password prompt, a selection, hovering and a synchronized update, and
+prints a fingerprint of the window after each step. Run it once as is and
+once with `ZENTERU_HEARTBEAT=1` (the main loop then ticks all the time
+instead of only when something asks); equal output means no step was
+waiting for a tick nobody asked for. The file's header has the commands.
+
 ## How it works, and what to know
 
 - **Commands run through the Tart Guest Agent** (`tart exec`), which every

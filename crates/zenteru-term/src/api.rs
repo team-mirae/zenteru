@@ -107,7 +107,7 @@ pub fn claim_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
         Err(e) => e,
     };
     for _ in 0..8 {
-        let fresh = root.join(format!("{name}-{}", &random_cookie()[..12]));
+        let fresh = root.join(format!("{name}-{}", &random_cookie()?[..12]));
         match std::fs::DirBuilder::new().mode(0o700).create(&fresh) {
             Ok(()) => return Ok(fresh),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -370,14 +370,29 @@ fn same_user(s: &UnixStream) -> bool {
     unsafe { getpeereid(s.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == getuid() }
 }
 
-/// A random hex cookie from /dev/urandom.
-pub fn random_cookie() -> String {
-    use std::io::Read;
+/// A random cookie: 24 bytes from the kernel, as hex. An error when there
+/// is no randomness to be had: never a cookie someone could guess.
+pub fn random_cookie() -> io::Result<String> {
+    cookie_from(fill_random)
+}
+
+fn cookie_from(fill: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<String> {
     let mut b = [0u8; 24];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
+    fill(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// getentropy(2), else /dev/urandom.
+fn fill_random(b: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+    unsafe extern "C" {
+        fn getentropy(buf: *mut u8, len: usize) -> i32;
     }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    // SAFETY: `b` is valid for `b.len()` bytes (getentropy takes up to 256).
+    if b.len() <= 256 && unsafe { getentropy(b.as_mut_ptr(), b.len()) } == 0 {
+        return Ok(());
+    }
+    std::fs::File::open("/dev/urandom")?.read_exact(b)
 }
 
 #[cfg(test)]
@@ -467,6 +482,15 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert_eq!(claim_dir(&open, "zenteru-3").unwrap(), open.join("zenteru-3"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_randomness_means_no_cookie() {
+        let (a, b) = (random_cookie().unwrap(), random_cookie().unwrap());
+        assert!(a.len() == 48 && a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+        // The source failing must not leave the zeroed buffer as the cookie.
+        assert!(cookie_from(|_| Err(io::Error::other("no entropy"))).is_err());
     }
 
     #[test]

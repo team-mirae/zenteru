@@ -465,8 +465,7 @@ pub struct JobDone {
 }
 
 fn rand_u64() -> u64 {
-    let c = zenteru_term::api::random_cookie();
-    u64::from_str_radix(&c[..16], 16).unwrap_or(0x9e37_79b9_7f4a_7c15)
+    zenteru_term::api::random_cookie().ok().and_then(|c| u64::from_str_radix(&c[..16], 16).ok()).unwrap_or(0x9e37_79b9_7f4a_7c15)
 }
 
 impl App {
@@ -486,15 +485,16 @@ impl App {
         let _ = std::fs::create_dir_all(&transient_dir);
         set_private(&run_dir);
         set_private(&transient_dir);
-        let cookie = zenteru_term::api::random_cookie();
         let jobs = std::sync::mpsc::channel();
-        let api = match rt.as_deref().map(|rt| ApiServer::start(rt, cookie.clone(), zenteru_text::brand::VERSION)) {
-            Some(Ok(a)) => Some(a),
+        // Without randomness for the cookie there is no API at all.
+        let api = rt.as_deref().map(|rt| zenteru_term::api::random_cookie().and_then(|c| Ok((ApiServer::start(rt, c.clone(), zenteru_text::brand::VERSION)?, c))));
+        let (api, cookie) = match api {
+            Some(Ok((a, c))) => (Some(a), c),
             Some(Err(e)) => {
                 eprintln!("zenteru: plugin API unavailable: {e}");
-                None
+                (None, String::new())
             }
-            None => None,
+            None => (None, String::new()),
         };
         let saved = crate::settings::load();
         // Settings win over the environment; the environment over defaults.

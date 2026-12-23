@@ -247,6 +247,20 @@ class MonitorTests(ServerTestCase):
             u = await asyncio.wait_for(mon.async_get(), 2)
             self.assertEqual((u.session_id, u.active), ("s1", True))
 
+    async def test_unsubscribe_keeps_no_late_events(self) -> None:
+        # Events sent before the server hears of the unsubscribe reach a
+        # client that has already dropped the callback.
+        sid = next(iter(self.server.sessions))
+        for _ in range(20):
+            sub = await self.conn.async_subscribe("screen_update", lambda _d: None)
+            self.conn._subscriptions.pop(sub)
+            for _ in range(5):
+                await self.server.emit("screen_update", {"session_id": sid})
+            await self.settle()
+            self.assertEqual(len(self.conn._early_events.get(sub, [])), 5)
+            await self.conn.async_unsubscribe(sub)
+        self.assertEqual(self.conn._early_events, {})
+
     async def test_monitor_raises_when_closed(self) -> None:
         async with zenteru.LayoutChangeMonitor(self.conn) as mon:
             await self.server.disconnect_all()

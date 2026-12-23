@@ -296,6 +296,9 @@ class Connection:
             await self.async_call("notify.unsubscribe", {"subscription": subscription})
         except (ConnectionClosed, RPCError):
             pass
+        # Events that were already on their way arrived with no callback to
+        # take them and were kept as "early"; nothing will ever claim them.
+        self._early_events.pop(subscription, None)
 
     # ------------------------------------------------------------------
     # server-initiated calls

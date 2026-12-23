@@ -181,6 +181,39 @@ fn closed_tab_leaves() {
         "bench: closed_tab_leaves: program that ignores hangup: terminal freed after {}",
         freed_after.map_or("NOT WHILE IT RUNS (waited 3 s)".to_string(), |d| format!("{:.0} ms", d.as_secs_f64() * 1e3)),
     );
+    // 3. The same program under a full scrollback at full-screen width:
+    // what closing costs the thread that closes, and when the memory is
+    // given back.
+    let s = spawn(&d, "full", "trap '' HUP; sleep 4", 480, 118);
+    std::thread::sleep(Duration::from_millis(300));
+    {
+        let mut t = s.term.lock().unwrap();
+        let line = format!("{}\r\n", "x".repeat(60));
+        for _ in 0..(t.scrollback_limit + 118) {
+            t.feed(line.as_bytes());
+        }
+    }
+    let full = footprint();
+    let term = Arc::downgrade(&s.term);
+    let t = Instant::now();
+    drop(s);
+    let held = t.elapsed();
+    let mut freed_after = None;
+    while t.elapsed() < Duration::from_secs(3) {
+        if term.strong_count() == 0 {
+            freed_after = Some(t.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    println!(
+        "bench: closed_tab_leaves: full scrollback, program ignores hangup: closing held the caller {:.2} ms; terminal freed after {}; footprint {:.0} MB -> {:.0} MB",
+        held.as_secs_f64() * 1e3,
+        freed_after.map_or("NOT WHILE IT RUNS (waited 3 s)".to_string(), |d| format!("{:.0} ms", d.as_secs_f64() * 1e3)),
+        full as f64 / 1e6,
+        footprint() as f64 / 1e6,
+    );
     std::thread::sleep(Duration::from_millis(1500));
     let _ = std::fs::remove_dir_all(&d);
 }

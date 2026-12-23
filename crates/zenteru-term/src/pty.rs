@@ -47,6 +47,8 @@ unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     fn chdir(path: *const c_char) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn getdtablesize() -> c_int;
     fn _exit(code: c_int) -> !;
     fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: *mut c_void, size: c_int) -> c_int;
     fn proc_name(pid: c_int, buf: *mut c_void, size: u32) -> c_int;
@@ -98,6 +100,9 @@ impl Pty {
         env_p.push(std::ptr::null());
 
         let ws = Winsize { ws_row: o.rows, ws_col: o.cols, ws_xpixel: o.px.0, ws_ypixel: o.px.1 };
+        // How far the child closes descriptors: asked before the fork, where
+        // it is still safe to ask anything.
+        let fd_end = unsafe { getdtablesize() }.clamp(256, 1 << 16);
         let mut master: c_int = -1;
         // SAFETY: everything the child touches was allocated before fork;
         // the child only calls async-signal-safe functions.
@@ -107,6 +112,16 @@ impl Pty {
         }
         if pid == 0 {
             unsafe {
+                // The shell gets the tty (0, 1, 2) and nothing else. What is
+                // open here without close-on-exec would be open in it and in
+                // everything it runs: a descriptor a framework opened, or one
+                // another thread has only just got from accept() or forkpty()
+                // (another tab's pty, a plugin's API connection) and not yet
+                // marked. Guarded descriptors are not in the way: they are not
+                // copied by fork.
+                for fd in 3..fd_end {
+                    close(fd);
+                }
                 if let Some(c) = &cwd_c {
                     chdir(c.as_ptr());
                 }
@@ -249,6 +264,46 @@ mod tests {
         assert!(pty.process_cwd_ok());
         let mut w = pty.writer().unwrap();
         let _ = w.write_all(b"\n");
+    }
+
+    /// What `script` (bash) prints on a pty, up to and including `until`.
+    fn bash_prints(script: &str, until: &str) -> String {
+        let pty = Pty::spawn(&SpawnOptions {
+            program: "/bin/bash",
+            args: vec!["-c".into(), format!("{script}; sleep 0.2")],
+            login: false,
+            cwd: Some(Path::new("/tmp")),
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            px: (0, 0),
+        })
+        .unwrap();
+        let mut r = pty.reader().unwrap();
+        let mut buf = [0u8; 256];
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains(until) {
+            match r.read(&mut buf) {
+                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    #[test]
+    fn the_shell_inherits_no_descriptors_but_its_tty() {
+        unsafe extern "C" {
+            fn dup(fd: c_int) -> c_int;
+        }
+        let null = File::open("/dev/null").unwrap();
+        // dup() gives a descriptor without close-on-exec, as C libraries do.
+        let leaky = unsafe { File::from_raw_fd(dup(null.as_raw_fd())) };
+        let fd = leaky.as_raw_fd();
+        assert!(fd > 2);
+        let out = bash_prints(&format!("for fd in 0 1 2 {fd}; do [ -e /dev/fd/$fd ] && echo open=$fd; done; echo done"), "done");
+        assert!(out.contains("open=0") && out.contains("open=1") && out.contains("open=2"), "{out}");
+        assert!(!out.contains(&format!("open={fd}")), "descriptor {fd} of the app is open in the shell: {out}");
     }
 
     impl Pty {

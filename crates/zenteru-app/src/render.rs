@@ -8,6 +8,7 @@
 //!   colour emoji, drawn as is.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
@@ -150,6 +151,48 @@ struct GlyphEntry {
     color: bool,
 }
 
+/// What a glyph raster is of. `id` is a code point (nearly every cell is
+/// one) or, from `CLUSTER` up, the number given to a longer cluster in
+/// `Renderer::clusters`: three integers to hash for each cell of a frame,
+/// where a String was allocated and hashed before.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct GlyphKey {
+    id: u64,
+    cells: u32,
+    /// `Renderer::key` of the scale, and the style in the low two bits.
+    scale_style: u32,
+}
+
+/// Cluster ids start past the last code point.
+const CLUSTER: u64 = 0x11_0000;
+
+/// Hashes a `GlyphKey` by multiplying and rotating, as rustc does its
+/// own integer keys. SipHash, the default, is made for keys an attacker
+/// picks; over these it was a quarter of building a frame.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        // The table reads both ends of this; a product's low bits are its weakest.
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32);
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = self.0.wrapping_add(v).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+}
+
 /// Gradient span for glyph tinting: screen x range mapped to color → color2.
 #[derive(Clone, Copy, Debug)]
 pub struct Grad {
@@ -249,7 +292,15 @@ pub struct Renderer {
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
-    glyphs: HashMap<(String, Style, u32, u32), Option<GlyphEntry>>,
+    glyphs: HashMap<GlyphKey, Option<GlyphEntry>, BuildHasherDefault<KeyHasher>>,
+    /// Clusters of more than one code point (emoji sequences, combining
+    /// marks) by text, each with its glyph id.
+    clusters: HashMap<Box<str>, u64>,
+    /// The next cluster's id. Never reused: a raster may be filed under an
+    /// id after `clusters` was emptied.
+    next_cluster: u64,
+    /// A cell's cluster text is put together here, not in a new String.
+    scratch: String,
     /// Panel images scaled to a size: (image key, w px, h px).
     images: HashMap<(u64, u32, u32), Option<GlyphEntry>>,
     fonts: HashMap<u32, Fonts>,
@@ -296,7 +347,10 @@ impl Renderer {
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
-            glyphs: HashMap::new(),
+            glyphs: HashMap::default(),
+            clusters: HashMap::new(),
+            next_cluster: CLUSTER,
+            scratch: String::new(),
             images: HashMap::new(),
             fonts: HashMap::new(),
             ui: HashMap::new(),
@@ -343,6 +397,7 @@ impl Renderer {
     pub fn reset(&mut self) {
         self.fonts.clear();
         self.glyphs.clear();
+        self.clusters.clear();
         self.images.clear();
         self.ui.clear();
         self.shelf_x = 0;
@@ -350,11 +405,33 @@ impl Renderer {
         self.shelf_h = 0;
     }
 
+    fn glyph_key(id: u64, style: Style, cells: u32, scale: f64) -> GlyphKey {
+        GlyphKey { id, cells, scale_style: Self::key(scale) << 2 | style as u32 }
+    }
+
     fn glyph(&mut self, text: &str, style: Style, cells: u32, scale: f64) -> Option<GlyphEntry> {
-        let key = (text.to_string(), style, cells, Self::key(scale));
-        if let Some(g) = self.glyphs.get(&key) {
-            return *g;
+        let mut chars = text.chars();
+        let id = match (chars.next(), chars.next()) {
+            (Some(c), None) => c as u64,
+            _ => match self.clusters.get(text) {
+                Some(id) => *id,
+                None => {
+                    let id = self.next_cluster;
+                    self.next_cluster += 1;
+                    self.clusters.insert(text.into(), id);
+                    id
+                }
+            },
+        };
+        let key = Self::glyph_key(id, style, cells, scale);
+        match self.glyphs.get(&key) {
+            Some(g) => *g,
+            None => self.rasterize(key, text, style, cells, scale),
         }
+    }
+
+    /// Draw a glyph into the atlas and remember it under `key`.
+    fn rasterize(&mut self, key: GlyphKey, text: &str, style: Style, cells: u32, scale: f64) -> Option<GlyphEntry> {
         let raster = {
             let fonts = self.fonts(scale);
             fonts.rasterize(text, style, cells)
@@ -399,6 +476,7 @@ impl Renderer {
         }
         if self.shelf_y + h > self.atlas_size {
             self.glyphs.clear();
+            self.clusters.clear();
             self.images.clear();
             self.ui.clear();
             self.shelf_x = 0;
@@ -415,6 +493,38 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn push_glyph(&mut self, f: &mut Frame, text: &str, style: Style, cells: u32, x: f32, y: f32, color: Rgba, grad: Option<Grad>, scale: f64) {
         let Some(g) = self.glyph(text, style, cells, scale) else { return };
+        Self::glyph_inst(f, g, x, y, color, grad);
+    }
+
+    /// Queue the glyph of a terminal cell, given as the cell holds it (its
+    /// first code point, then the rest of its cluster if there is more),
+    /// so that a frame's cells need no String each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_cell(&mut self, f: &mut Frame, c: char, extra: Option<&str>, style: Style, cells: u32, x: f32, y: f32, color: Rgba, scale: f64) {
+        let g = match extra {
+            None => {
+                let key = Self::glyph_key(c as u64, style, cells, scale);
+                match self.glyphs.get(&key) {
+                    Some(g) => *g,
+                    None => self.rasterize(key, c.encode_utf8(&mut [0; 4]), style, cells, scale),
+                }
+            }
+            Some(rest) => {
+                let mut text = std::mem::take(&mut self.scratch);
+                text.clear();
+                text.push(c);
+                text.push_str(rest);
+                let g = self.glyph(&text, style, cells, scale);
+                self.scratch = text;
+                g
+            }
+        };
+        if let Some(g) = g {
+            Self::glyph_inst(f, g, x, y, color, None);
+        }
+    }
+
+    fn glyph_inst(f: &mut Frame, g: GlyphEntry, x: f32, y: f32, color: Rgba, grad: Option<Grad>) {
         let (color2, extra) = match grad {
             Some(gr) => (gr.to, [gr.x0, gr.x1, 0.0, 0.0]),
             None => (color, [0.0; 4]),
@@ -609,3 +719,46 @@ mod unicode_segmentation_shim {
 }
 
 pub fn _unused(_: &dyn CAMetalDrawable) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasher, BuildHasherDefault};
+
+    /// The glyph cache's hasher has to spread keys that differ in any one
+    /// field over the table: its low bits pick the bucket, its top seven
+    /// tell entries in a bucket apart.
+    #[test]
+    fn glyph_keys_spread() {
+        let build = BuildHasherDefault::<KeyHasher>::default();
+        let mut keys = Vec::new();
+        for style in [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic] {
+            for scale in [1.0, 2.0] {
+                for c in (0x20u32..0x7f).chain(0xac00..0xac00 + 2000).chain(0x4e00..0x4e00 + 2000) {
+                    keys.push(Renderer::glyph_key(c as u64, style, if c < 0x7f { 1 } else { 2 }, scale));
+                }
+                for n in 0..200 {
+                    keys.push(Renderer::glyph_key(CLUSTER + n, style, 2, scale));
+                }
+            }
+        }
+        let hashes: Vec<u64> = keys.iter().map(|k| build.hash_one(k)).collect();
+        let mut sorted = hashes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len(), "two keys hash alike");
+        // As many buckets as a table this full would have: none crowded.
+        let buckets = (keys.len() * 2).next_power_of_two();
+        let mut fill = vec![0u32; buckets];
+        for h in &hashes {
+            fill[(*h as usize) & (buckets - 1)] += 1;
+        }
+        assert!(*fill.iter().max().unwrap() <= 8, "a bucket holds {} keys", fill.iter().max().unwrap());
+        let mut tags = [0u32; 128];
+        for h in &hashes {
+            tags[(*h >> 57) as usize] += 1;
+        }
+        let even = keys.len() as u32 / 128;
+        assert!(tags.iter().all(|&n| n > even / 2 && n < even * 2), "top bits are uneven: {tags:?}");
+    }
+}

@@ -240,7 +240,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
             }
             if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
                 let style = Style::from(bold, cell.flags & flags::ITALIC != 0);
-                renderer.push_glyph(f, &cell.text(), style, span as u32, px, py, c(fg), None, scale);
+                renderer.push_cell(f, cell.c, cell.extra.as_deref(), style, span as u32, px, py, c(fg), scale);
             }
             if cell.flags & flags::ANY_UNDERLINE != 0 || cell.link != 0 {
                 let ul = match cell.ul {

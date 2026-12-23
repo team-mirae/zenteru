@@ -94,6 +94,35 @@ pub fn notify(title: &str, body: &str) {
     let _ = Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn();
 }
 
+/// The macOS version, as `sw_vers -productVersion` prints it ("15.2").
+pub fn os_version() -> Option<String> {
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *const c_void, newlen: usize) -> i32;
+    }
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    let r = unsafe { sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0) };
+    if r != 0 {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&buf[..len.min(buf.len())]).trim_end_matches('\0').trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// This Mac's host name, as `hostname` prints it (`mini.local`).
+pub fn hostname() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 /// Where `plugins/`, `python/` and `shell/` live: the app bundle's
 /// Resources, or the source tree when run with `cargo run` (VS Code,
 /// RustRover, …). `ZENTERU_RESOURCES` overrides.
@@ -167,4 +196,20 @@ pub fn app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let bundle = exe.parent()?.parent()?.parent()?;
     (bundle.extension().is_some_and(|e| e == "app")).then(|| bundle.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn printed(program: &str, args: &[&str]) -> String {
+        let out = Command::new(program).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn version_and_host_name_match_the_commands() {
+        assert_eq!(os_version().unwrap(), printed("/usr/bin/sw_vers", &["-productVersion"]));
+        assert_eq!(hostname().unwrap(), printed("/bin/hostname", &[]));
+    }
 }

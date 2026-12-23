@@ -3267,7 +3267,7 @@ impl App {
                         drop(t);
                         return ok(Json::obj().with("value", sess.s.cwd()));
                     }
-                    "session.hostname" => std::env::var("HOST").ok().or_else(hostname).into(),
+                    "session.hostname" => std::env::var("HOST").ok().or_else(platform::hostname).into(),
                     "session.username" => std::env::var("USER").ok().into(),
                     "session.lastCommand" => sess.s.history.last().cloned().into(),
                     "session.jobName" => {
@@ -3738,10 +3738,6 @@ fn phase_name(p: PromptPhase) -> &'static str {
         PromptPhase::Running => "running",
         PromptPhase::Finished => "finished",
     }
-}
-
-fn hostname() -> Option<String> {
-    std::process::Command::new("/bin/hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn set_private(p: &std::path::Path) {

@@ -38,15 +38,19 @@ fn bench_startup_pieces() {
         std::hint::black_box(crate::platform::find_python());
     });
     println!("bench: startup: platform::find_python (start_plugins waits for it): first {first:.1} ms, best {best:.1} ms");
+    let (first, best) = time_ms(8, || {
+        std::hint::black_box((crate::platform::os_version(), crate::platform::hostname()));
+    });
+    println!("bench: startup: the same two facts from sysctl and gethostname: first {first:.3} ms, best {best:.3} ms");
     let info = crate::splash::cli_info();
     let (first, best) = time_ms(8, || {
         std::hint::black_box(crate::splash::render(&info));
     });
-    println!("bench: startup: splash::render (new_tab feeds it to the first tab): first {first:.1} ms, best {best:.1} ms");
+    println!("bench: startup: splash::render (new_tab feeds it to the first tab): first {first:.2} ms, best {best:.2} ms");
     let (first, best) = time_ms(8, || {
         std::hint::black_box(crate::splash::art());
     });
-    println!("bench: startup: splash::art alone: first {first:.1} ms, best {best:.1} ms");
+    println!("bench: startup: splash::art alone: first {first:.2} ms, best {best:.2} ms");
     let t = Instant::now();
     let mut r = crate::render::Renderer::new(13.0);
     let renderer = t.elapsed().as_secs_f64() * 1e3;

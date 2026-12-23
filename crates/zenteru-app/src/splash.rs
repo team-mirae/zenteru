@@ -89,12 +89,6 @@ pub struct Info {
     pub plugins: Vec<String>,
 }
 
-fn cmd(program: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(program).args(args).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
 /// The full splash as terminal output (CRLF line ends, colours reset).
 pub fn render(info: &Info) -> String {
     let art = art();
@@ -113,11 +107,14 @@ pub fn render(info: &Info) -> String {
     right.push(format!("{muted}version {}\x1b[0m", info.version));
     right.push(format!("{muted}젠테루 · ゼンテール\x1b[0m"));
     right.push(format!("{}{}\x1b[0m", fg(pal::MUTED), "─".repeat(24)));
-    let os = cmd("/usr/bin/sw_vers", &["-productVersion"]).map(|v| format!("macos {v} ({})", std::env::consts::ARCH));
+    // Asked of the system itself: this runs on the main thread before the
+    // first window shows, no place to start sw_vers and hostname and wait.
+    let os = crate::platform::os_version().map(|v| format!("macos {v} ({})", std::env::consts::ARCH));
     if let Some(os) = os {
         right.push(format!("{}{os}", label("os")));
     }
-    if let Some(host) = cmd("/bin/hostname", &["-s"]) {
+    // The short name, as `hostname -s` gives it.
+    if let Some(host) = crate::platform::hostname().and_then(|h| h.split('.').next().filter(|s| !s.is_empty()).map(String::from)) {
         right.push(format!("{}{host}", label("host")));
     }
     if let Some(sh) = &info.shell {

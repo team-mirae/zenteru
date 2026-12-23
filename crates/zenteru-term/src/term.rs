@@ -226,6 +226,12 @@ const MAX_LINKS: usize = u16::MAX as usize - 1;
 /// Longest hyperlink target taken (bytes); what browsers accept.
 const MAX_LINK_LEN: usize = 2083;
 
+/// Events held for the app between two reads of the queue.
+const MAX_EVENTS: usize = 1024;
+
+/// Longest working directory (bytes) taken from OSC 7 or CurrentDir.
+const MAX_CWD: usize = 4096;
+
 /// User variables (OSC 1337 SetUserVar) held per session, and the longest
 /// name and value (bytes) taken.
 const MAX_USER_VARS: usize = 256;
@@ -1062,6 +1068,25 @@ impl Terminal {
         self.responses.extend_from_slice(s.as_bytes());
     }
 
+    /// Queue an event for the app. The queue is read once a tick, or not
+    /// for a while (a modal dialog, a window being dragged), and output
+    /// can raise events as fast as it arrives: it holds a bounded number,
+    /// and one each of the kinds of which only the latest counts.
+    fn event(&mut self, e: Event) {
+        match &e {
+            Event::Bell if matches!(self.events.last(), Some(Event::Bell)) => return,
+            Event::Title(_) => self.events.retain(|x| !matches!(x, Event::Title(_))),
+            Event::Cwd(_) => self.events.retain(|x| !matches!(x, Event::Cwd(_))),
+            Event::Clipboard(_) => self.events.retain(|x| !matches!(x, Event::Clipboard(_))),
+            // The first answers whoever waits for it; a later one has nobody.
+            Event::Completions(_) if self.events.iter().any(|x| matches!(x, Event::Completions(_))) => return,
+            _ => {}
+        }
+        if self.events.len() < MAX_EVENTS {
+            self.events.push(e);
+        }
+    }
+
     fn set_mode(&mut self, private: bool, mode: u16, on: bool) {
         if !private {
             match mode {
@@ -1228,8 +1253,8 @@ impl Terminal {
         let (num, rest) = s.split_once(';').unwrap_or((&s, ""));
         match num {
             "0" | "2" => {
-                self.title = rest.chars().take(256).collect();
-                self.events.push(Event::Title(self.title.clone()));
+                self.title = plain_text(rest, 256);
+                self.event(Event::Title(self.title.clone()));
             }
             "1" => {}
             "4" => {
@@ -1257,10 +1282,10 @@ impl Terminal {
                     Some(r) => r.find('/').map_or((r, ""), |i| (&r[..i], &r[i..])),
                     None => ("", rest),
                 };
-                if is_local_host(host) {
+                if is_local_host(host) && path.len() <= MAX_CWD {
                     let path = percent_decode(path);
                     self.prompt.cwd = Some(path.clone());
-                    self.events.push(Event::Cwd(path));
+                    self.event(Event::Cwd(path));
                 }
             }
             "8" => {
@@ -1268,13 +1293,13 @@ impl Terminal {
                 let uri = rest.split_once(';').map_or("", |(_, u)| u);
                 self.cursor.attrs.link = if uri.is_empty() { 0 } else { self.link_id(uri) };
             }
-            "9" => self.events.push(Event::Notify(String::new(), plain_text(rest, MAX_NOTIFY_BODY))),
+            "9" => self.event(Event::Notify(String::new(), plain_text(rest, MAX_NOTIFY_BODY))),
             "777" => {
                 let mut it = rest.splitn(3, ';');
                 if it.next() == Some("notify") {
                     let t = plain_text(it.next().unwrap_or(""), MAX_NOTIFY_TITLE);
                     let b = plain_text(it.next().unwrap_or(""), MAX_NOTIFY_BODY);
-                    self.events.push(Event::Notify(t, b));
+                    self.event(Event::Notify(t, b));
                 }
             }
             "10" | "11" | "12" => {
@@ -1312,7 +1337,7 @@ impl Terminal {
                 if let Some((_, b64)) = rest.split_once(';') {
                     if b64 != "?" {
                         if let Some(bytes) = base64::decode(b64) {
-                            self.events.push(Event::Clipboard(String::from_utf8_lossy(&bytes).into_owned()));
+                            self.event(Event::Clipboard(String::from_utf8_lossy(&bytes).into_owned()));
                         }
                     }
                 }
@@ -1341,18 +1366,18 @@ impl Terminal {
                                 self.user_vars.remove(i);
                             }
                             self.user_vars.push((name.to_string(), value.clone()));
-                            self.events.push(Event::UserVar(name.to_string(), value));
+                            self.event(Event::UserVar(name.to_string(), value));
                         }
                     }
                 } else if let Some(h) = rest.strip_prefix("RemoteHost=") {
                     // iTerm2's integration: user@host, sent with CurrentDir.
                     self.remote_host = !is_local_host(h.rsplit('@').next().unwrap_or(""));
-                } else if let Some(p) = rest.strip_prefix("CurrentDir=").filter(|_| !self.remote_host) {
+                } else if let Some(p) = rest.strip_prefix("CurrentDir=").filter(|p| !self.remote_host && p.len() <= MAX_CWD) {
                     self.prompt.cwd = Some(p.to_string());
-                    self.events.push(Event::Cwd(p.to_string()));
+                    self.event(Event::Cwd(p.to_string()));
                 } else if let Some(b64) = rest.strip_prefix("ZenteruCompletions=") {
                     if let Some(bytes) = base64::decode(b64) {
-                        self.events.push(Event::Completions(String::from_utf8_lossy(&bytes).into_owned()));
+                        self.event(Event::Completions(String::from_utf8_lossy(&bytes).into_owned()));
                     }
                 }
             }
@@ -1383,7 +1408,7 @@ impl Terminal {
             "B" => {
                 self.prompt.phase = PromptPhase::Editing;
                 self.prompt.input_start = Some(self.cursor_abs());
-                self.events.push(Event::Prompt(PromptPhase::Editing));
+                self.event(Event::Prompt(PromptPhase::Editing));
             }
             "C" => {
                 self.prompt.exit_status = None;
@@ -1401,12 +1426,12 @@ impl Terminal {
                     }
                 }
                 self.prompt.phase = PromptPhase::Running;
-                self.events.push(Event::Prompt(PromptPhase::Running));
+                self.event(Event::Prompt(PromptPhase::Running));
             }
             "D" => {
                 self.prompt.exit_status = parts.next().and_then(|s| s.parse().ok());
                 self.prompt.phase = PromptPhase::Finished;
-                self.events.push(Event::Prompt(PromptPhase::Finished));
+                self.event(Event::Prompt(PromptPhase::Finished));
             }
             _ => {}
         }
@@ -1438,7 +1463,7 @@ impl Perform for Terminal {
 
     fn execute(&mut self, b: u8) {
         match b {
-            0x07 => self.events.push(Event::Bell),
+            0x07 => self.event(Event::Bell),
             0x08 => {
                 if self.cursor.pending_wrap {
                     self.cursor.pending_wrap = false;
@@ -1630,7 +1655,7 @@ impl Perform for Terminal {
                 23 => {
                     if let Some(t) = self.title_stack.pop() {
                         self.title = t.clone();
-                        self.events.push(Event::Title(t));
+                        self.event(Event::Title(t));
                     }
                 }
                 _ => {}
@@ -2494,6 +2519,32 @@ mod tests {
         t.feed(format!("\x1b]1337;SetUserVar=big={}\x07", crate::base64::encode(&vec![b'x'; 20_000])).as_bytes());
         t.feed(b"\x1b]1337;SetUserVar=a\rb=YQ==\x07");
         assert!(t.user_vars.is_empty() && t.take_events().is_empty());
+    }
+
+    #[test]
+    fn the_event_queue_is_bounded() {
+        // The app reads the queue once a tick, or not for a while (a modal
+        // dialog is up): a flood must not grow it without end.
+        let mut t = Terminal::new(10, 1);
+        let mut flood = Vec::new();
+        for i in 0..20_000 {
+            flood.extend(format!("\x07\x1b]2;t{i}\x07\x1b]133;B\x07\x1b]52;c;YQ==\x07\x1b]9;n\x07").bytes());
+        }
+        t.feed(&flood);
+        let ev = t.take_events();
+        assert!(ev.len() <= MAX_EVENTS, "{} events queued", ev.len());
+        // Where only the latest matters, the latest is there, once.
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Title(_))).count(), 1);
+        assert!(ev.contains(&Event::Title("t19999".into())));
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Clipboard(_))).count(), 1);
+        // A run of bells is one bell.
+        t.feed(&[7u8; 10_000]);
+        assert_eq!(t.take_events(), [Event::Bell]);
+        // A title is plain text, and a working directory has a path's length.
+        t.feed(b"\x1b]2;a\tb\rc\x1b\\");
+        assert_eq!(t.take_events(), [Event::Title("abc".into())]);
+        t.feed(format!("\x1b]7;file:///{}\x07", "d/".repeat(5000)).as_bytes());
+        assert!(t.prompt.cwd.is_none() && t.take_events().is_empty());
     }
 
     #[test]

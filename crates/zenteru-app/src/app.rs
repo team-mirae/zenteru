@@ -1612,6 +1612,7 @@ impl App {
         match n.action {
             Some(crate::notices::NoticeAction::RetryMusic(line)) => self.music(wid, "music", &line),
             Some(crate::notices::NoticeAction::OpenSettings) => self.open_settings(wid),
+            Some(crate::notices::NoticeAction::Open(what)) => self.open_externally(wid, what.clone(), what, false),
             None => {}
         }
     }
@@ -2519,6 +2520,10 @@ impl App {
             Target::File(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), false),
             Target::Reveal(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), true),
             Target::Unnamed(p) => self.notice(wid, &format!("not opened: this link leads to {}, which its text doesn't name", p.display()), true, None),
+            Target::Mislabeled { says, leads } => {
+                let text = format!("this link's text says {says}, but it leads to {leads}");
+                self.notice(wid, &text, true, Some(crate::notices::NoticeAction::Open(leads)));
+            }
             Target::Dir(p) => {
                 self.new_tab(wid, None, Some(&p.to_string_lossy()), None);
             }

@@ -4,7 +4,8 @@
 //! something else when opened (a .terminal, .inetloc, .webloc, .jar, an
 //! alias) is shown in Finder instead; and an OSC 8 link only runs a
 //! script, launches an application or opens a folder when its text names
-//! that file, as a path on screen does.
+//! that file, as a path on screen does. A link whose text is a web address
+//! on another host than the one it leads to is asked about first.
 //!
 //! What's under the pointer: an OSC 8 hyperlink if the cell has one, else
 //! the word there (soft-wrapped rows joined), with surrounding quotes and
@@ -30,6 +31,9 @@ pub enum Target {
     /// An OSC 8 link to something that would run, under text that does
     /// not name it: refused.
     Unnamed(PathBuf),
+    /// An OSC 8 link whose text is a web address on one host (`says`)
+    /// while it leads to another, or to a file (`leads`): asked about.
+    Mislabeled { says: String, leads: String },
 }
 
 /// The target under absolute line `abs`, column `col`.
@@ -46,12 +50,50 @@ pub fn target_at(t: &Terminal, abs: u64, col: usize, cwd: Option<&Path>) -> Opti
             Target::File(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) => Some(p),
             _ => None,
         };
-        if let Some(p) = runs.filter(|p| !names(&label_at(t, abs, col).unwrap_or_default(), p, cwd)) {
+        let label = label_at(t, abs, col).unwrap_or_default();
+        if let Some(p) = runs.filter(|p| !names(&label, p, cwd)) {
             return Some(Target::Unnamed(p.clone()));
+        }
+        // Text that is itself a web address says where the link goes:
+        // one that goes to another host, or to a file, is the oldest
+        // trick there is. The user is told both and asked.
+        if let Some(says) = web_host(&label) {
+            let leads = match &target {
+                Target::Url(u) if host_of(u).as_deref() == Some(says.as_str()) => None,
+                Target::Url(u) => Some(u.clone()),
+                Target::File(p) => Some(p.to_string_lossy().into_owned()),
+                _ => None,
+            };
+            if let Some(leads) = leads {
+                return Some(Target::Mislabeled { says, leads });
+            }
         }
         return Some(target);
     }
     classify(&word_at(t, abs, col)?, cwd)
+}
+
+/// The host of a URL, lower-case, without user, port or a leading www.
+fn host_of(url: &str) -> Option<String> {
+    let rest = &url[url.find("://")? + 3..];
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = if host.starts_with('[') { host.split_inclusive(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    let host = host.trim_end_matches('.').to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The host a link's text names, when the text is a web address.
+fn web_host(label: &str) -> Option<String> {
+    let word = trim_word(label.trim());
+    if has_scheme(&word) {
+        host_of(&word)
+    } else if word.starts_with("www.") && word[4..].contains('.') {
+        host_of(&format!("https://{word}"))
+    } else {
+        None
+    }
 }
 
 /// Does a link's text name `path`: its file name, the end of its path,
@@ -472,6 +514,30 @@ mod tests {
         assert_eq!(at(&t), Some(Target::Script(d.join("run.sh"))));
         // A document or a web page behind any text is the usual thing.
         assert_eq!(at(&link("doc.txt", "the notes")), Some(Target::File(d.join("doc.txt"))));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_link_whose_text_is_another_address_is_asked_about() {
+        let link = |uri: &str, text: &str| term(&format!("\x1b]8;;{uri}\x07{text}\x1b]8;;\x07 after"), 120);
+        let at = |t: &Terminal| target_at(t, 0, 2, None);
+        let mislabeled = |says: &str, leads: &str| Some(Target::Mislabeled { says: says.into(), leads: leads.into() });
+        // The text is a web address, and the link goes to another host.
+        assert_eq!(at(&link("https://evil.example/login", "https://github.com/login")), mislabeled("github.com", "https://evil.example/login"));
+        assert_eq!(at(&link("https://github.com.evil.example/", "www.github.com")), mislabeled("github.com", "https://github.com.evil.example/"));
+        // A user name that looks like the host, a port, a backslash: still the other host.
+        assert_eq!(at(&link("https://github.com@evil.example/", "https://github.com/")), mislabeled("github.com", "https://github.com@evil.example/"));
+        assert_eq!(at(&link("https://evil.example:443\\@github.com/", "https://github.com/")), mislabeled("github.com", "https://evil.example:443\\@github.com/"));
+        // The same host, with or without www, in any case, at any path: opened.
+        assert_eq!(at(&link("https://www.GitHub.com:443/a/b?c#d", "https://github.com/a")), Some(Target::Url("https://www.GitHub.com:443/a/b?c#d".into())));
+        // Text that is no address is the web's usual way.
+        assert_eq!(at(&link("https://example.com/docs", "the docs")), Some(Target::Url("https://example.com/docs".into())));
+        assert_eq!(at(&link("https://gcc.gnu.org/onlinedocs/x", "-Wformat")), Some(Target::Url("https://gcc.gnu.org/onlinedocs/x".into())));
+        // A file behind a web address.
+        let d = scratch("mislabeled");
+        std::fs::write(d.join("page.html"), "x").unwrap();
+        let t = link(&format!("file://{}/page.html", d.display()), "https://example.com/page");
+        assert_eq!(at(&t), mislabeled("example.com", &d.join("page.html").to_string_lossy()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

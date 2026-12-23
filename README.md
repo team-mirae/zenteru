@@ -63,8 +63,10 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   Finder alias) is shown in Finder instead. An OSC 8 link runs a script,
   launches an app or opens a folder only when its text is that file's
   name or path, as with `ls --hyperlink`; under other text a notice says
-  where it leads and nothing is opened. It works while a program tracks
-  the mouse, too.
+  where it leads and nothing is opened. A link whose text is a web
+  address on another host than the one it leads to gets a notice with
+  both and an `open anyway` button. It works while a program tracks the
+  mouse, too.
 - **Tabs, Chrome-style.**
   - A single session still shows a tab.
   - Drag a tab to reorder it, drag it out to make a new window, or drop it

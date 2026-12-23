@@ -210,6 +210,8 @@ pub struct Terminal {
     pub screen_floor: Option<u64>,
     /// ED 3 erased the scrollback and nothing has been printed since.
     scrollback_just_erased: bool,
+    /// OSC 1337 RemoteHost named another machine: its CurrentDir is not ours.
+    remote_host: bool,
 }
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
@@ -273,6 +275,7 @@ impl Terminal {
             generation: 0,
             screen_floor: None,
             scrollback_just_erased: false,
+            remote_host: false,
         }
     }
 
@@ -1236,11 +1239,19 @@ impl Terminal {
                 }
             }
             "7" => {
-                // file://host/path, percent-encoded.
-                let path = rest.strip_prefix("file://").map(|r| r.find('/').map_or("", |i| &r[i..])).unwrap_or(rest);
-                let path = percent_decode(path);
-                self.prompt.cwd = Some(path.clone());
-                self.events.push(Event::Cwd(path));
+                // file://host/path, percent-encoded. A folder on another
+                // host (the remote shell's, over ssh) is not this
+                // session's: new tabs would start in the local folder of
+                // that name, and paths on screen be looked up there.
+                let (host, path) = match rest.strip_prefix("file://") {
+                    Some(r) => r.find('/').map_or((r, ""), |i| (&r[..i], &r[i..])),
+                    None => ("", rest),
+                };
+                if is_local_host(host) {
+                    let path = percent_decode(path);
+                    self.prompt.cwd = Some(path.clone());
+                    self.events.push(Event::Cwd(path));
+                }
             }
             "8" => {
                 // OSC 8 ; params ; uri
@@ -1315,7 +1326,10 @@ impl Terminal {
                         self.user_vars.push((name.to_string(), value.clone()));
                         self.events.push(Event::UserVar(name.to_string(), value));
                     }
-                } else if let Some(p) = rest.strip_prefix("CurrentDir=") {
+                } else if let Some(h) = rest.strip_prefix("RemoteHost=") {
+                    // iTerm2's integration: user@host, sent with CurrentDir.
+                    self.remote_host = !is_local_host(h.rsplit('@').next().unwrap_or(""));
+                } else if let Some(p) = rest.strip_prefix("CurrentDir=").filter(|_| !self.remote_host) {
                     self.prompt.cwd = Some(p.to_string());
                     self.events.push(Event::Cwd(p.to_string()));
                 } else if let Some(b64) = rest.strip_prefix("ZenteruCompletions=") {
@@ -1755,6 +1769,12 @@ fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
         Some((v * 255 / max) as u8)
     });
     Some((it.next()??, it.next()??, it.next()??))
+}
+
+/// Is `host` (of an OSC 7 URL, or RemoteHost) this machine? No host and
+/// localhost are; otherwise it has to be the name shells here report.
+fn is_local_host(host: &str) -> bool {
+    host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case(&crate::pty::hostname())
 }
 
 /// Text from an escape sequence that is shown outside the grid: at most
@@ -2410,6 +2430,30 @@ mod tests {
         assert_eq!(t.link(t.screen()[0].cells[0].link), Some("https://evil.example/"));
         // Collected once, when it was full: the unused targets went.
         assert!(t.links.len() < 5000, "{} targets held", t.links.len());
+    }
+
+    #[test]
+    fn a_working_directory_on_another_host_is_not_ours() {
+        let me = crate::pty::hostname();
+        let mut t = term(20, 2, &format!("\x1b]7;file://{me}/Users/me/src\x07"));
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/Users/me/src"));
+        t.take_events();
+        // Over ssh the remote shell reports its own folder. It was taken
+        // as this session's: new tabs started in the local folder of that
+        // name and paths on screen were looked up there.
+        t.feed(b"\x1b]7;file://build.example.net/tmp/work\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/Users/me/src"));
+        assert!(t.take_events().is_empty());
+        // No host, and localhost, are this machine.
+        t.feed(b"\x1b]7;file:///tmp/a\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/a"));
+        t.feed(b"\x1b]7;file://LocalHost/tmp/b\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/b"));
+        // iTerm2's pair: CurrentDir counts only when RemoteHost is us.
+        t.feed(b"\x1b]1337;RemoteHost=me@build.example.net\x07\x1b]1337;CurrentDir=/srv\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/b"));
+        t.feed(format!("\x1b]1337;RemoteHost=me@{me}\x07\x1b]1337;CurrentDir=/srv\x07").as_bytes());
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/srv"));
     }
 
     #[test]

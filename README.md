@@ -235,7 +235,9 @@ the Python used for plugins.
 
 Shell integration loads automatically for zsh and bash. It is in
 [shell/](shell/) and adds OSC 133/633/7 marks, the setenvvar hooks and
-completion capture.
+completion capture. A working directory reported for another host (OSC 7
+from a shell at the far end of ssh) is ignored: new tabs and paths on
+screen go by this machine's folders.
 
 ## Layout
 

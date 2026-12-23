@@ -348,3 +348,37 @@ fn request_round_trip_at_120hz() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// An image dropped or pasted onto a session goes to the drop handlers
+/// inline, as base64: what the main thread does to send an 8 MB one
+/// (platform::pasteboard_items, app.rs try_drop, ApiServer::call).
+#[test]
+#[ignore]
+fn image_drop_cost() {
+    let image: Vec<u8> = (0..8_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let time = |f: &mut dyn FnMut()| min_of(5, || {
+        let t = Instant::now();
+        f();
+        t.elapsed()
+    })
+    .as_secs_f64() * 1e3;
+    let mut b64 = String::new();
+    let encode = time(&mut || b64 = zenteru_term::base64::encode(&image));
+    let items = Json::Arr(vec![Json::obj().with("kind", "data").with("uti", "public.png").with("name", "clipboard.png").with("base64", b64.as_str())]);
+    let clone = time(&mut || {
+        std::hint::black_box(items.clone());
+    });
+    let msg = Json::obj().with("id", "srv1").with("method", "rpc.invoke").with("params", Json::obj().with("handler", "fileholder.drop").with("args", Json::obj().with("items", items.clone())));
+    let mut text = String::new();
+    let serialise = time(&mut || text = msg.to_string());
+    let parse = time(&mut || {
+        std::hint::black_box(Json::parse(&text).unwrap());
+    });
+    let mut back = Vec::new();
+    let decode = time(&mut || back = zenteru_term::base64::decode(&b64).unwrap());
+    assert_eq!(back.len(), image.len());
+    println!(
+        "bench: image_drop_cost: 8 MB image: base64 encode {encode:.1} ms, clone of the items {clone:.1} ms, serialise {serialise:.1} ms ({:.1} ms on the main thread per handler asked); parse {parse:.1} ms, base64 decode {decode:.1} ms",
+        encode + clone + serialise
+    );
+}

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::input::shell_quote;
 use crate::pty::{self, Pty, SpawnOptions};
@@ -63,6 +64,52 @@ pub fn contained(t: &mut Terminal, f: impl FnOnce(&mut Terminal)) {
             t.recover();
         }
     }
+}
+
+/// Output is fed in pieces of this size, so the time below can be checked.
+const FEED_PIECE: usize = 256;
+
+/// The longest the reader keeps the terminal's lock while more output
+/// waits: half a frame. A read of ordinary output is parsed well inside it.
+const HOLD_BUDGET: Duration = Duration::from_millis(4);
+
+/// What the reader waits after letting go of the lock with output left.
+const BREATHER: Duration = Duration::from_micros(300);
+
+/// Feed one read's worth of output to the terminal; `reply` gets what
+/// it answers. Returns how often the lock was taken.
+///
+/// Ordinary output goes in under one lock, as a whole: a program's screen
+/// update is not drawn half way. But some sequences cost a screenful of
+/// work for a few bytes (a reset, an erase, a repeat), and a read full of
+/// them took the lock for a second at a time, read after read. The main
+/// thread takes this lock every frame for every tab, so the whole app
+/// stood still for as long as such output came. When the lock has been
+/// held for `HOLD_BUDGET` with output left, it is let go, and the reader
+/// waits a moment before taking it again: the lock is not a fair one, and
+/// without the wait the reader would win it back every time.
+fn feed_fairly(term: &Mutex<Terminal>, bytes: &[u8], mut reply: impl FnMut(Vec<u8>)) -> usize {
+    let mut rest = bytes;
+    let mut holds = 0;
+    while !rest.is_empty() {
+        let mut t = term.lock().unwrap();
+        let held = Instant::now();
+        holds += 1;
+        while !rest.is_empty() && held.elapsed() < HOLD_BUDGET {
+            let (piece, tail) = rest.split_at(rest.len().min(FEED_PIECE));
+            contained(&mut t, |t| t.feed(piece));
+            rest = tail;
+        }
+        let resp = t.take_responses();
+        drop(t);
+        if !resp.is_empty() {
+            reply(resp);
+        }
+        if !rest.is_empty() {
+            std::thread::sleep(BREATHER);
+        }
+    }
+    holds
 }
 
 pub struct Session {
@@ -169,14 +216,11 @@ impl Session {
                 match r.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let resp = {
-                            let mut t = term2.lock().unwrap();
-                            contained(&mut t, |t| t.feed(&buf[..n]));
-                            t.take_responses()
-                        };
-                        if !resp.is_empty() && reserve_reply(&backlog, resp.len()) {
-                            let _ = tx2.send((resp, true));
-                        }
+                        feed_fairly(&term2, &buf[..n], |resp| {
+                            if reserve_reply(&backlog, resp.len()) {
+                                let _ = tx2.send((resp, true));
+                            }
+                        });
                         dirty2.store(true, Ordering::Release);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -370,6 +414,35 @@ mod tests {
         assert!(text.contains("before") && text.contains("a bug in the terminal was hit here"), "{text}");
         contained(&mut t, |t| t.feed(b"\x1b[2J\x1b[Hafter"));
         assert_eq!(t.screen()[0].text(), "after");
+    }
+
+    #[test]
+    fn a_read_of_expensive_output_does_not_keep_the_lock() {
+        // 24 KiB of resets: each rebuilds both screens, so parsing them
+        // takes many times the budget.
+        let term = Arc::new(Mutex::new(Terminal::new(80, 24)));
+        let flood = b"\x1bc".repeat(12 * 1024);
+        let done = Arc::new(AtomicBool::new(false));
+        // Someone else who wants the lock, as the main thread does each frame.
+        let (t2, d2) = (term.clone(), done.clone());
+        let other = std::thread::spawn(move || {
+            let mut got = 0;
+            while !d2.load(Ordering::Acquire) {
+                let _t = t2.lock().unwrap();
+                got += 1;
+            }
+            got
+        });
+        let holds = feed_fairly(&term, &flood, |_| {});
+        done.store(true, Ordering::Release);
+        let got = other.join().unwrap();
+        assert!(holds >= 8, "the lock was taken {holds} times for the whole read");
+        assert!(got >= 8, "the other thread got the lock {got} times meanwhile");        // Replies come out whichever way the output is cut up.
+        let mut replies = Vec::new();
+        feed_fairly(&term, &b"\x1b[c".repeat(2000), |r| replies.extend(r));
+        assert_eq!(replies, b"\x1b[?62;22c".repeat(2000));
+        // Nothing to feed, nothing taken.
+        assert_eq!(feed_fairly(&term, b"", |_| {}), 0);
     }
 
     #[test]

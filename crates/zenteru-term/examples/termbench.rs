@@ -9,8 +9,8 @@
 //! flood through session.rs with a stand-in UI thread) and pty (what the
 //! pty delivers with nothing parsed). Options: --cols N --rows N (default 480x118, a
 //! full-screen 4K window), --mb N (input size per workload), --runs N (the
-//! minimum is reported: timings on a busy machine are noisy, the allocation
-//! counts are exact).
+//! minimum is reported: timings on a busy machine are noisy; instructions
+//! and cycles per byte are steadier, and the allocation counts are exact).
 //!
 //! Every workload prints a digest of the final terminal state, so two
 //! builds can be checked for identical output as well as compared for speed.
@@ -53,6 +53,26 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static A: Counting = Counting;
+
+/// Instructions retired and CPU cycles of this process so far, from
+/// proc_pid_rusage (rusage_info_v4). Unlike the clock they hardly depend on
+/// what else the machine is doing.
+fn cpu_counters() -> (u64, u64) {
+    #[repr(C)]
+    struct RusageInfoV4 {
+        uuid: [u8; 16],
+        fields: [u64; 35],
+    }
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV4) -> i32;
+    }
+    let mut r = RusageInfoV4 { uuid: [0; 16], fields: [0; 35] };
+    // SAFETY: flavor 4 fills exactly this struct (sys/resource.h).
+    if unsafe { proc_pid_rusage(std::process::id() as i32, 4, &mut r) } != 0 {
+        return (0, 0);
+    }
+    (r.fields[29], r.fields[30])
+}
 
 // ---- deterministic input ---------------------------------------------------
 
@@ -340,7 +360,7 @@ fn counters() -> (u64, u64) {
 
 fn feed_section(o: &Opts, only: Option<&str>) {
     println!("## feed: {}x{}, {} MB per workload, 64 KiB chunks, best of {}", o.cols, o.rows, o.mb, o.runs);
-    println!("{:<11} {:>9} {:>9} {:>12} {:>13}  digest", "workload", "MB/s", "ns/byte", "allocs/MB", "alloc KB/MB");
+    println!("{:<11} {:>9} {:>9} {:>9} {:>9} {:>12} {:>13}  digest", "workload", "MB/s", "ns/byte", "ins/byte", "cyc/byte", "allocs/MB", "alloc KB/MB");
     for name in WORKLOADS {
         if only.is_some_and(|f| f != *name) {
             continue;
@@ -348,16 +368,20 @@ fn feed_section(o: &Opts, only: Option<&str>) {
         let data = generate(name, o.mb << 20, o.cols, o.rows);
         let mb = data.len() as f64 / (1 << 20) as f64;
         let mut best = Duration::MAX;
+        let mut cpu = (u64::MAX, u64::MAX);
         let mut allocs = (0, 0);
         let mut dig = 0;
         for _ in 0..o.runs {
             let mut t = Terminal::new(o.cols, o.rows);
             let before = counters();
+            let cpu_before = cpu_counters();
             let start = Instant::now();
             for chunk in data.chunks(64 << 10) {
                 t.feed(chunk);
             }
             best = best.min(start.elapsed());
+            let cpu_after = cpu_counters();
+            cpu = (cpu.0.min(cpu_after.0 - cpu_before.0), cpu.1.min(cpu_after.1 - cpu_before.1));
             let after = counters();
             allocs = (after.0 - before.0, after.1 - before.1);
             let _ = t.take_responses();
@@ -366,10 +390,12 @@ fn feed_section(o: &Opts, only: Option<&str>) {
         }
         let secs = best.as_secs_f64();
         println!(
-            "{:<11} {:>9.1} {:>9.2} {:>12.0} {:>13.0}  {:016x}",
+            "{:<11} {:>9.1} {:>9.2} {:>9.1} {:>9.2} {:>12.0} {:>13.0}  {:016x}",
             name,
             mb / secs,
             secs * 1e9 / data.len() as f64,
+            cpu.0 as f64 / data.len() as f64,
+            cpu.1 as f64 / data.len() as f64,
             allocs.0 as f64 / mb,
             allocs.1 as f64 / 1024.0 / mb,
             dig

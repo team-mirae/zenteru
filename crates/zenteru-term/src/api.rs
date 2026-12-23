@@ -8,9 +8,10 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::json::Json;
 
@@ -40,9 +41,45 @@ pub struct Registration {
     pub params: Json,
 }
 
+/// What clients may cost the app. `Default` is what the app runs with.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Longest request line (bytes) from an authenticated client.
+    pub line: usize,
+    /// Longest line before `auth.hello` succeeded: it carries a cookie and
+    /// a name, nothing more.
+    pub hello_line: usize,
+    /// How long a connection may take to authenticate before it is closed.
+    pub hello_timeout: Duration,
+    /// Connections at once, and how many of them not yet authenticated.
+    pub conns: usize,
+    pub unauthed: usize,
+    /// Subscriptions and registrations one connection may hold.
+    pub subscriptions: usize,
+    pub registrations: usize,
+    /// Requests waiting for the app, and the most one `poll` hands over;
+    /// clients that send faster wait.
+    pub inbox: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            line: 32 << 20,
+            hello_line: 8 << 10,
+            hello_timeout: Duration::from_secs(10),
+            conns: 128,
+            unauthed: 16,
+            subscriptions: 256,
+            registrations: 256,
+            inbox: 1024,
+        }
+    }
+}
+
 struct Conn {
     stream: Mutex<UnixStream>,
-    authed: Mutex<bool>,
+    authed: AtomicBool,
     name: Mutex<String>,
 }
 
@@ -53,6 +90,9 @@ struct Shared {
     cookie: String,
     version: String,
     next_sub: AtomicU64,
+    limits: Limits,
+    /// Connections that have not authenticated (yet).
+    unauthed: AtomicUsize,
 }
 
 pub struct ApiServer {
@@ -132,6 +172,10 @@ impl ApiServer {
     /// Bind `dir/api.sock` and start accepting. `dir` must be (or become)
     /// a private directory of this user: see `private_dir`.
     pub fn start(dir: &Path, cookie: String, version: &str) -> io::Result<ApiServer> {
+        Self::start_with(dir, cookie, version, Limits::default())
+    }
+
+    pub fn start_with(dir: &Path, cookie: String, version: &str, limits: Limits) -> io::Result<ApiServer> {
         private_dir(dir)?;
         let socket_path = dir.join("api.sock");
         let _ = std::fs::remove_file(&socket_path);
@@ -151,22 +195,40 @@ impl ApiServer {
             cookie,
             version: version.to_string(),
             next_sub: AtomicU64::new(1),
+            unauthed: AtomicUsize::new(0),
+            limits,
         });
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(shared.limits.inbox);
         let sh = shared.clone();
         std::thread::Builder::new().name("api-accept".into()).spawn(move || {
             let mut next: ConnId = 1;
-            for stream in listener.incoming().flatten() {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    // Out of descriptors, say: don't spin on it.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
                 if !same_user(&stream) {
+                    continue;
+                }
+                if sh.conns.lock().unwrap().len() >= sh.limits.conns || sh.unauthed.load(Ordering::Acquire) >= sh.limits.unauthed {
+                    let mut line = Json::obj().with("id", Json::Null).with("error", err("internal", "too many connections")).to_string();
+                    line.push('\n');
+                    let _ = stream.write_all(line.as_bytes());
                     continue;
                 }
                 let id = next;
                 next += 1;
                 let Ok(w) = stream.try_clone() else { continue };
-                let conn = Arc::new(Conn { stream: Mutex::new(w), authed: Mutex::new(false), name: Mutex::new(String::new()) });
+                let conn = Arc::new(Conn { stream: Mutex::new(w), authed: AtomicBool::new(false), name: Mutex::new(String::new()) });
                 sh.conns.lock().unwrap().insert(id, conn.clone());
+                sh.unauthed.fetch_add(1, Ordering::AcqRel);
                 let (sh2, tx2) = (sh.clone(), tx.clone());
-                let _ = std::thread::Builder::new().name(format!("api-conn-{id}")).spawn(move || serve(id, stream, conn, sh2, tx2));
+                let spawned = std::thread::Builder::new().name(format!("api-conn-{id}")).spawn(move || serve(id, stream, conn, sh2, tx2));
+                if spawned.is_err() {
+                    sh.conns.lock().unwrap().remove(&id);
+                    sh.unauthed.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         })?;
         Ok(ApiServer { shared, inbox: rx, next_call: AtomicU64::new(1), socket_path, files })
@@ -182,9 +244,10 @@ impl ApiServer {
         }
     }
 
-    /// Everything that arrived since the last poll.
+    /// What arrived since the last poll (at most `Limits::inbox` at a
+    /// time: the rest waits, and so do the clients sending it).
     pub fn poll(&self) -> Vec<Incoming> {
-        self.inbox.try_iter().collect()
+        self.inbox.try_iter().take(self.shared.limits.inbox).collect()
     }
 
     pub fn conn_name(&self, conn: ConnId) -> String {
@@ -253,18 +316,67 @@ fn err(code: &str, m: &str) -> Json {
     Json::obj().with("code", code).with("message", m)
 }
 
-fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: Sender<Incoming>) {
-    let reader = BufReader::new(stream);
-    for line in reader.split(b'\n') {
-        let Ok(line) = line else { break };
-        if line.len() > 32 << 20 {
-            break;
+enum Line {
+    Some,
+    TooLong,
+    End,
+}
+
+/// The next line (without its newline) into `line`, never holding more
+/// than `max` bytes of it. With `until`, reading stops at that moment.
+fn read_line(r: &mut BufReader<UnixStream>, max: usize, until: Option<Instant>, line: &mut Vec<u8>) -> io::Result<Line> {
+    line.clear();
+    loop {
+        if let Some(until) = until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            r.get_ref().set_read_timeout(Some(left))?;
         }
-        let Ok(text) = String::from_utf8(line) else { continue };
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(if line.is_empty() { Line::End } else { Line::Some });
+        }
+        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (buf.len(), false),
+        };
+        if line.len() + take > max {
+            return Ok(Line::TooLong);
+        }
+        line.extend_from_slice(&buf[..take]);
+        r.consume(take + done as usize);
+        if done {
+            return Ok(Line::Some);
+        }
+    }
+}
+
+fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>) {
+    let mut reader = BufReader::new(stream);
+    // Until auth.hello succeeds: short lines only, and not for long.
+    let hello_by = Instant::now() + sh.limits.hello_timeout;
+    let mut line = Vec::new();
+    loop {
+        let (max, until) = if conn.authed.load(Ordering::Acquire) { (sh.limits.line, None) } else { (sh.limits.hello_line, Some(hello_by)) };
+        match read_line(&mut reader, max, until, &mut line) {
+            Ok(Line::Some) => {}
+            Ok(Line::TooLong) => {
+                send(&sh, id, &Json::obj().with("id", Json::Null).with("error", err("bad_request", "line too long")));
+                break;
+            }
+            Ok(Line::End) | Err(_) => break,
+        }
+        let Ok(text) = std::str::from_utf8(&line) else { continue };
         if text.trim().is_empty() {
             continue;
         }
-        let msg = match Json::parse(&text) {
+        let msg = match Json::parse(text) {
             Ok(m) => m,
             Err(e) => {
                 send(&sh, id, &Json::obj().with("id", Json::Null).with("error", err("bad_request", &e)));
@@ -276,7 +388,7 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
         if msg.get("method").is_null() {
             if let Some(s) = rid.as_str() {
                 let result = if msg.get("error").is_null() { Ok(msg.get("result").clone()) } else { Err(msg.get("error").clone()) };
-                if *conn.authed.lock().unwrap() {
+                if conn.authed.load(Ordering::Acquire) {
                     let _ = tx.send(Incoming::Response { conn: id, id: s.to_string(), result });
                 }
             }
@@ -294,7 +406,10 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
         if method == "auth.hello" {
             let ok = params.get("cookie").as_str().is_some_and(|c| ct_eq(c.as_bytes(), sh.cookie.as_bytes()));
             if ok {
-                *conn.authed.lock().unwrap() = true;
+                if !conn.authed.swap(true, Ordering::AcqRel) {
+                    sh.unauthed.fetch_sub(1, Ordering::AcqRel);
+                    let _ = reader.get_ref().set_read_timeout(None);
+                }
                 *conn.name.lock().unwrap() = params.get("name").as_str().unwrap_or("plugin").to_string();
                 reply(Ok(Json::obj().with("app", "zenteru").with("version", sh.version.as_str()).with("protocol", 1)));
             } else {
@@ -302,7 +417,7 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
             }
             continue;
         }
-        if !*conn.authed.lock().unwrap() {
+        if !conn.authed.load(Ordering::Acquire) {
             reply(Err(err("unauthorized", "call auth.hello first")));
             continue;
         }
@@ -312,13 +427,20 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
                     reply(Err(err("bad_request", "kind required")));
                     continue;
                 };
+                let mut subs = sh.subs.lock().unwrap();
+                if subs.iter().filter(|s| s.conn == id).count() >= sh.limits.subscriptions {
+                    drop(subs);
+                    reply(Err(err("bad_request", "too many subscriptions on this connection")));
+                    continue;
+                }
                 let sid = sh.next_sub.fetch_add(1, Ordering::Relaxed);
-                sh.subs.lock().unwrap().push(Subscription {
+                subs.push(Subscription {
                     conn: id,
                     id: sid,
                     kind: kind.to_string(),
                     session_id: params.get("session_id").as_str().map(String::from),
                 });
+                drop(subs);
                 reply(Ok(Json::obj().with("subscription", sid)));
             }
             "notify.unsubscribe" => {
@@ -332,6 +454,11 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
                     continue;
                 };
                 let mut regs = sh.regs.lock().unwrap();
+                if regs.iter().filter(|r| r.conn == id && r.handler != handler).count() >= sh.limits.registrations {
+                    drop(regs);
+                    reply(Err(err("bad_request", "too many registrations on this connection")));
+                    continue;
+                }
                 regs.retain(|r| r.handler != handler);
                 regs.push(Registration { conn: id, handler: handler.to_string(), kind: kind.to_string(), params: params.clone() });
                 drop(regs);
@@ -352,7 +479,12 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
     sh.conns.lock().unwrap().remove(&id);
     sh.subs.lock().unwrap().retain(|s| s.conn != id);
     sh.regs.lock().unwrap().retain(|r| r.conn != id);
-    let _ = tx.send(Incoming::Closed(id));
+    if conn.authed.load(Ordering::Acquire) {
+        let _ = tx.send(Incoming::Closed(id));
+    } else {
+        // It never got as far as the app: nothing there to tidy up.
+        sh.unauthed.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -410,6 +542,126 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// A client with a 5 s patience: a server that goes quiet fails the
+    /// test instead of hanging it.
+    struct Client {
+        w: UnixStream,
+        r: BufReader<UnixStream>,
+    }
+
+    impl Client {
+        fn connect(srv: &ApiServer) -> Client {
+            let s = UnixStream::connect(&srv.socket_path).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            Client { w: s.try_clone().unwrap(), r: BufReader::new(s) }
+        }
+
+        /// Connected and authenticated (the cookie is "secret").
+        fn hello(srv: &ApiServer) -> Client {
+            let mut c = Client::connect(srv);
+            let v = c.call(r#"{"id":0,"method":"auth.hello","params":{"cookie":"secret","name":"t"}}"#);
+            assert_eq!(v.get("result").get("protocol").as_i64(), Some(1), "{v:?}");
+            c
+        }
+
+        fn send(&mut self, msg: &str) {
+            self.w.write_all(msg.as_bytes()).unwrap();
+            self.w.write_all(b"\n").unwrap();
+        }
+
+        /// The next message; None once the server has closed the connection.
+        fn recv(&mut self) -> Option<Json> {
+            let mut l = String::new();
+            match self.r.read_line(&mut l).expect("nothing from the server for 5 s") {
+                0 => None,
+                _ => Some(Json::parse(&l).unwrap()),
+            }
+        }
+
+        fn call(&mut self, msg: &str) -> Json {
+            self.send(msg);
+            self.recv().expect("the server closed the connection")
+        }
+    }
+
+    fn wait(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn message(v: &Json) -> Option<&str> {
+        v.get("error").get("message").as_str()
+    }
+
+    #[test]
+    fn what_a_connection_without_the_cookie_can_cost() {
+        let dir = scratch("unauth");
+        let limits = Limits { hello_line: 256, hello_timeout: Duration::from_millis(400), unauthed: 2, ..Limits::default() };
+        let srv = ApiServer::start_with(&dir, "secret".into(), "0", limits).unwrap();
+        // A line that never ends is cut off at the limit, not collected.
+        let mut c = Client::connect(&srv);
+        let _ = c.w.write_all(&vec![b'a'; 64 << 10]);
+        assert_eq!(message(&c.recv().unwrap()), Some("line too long"));
+        assert!(c.recv().is_none());
+        wait("the slot to be free", || srv.shared.unauthed.load(Ordering::Acquire) == 0);
+        // Idle connections hold a bounded number of slots, for a bounded time.
+        let mut plugin = Client::hello(&srv);
+        let (mut idle1, mut idle2) = (Client::connect(&srv), Client::connect(&srv));
+        wait("both to be counted", || srv.shared.unauthed.load(Ordering::Acquire) == 2);
+        let mut extra = Client::connect(&srv);
+        assert_eq!(message(&extra.recv().unwrap()), Some("too many connections"));
+        assert!(extra.recv().is_none());
+        let asked = Instant::now();
+        assert!(idle1.recv().is_none() && idle2.recv().is_none());
+        assert!(asked.elapsed() < Duration::from_secs(3));
+        // None of that reached the app, and the authenticated client is not
+        // held to either limit.
+        assert!(srv.poll().is_empty());
+        let long = format!(r#"{{"id":1,"method":"notify.subscribe","params":{{"kind":"{}"}}}}"#, "k".repeat(1000));
+        assert!(plugin.call(&long).get("result").get("subscription").as_i64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscriptions_registrations_and_the_inbox_are_bounded() {
+        let dir = scratch("caps");
+        let limits = Limits { subscriptions: 2, registrations: 2, inbox: 4, ..Limits::default() };
+        let srv = ApiServer::start_with(&dir, "secret".into(), "0", limits).unwrap();
+        let mut c = Client::hello(&srv);
+        let sub = r#"{"id":1,"method":"notify.subscribe","params":{"kind":"layout"}}"#;
+        let first = c.call(sub).get("result").get("subscription").as_i64().unwrap();
+        assert!(c.call(sub).get("error").is_null());
+        assert_eq!(message(&c.call(sub)), Some("too many subscriptions on this connection"));
+        c.call(&format!(r#"{{"id":2,"method":"notify.unsubscribe","params":{{"subscription":{first}}}}}"#));
+        assert!(c.call(sub).get("error").is_null());
+        let reg = |h: &str| format!(r#"{{"id":3,"method":"rpc.register","params":{{"handler":"{h}","kind":"function"}}}}"#);
+        assert!(c.call(&reg("a")).get("error").is_null() && c.call(&reg("b")).get("error").is_null());
+        assert_eq!(message(&c.call(&reg("c"))), Some("too many registrations on this connection"));
+        assert!(c.call(&reg("a")).get("error").is_null(), "registering a handler again replaces it");
+        // (Each accepted registration also tells the app to refresh its menus.)
+        let mut told = 0;
+        wait("the app to hear of three registrations", || {
+            told += srv.poll().len();
+            told == 3
+        });
+        // Fifty requests at once: the app takes them four at a time, and
+        // none is lost.
+        c.w.write_all(format!("{}\n", r#"{"id":4,"method":"app.get"}"#).repeat(50).as_bytes()).unwrap();
+        let mut got = 0;
+        wait("fifty requests", || {
+            let batch = srv.poll();
+            assert!(batch.len() <= 4, "{}", batch.len());
+            got += batch.iter().filter(|i| matches!(i, Incoming::Request { method, .. } if method == "app.get")).count();
+            got == 50
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

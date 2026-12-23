@@ -20,6 +20,11 @@ iTerm2's Python API so iTerm2 scripts port with minimal changes (see
   inside zenteru get `ZENTERU_API_SOCKET` and `ZENTERU_SESSION_ID` but NOT
   the cookie; a script run by hand from a zenteru shell can still connect
   by reading the cookie file `$TMPDIR/zenteru-$UID/cookie` (mode 0600).
+* Limits: a request line may be 32 MiB; until `auth.hello` has succeeded
+  (which must happen within 10 s of connecting) only 8 KiB. A longer line
+  is answered with `bad_request` and the connection is closed. One
+  connection may hold 256 subscriptions and 256 registrations. A client
+  that sends requests faster than zenteru handles them waits.
 
 ## Message kinds
 

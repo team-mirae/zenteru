@@ -1459,7 +1459,10 @@ impl Perform for Terminal {
             ([], 'n') => match p.raw(0).unwrap_or(0) {
                 5 => self.respond("\x1b[0n"),
                 6 => {
-                    let y = if self.modes.origin { self.cursor.y - self.top } else { self.cursor.y };
+                    // The cursor can sit above the top margin with origin
+                    // mode on (restored there, or handed back by a nested
+                    // alternate screen): that is row 1, not an underflow.
+                    let y = if self.modes.origin { self.cursor.y.saturating_sub(self.top) } else { self.cursor.y };
                     let r = format!("\x1b[{};{}R", y + 1, self.cursor.x + 1);
                     self.respond(&r)
                 }
@@ -2248,5 +2251,21 @@ mod tests {
         assert_eq!(t.fg_override, Some((255, 128, 0)));
         assert_eq!(t.palette[1], Some((10, 20, 30)));
         assert_eq!(t.palette[2], None);
+    }
+
+    #[test]
+    fn cursor_report_with_the_cursor_above_the_top_margin() {
+        // Origin mode saved with the cursor at the top, margins moved down,
+        // cursor restored: the report subtracted the margin from a smaller
+        // row (a panic where arithmetic is checked, a 20-digit row elsewhere).
+        let mut t = term(10, 10, "\x1b[?6h\x1b7\x1b[5;9r\x1b8\x1b[6n");
+        assert_eq!(t.take_responses(), b"\x1b[1;1R");
+        // The same state through a nested alternate screen, which hands
+        // back the outer program's margins but not its origin mode.
+        let mut t = term(10, 10, "\x1b[?1049hX\x1b[5;9r\x1b[H\x1b[?1049h\x1b[r\x1b[?6h\x1b[?1049l\x1b[6n");
+        assert_eq!(t.take_responses(), b"\x1b[1;1R");
+        // In range it still counts from the margin.
+        let mut t = term(10, 10, "\x1b[5;9r\x1b[?6h\x1b[2;3H\x1b[6n");
+        assert_eq!(t.take_responses(), b"\x1b[2;3R");
     }
 }

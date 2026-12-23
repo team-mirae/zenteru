@@ -60,9 +60,10 @@ pub struct Limits {
     /// Requests waiting for the app, and the most one `poll` hands over;
     /// clients that send faster wait.
     pub inbox: usize,
-    /// Bytes that may wait for a client to read them. One message of any
-    /// size may always wait; a client with more than this behind it has
-    /// stopped reading, and is disconnected.
+    /// Bytes that may wait behind the message being written to a client.
+    /// One with more than this waiting when the next message comes has
+    /// stopped reading, and is disconnected. No single message is refused
+    /// for its size.
     pub outbox: usize,
 }
 
@@ -77,7 +78,7 @@ impl Default for Limits {
             subscriptions: 256,
             registrations: 256,
             inbox: 1024,
-            outbox: 64 << 20,
+            outbox: 256 << 20,
         }
     }
 }
@@ -87,7 +88,7 @@ struct Conn {
     /// Lines for the connection's writer thread: sending never waits for
     /// the client (the app sends from its main thread).
     out: Mutex<Sender<String>>,
-    /// Bytes handed to the writer and not yet taken by the client.
+    /// Bytes waiting for the writer (the line it is writing not counted).
     queued: Arc<AtomicUsize>,
     authed: AtomicBool,
     name: Mutex<String>,
@@ -347,7 +348,8 @@ impl ApiServer {
 }
 
 /// Queue `msg` for `conn`. Never waits for the client: one that has let
-/// more than its outbox pile up is disconnected instead.
+/// more than its outbox pile up is disconnected instead. The size of `msg`
+/// itself is not held against it (a drop handler is sent whole images).
 fn send(sh: &Shared, conn: ConnId, msg: &Json) {
     let c = sh.conns.lock().unwrap().get(&conn).cloned();
     if let Some(c) = c {
@@ -355,7 +357,7 @@ fn send(sh: &Shared, conn: ConnId, msg: &Json) {
         line.push('\n');
         let limit = if c.authed.load(Ordering::Acquire) { sh.limits.outbox } else { sh.limits.outbox.min(UNAUTHED_OUTBOX) };
         let waiting = c.queued.fetch_add(line.len(), Ordering::AcqRel);
-        if waiting > 0 && waiting + line.len() > limit {
+        if waiting > limit {
             let _ = c.stream.shutdown(std::net::Shutdown::Both);
             return;
         }
@@ -366,9 +368,8 @@ fn send(sh: &Shared, conn: ConnId, msg: &Json) {
 /// A connection's writer thread: the only place that waits for the client.
 fn write_lines(mut stream: &UnixStream, lines: Receiver<String>, queued: &AtomicUsize) {
     for line in lines {
-        let written = stream.write_all(line.as_bytes());
         queued.fetch_sub(line.len(), Ordering::AcqRel);
-        if written.is_err() {
+        if stream.write_all(line.as_bytes()).is_err() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             break;
         }
@@ -766,6 +767,11 @@ mod tests {
             flag.store(true, Ordering::Release);
             let _ = std::io::Read::read_to_end(&mut unread, &mut Vec::new());
         });
+        // One message far over the limit is fine in itself.
+        srv.emit("screen_update", None, Json::obj().with("pad", "x".repeat(1 << 20)));
+        wait("the reading client to take the big one", || seen.load(Ordering::Acquire) == 1);
+        seen.store(0, Ordering::Release);
+        assert!(srv.poll().is_empty(), "nobody was dropped for it");
         // 4 MiB of events, in bursts the reading client keeps up with.
         let event = Json::obj().with("pad", "x".repeat(1000));
         for burst in 1..=40 {

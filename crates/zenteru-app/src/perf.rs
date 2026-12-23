@@ -791,14 +791,17 @@ fn perf_chrome() {
         crate::settings_page::draw(&mut r, &mut page, &l, &snap, &mut ui, true);
     });
     println!("the settings page: {min:.3} ms min {med:.3} ms median, {n} instances, {} allocations", a1.0 - a0.0);
-    // A side panel wraps its whole transcript every frame.
-    let msg = "the quick brown fox 다람쥐 헌 쳇바퀴에 타고파 いろはにほへと ちりぬるを jumps over the lazy dog. ".repeat(12);
-    let (min, _) = time(10, || {
-        for _ in 0..100 {
-            std::hint::black_box(crate::ui::wrap(&msg, 44));
-        }
-    });
-    println!("wrapping a panel's transcript of 100 messages ({} KiB): {:.3} ms", 100 * msg.len() / 1024, min);
+    // A side panel's transcript: all of it laid out (what every frame
+    // did), and as far as a view of 40 rows at its end reaches.
+    let text = "the quick brown fox 다람쥐 헌 쳇바퀴에 타고파 いろはにほへと ちりぬるを jumps over the lazy dog. ".repeat(12);
+    let messages: Vec<crate::app::PanelMsg> = (0..100).map(|id| crate::app::PanelMsg { id, role: "assistant".into(), text: text.clone(), actions: Vec::new(), blocks: Vec::new() }).collect();
+    for (what, reach) in [("all of it", usize::MAX), ("the 40 rows in view", 40)] {
+        let rows = crate::ui::transcript(&messages, "claude", reach, 44, 0.0, 40, &l).len();
+        let (min, _) = time(20, || {
+            std::hint::black_box(crate::ui::transcript(&messages, "claude", reach, 44, 0.0, 40, &l));
+        });
+        println!("laying out a panel's transcript of 100 messages ({} KiB), {what}: {rows} rows, {min:.3} ms", 100 * text.len() / 1024);
+    }
 }
 
 /// A line of UI text that fits is cached once and used at every width it

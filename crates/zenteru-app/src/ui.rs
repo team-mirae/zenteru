@@ -11,7 +11,7 @@ use zenteru_term::cell::{Color, flags};
 use zenteru_text::palette::{self as pal, Rgb};
 use zenteru_text::text::{grapheme_width, str_width};
 
-use crate::app::{App, BAR_GRIP_PT, Confirm, Focus, Hits, Layout, PadHit, Panel, Pos, Sess, Tab, TRAFFIC_LIGHTS_PT};
+use crate::app::{App, BAR_GRIP_PT, Confirm, Focus, Hits, Layout, PadHit, Panel, PanelMsg, Pos, Sess, Tab, TRAFFIC_LIGHTS_PT};
 use crate::font::{Style, UiWeight};
 use crate::render::{Corner, Frame, Grad, Rgba, Span, rgba};
 
@@ -192,6 +192,93 @@ fn elide(s: &str, max: usize) -> String {
     }
     let (t, _) = zenteru_text::text::truncate(s, max.saturating_sub(1));
     format!("{t}…")
+}
+
+/// A row of a panel's transcript: text (styled), code, images, progress
+/// bars, dividers and action buttons (blocks.rs).
+pub enum PRow {
+    Text(Rgba, Style, String, Option<Grad>, bool),
+    Actions(u64, Vec<(String, String)>),
+    Image(crate::blocks::Image, u32, u32),
+    ImageCont,
+    Progress(f32, String),
+    Divider,
+    Blank,
+}
+
+/// The rows of the end of a transcript: of as many messages, from the
+/// last one back, as it takes to cover `reach` rows (of all of them, if
+/// they don't). The view shows the end, a screenful and however far it is
+/// scrolled back; what is above that used to be wrapped all the same, for
+/// every frame: 2 ms for a hundred messages, and a panel keeps 2000.
+pub fn transcript(messages: &[PanelMsg], title: &str, reach: usize, inner_cells: usize, inner_x: f32, avail_rows: usize, l: &Layout) -> Vec<PRow> {
+    use crate::blocks::{Block, TextColor};
+    let (cw, ch, s) = (l.cell_w, l.cell_h, l.scale as f32);
+    let max_img_w = inner_cells as f32 * cw;
+    let max_img_h = (avail_rows as f32 * ch * 0.85).max(ch);
+    // The rows of each message, the last message first.
+    let mut laid: Vec<Vec<PRow>> = Vec::new();
+    let mut count = 0;
+    for m in messages.iter().rev() {
+        if count >= reach {
+            break;
+        }
+        let mut rows: Vec<PRow> = Vec::new();
+        let (label, color) = match m.role.as_str() {
+            "user" => ("you", pal::ACCENT_MINT),
+            "assistant" => (title, pal::GRADIENT_FROM),
+            "tool" => ("tool", pal::ACCENT_GOLD),
+            _ => ("·", pal::MUTED),
+        };
+        rows.push(PRow::Text(c(color), Style::Bold, label.to_string(), None, false));
+        let body_color = if m.role == "tool" || m.role == "system" { c(pal::LABEL) } else { c(pal::FG) };
+        if !m.text.is_empty() || m.blocks.is_empty() {
+            for wl in wrap(&m.text, inner_cells) {
+                rows.push(PRow::Text(body_color, Style::Regular, wl, None, false));
+            }
+        }
+        for b in &m.blocks {
+            match b {
+                Block::Text { text, color, bold, italic } => {
+                    let style = Style::from(*bold, *italic);
+                    let (col, grad) = match color {
+                        TextColor::Default => (body_color, None),
+                        TextColor::Muted => (c(pal::MUTED), None),
+                        TextColor::Rgb(rgb) => (c(*rgb), None),
+                        TextColor::Gradient => (c(pal::GRADIENT_FROM), Some(Grad { x0: inner_x, x1: inner_x + inner_cells as f32 * cw, to: grad_to() })),
+                    };
+                    for wl in wrap(text, inner_cells) {
+                        rows.push(PRow::Text(col, style, wl, grad, false));
+                    }
+                }
+                Block::Code { text } => {
+                    for wl in wrap(text, inner_cells.saturating_sub(2)) {
+                        rows.push(PRow::Text(c(pal::FG), Style::Regular, wl, None, true));
+                    }
+                }
+                Block::Image(img) => {
+                    let mw = img.max_cells.map_or(max_img_w, |mc| (mc as f32 * cw).min(max_img_w));
+                    let mh = img.max_rows.map_or(max_img_h, |mr| (mr as f32 * ch).min(max_img_h));
+                    let k = (mw / img.w as f32).min(mh / img.h as f32).min(1.0);
+                    let (dw, dh) = ((img.w as f32 * k).max(1.0) as u32, (img.h as f32 * k).max(1.0) as u32);
+                    let n = ((dh as f32 + 4.0 * s) / ch).ceil().max(1.0) as usize;
+                    rows.push(PRow::Image(img.clone(), dw, dh));
+                    for _ in 1..n {
+                        rows.push(PRow::ImageCont);
+                    }
+                }
+                Block::Progress { value, label } => rows.push(PRow::Progress(*value, label.clone())),
+                Block::Divider => rows.push(PRow::Divider),
+            }
+        }
+        if !m.actions.is_empty() {
+            rows.push(PRow::Actions(m.id, m.actions.clone()));
+        }
+        rows.push(PRow::Blank);
+        count += rows.len();
+        laid.push(rows);
+    }
+    laid.into_iter().rev().flatten().collect()
 }
 
 /// The terminal's cells in view: backgrounds, glyphs, underlines and
@@ -864,75 +951,9 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                     hits.panel_first_line = first;
                     hits.panel_text_origin = (input_x, text_y);
                 }
-                // Messages, bottom-up, as rows: text (styled), code, images,
-                // progress bars, dividers and action buttons (blocks.rs).
-                enum PRow {
-                    Text(Rgba, Style, String, Option<Grad>, bool),
-                    Actions(u64, Vec<(String, String)>),
-                    Image(crate::blocks::Image, u32, u32),
-                    ImageCont,
-                    Progress(f32, String),
-                    Divider,
-                    Blank,
-                }
-                use crate::blocks::{Block, TextColor};
+                // Messages, bottom-up, as rows (see `transcript`).
                 let avail_rows = ((iy - 6.0 * s - header_bottom) / ch).max(0.0) as usize;
-                let max_img_w = inner_cells as f32 * cw;
-                let max_img_h = (avail_rows as f32 * ch * 0.85).max(ch);
-                let mut rows: Vec<PRow> = Vec::new();
-                for m in &p.messages {
-                    let (label, color) = match m.role.as_str() {
-                        "user" => ("you", pal::ACCENT_MINT),
-                        "assistant" => (p.title.as_str(), pal::GRADIENT_FROM),
-                        "tool" => ("tool", pal::ACCENT_GOLD),
-                        _ => ("·", pal::MUTED),
-                    };
-                    rows.push(PRow::Text(c(color), Style::Bold, label.to_string(), None, false));
-                    let body_color = if m.role == "tool" || m.role == "system" { c(pal::LABEL) } else { c(pal::FG) };
-                    if !m.text.is_empty() || m.blocks.is_empty() {
-                        for wl in wrap(&m.text, inner_cells) {
-                            rows.push(PRow::Text(body_color, Style::Regular, wl, None, false));
-                        }
-                    }
-                    for b in &m.blocks {
-                        match b {
-                            Block::Text { text, color, bold, italic } => {
-                                let style = Style::from(*bold, *italic);
-                                let (col, grad) = match color {
-                                    TextColor::Default => (body_color, None),
-                                    TextColor::Muted => (c(pal::MUTED), None),
-                                    TextColor::Rgb(rgb) => (c(*rgb), None),
-                                    TextColor::Gradient => (c(pal::GRADIENT_FROM), Some(Grad { x0: inner_x, x1: inner_x + inner_cells as f32 * cw, to: grad_to() })),
-                                };
-                                for wl in wrap(text, inner_cells) {
-                                    rows.push(PRow::Text(col, style, wl, grad, false));
-                                }
-                            }
-                            Block::Code { text } => {
-                                for wl in wrap(text, inner_cells.saturating_sub(2)) {
-                                    rows.push(PRow::Text(c(pal::FG), Style::Regular, wl, None, true));
-                                }
-                            }
-                            Block::Image(img) => {
-                                let mw = img.max_cells.map_or(max_img_w, |mc| (mc as f32 * cw).min(max_img_w));
-                                let mh = img.max_rows.map_or(max_img_h, |mr| (mr as f32 * ch).min(max_img_h));
-                                let k = (mw / img.w as f32).min(mh / img.h as f32).min(1.0);
-                                let (dw, dh) = ((img.w as f32 * k).max(1.0) as u32, (img.h as f32 * k).max(1.0) as u32);
-                                let n = ((dh as f32 + 4.0 * s) / ch).ceil().max(1.0) as usize;
-                                rows.push(PRow::Image(img.clone(), dw, dh));
-                                for _ in 1..n {
-                                    rows.push(PRow::ImageCont);
-                                }
-                            }
-                            Block::Progress { value, label } => rows.push(PRow::Progress(*value, label.clone())),
-                            Block::Divider => rows.push(PRow::Divider),
-                        }
-                    }
-                    if !m.actions.is_empty() {
-                        rows.push(PRow::Actions(m.id, m.actions.clone()));
-                    }
-                    rows.push(PRow::Blank);
-                }
+                let rows = transcript(&p.messages, &p.title, p.scroll.saturating_add(avail_rows), inner_cells, inner_x, avail_rows, &l);
                 let end = rows.len().saturating_sub(p.scroll.min(rows.len().saturating_sub(avail_rows)));
                 let begin = end.saturating_sub(avail_rows);
                 // An image cut off at the top: say what it is instead.
@@ -1339,7 +1360,54 @@ fn notice_row(r: &mut crate::render::Renderer, f: &mut Frame, hits: &mut Hits, n
 
 #[cfg(test)]
 mod tests {
-    use super::wrap;
+    use super::*;
+    use crate::blocks::Block;
+
+    /// Laying out only the messages the view reaches shows the same rows
+    /// as laying out the whole transcript, wherever it is scrolled to.
+    #[test]
+    fn transcript_reaches_as_far_as_the_view() {
+        let l = Layout { scale: 1.0, w: 1000.0, h: 800.0, tabbar_h: 38.0, status_h: 28.0, term_x: 6.0, term_y: 44.0, cols: 70, rows: 38, cell_w: 8.0, cell_h: 18.0, panel_x: 600.0, panel_w: 400.0 };
+        let messages: Vec<PanelMsg> = (0..60u64)
+            .map(|i| PanelMsg {
+                id: i,
+                role: ["user", "assistant", "tool", "system"][i as usize % 4].into(),
+                text: if i % 7 == 3 { String::new() } else { format!("{} 한글 텍스트 {i}\nline two", "word ".repeat(i as usize * 3 % 40)) },
+                actions: if i % 5 == 0 { vec![("run".into(), "run it".into())] } else { Vec::new() },
+                blocks: match i % 6 {
+                    0 => vec![Block::Code { text: "let x = 1;\nlet y = 2;".into() }],
+                    1 => vec![Block::Progress { value: 0.4, label: "building".into() }, Block::Divider],
+                    2 => vec![Block::Text { text: "styled ".repeat(12), color: crate::blocks::TextColor::Gradient, bold: true, italic: false }],
+                    _ => Vec::new(),
+                },
+            })
+            .collect();
+        let show = |r: &PRow| match r {
+            PRow::Text(color, style, text, grad, code) => format!("text {color:?} {style:?} {text:?} {grad:?} {code}"),
+            PRow::Actions(id, actions) => format!("actions {id} {actions:?}"),
+            PRow::Image(img, w, h) => format!("image {} {w} {h}", img.key),
+            PRow::ImageCont => "image, continued".into(),
+            PRow::Progress(v, label) => format!("progress {v} {label}"),
+            PRow::Divider => "divider".into(),
+            PRow::Blank => "blank".into(),
+        };
+        // What draw shows of the rows it was given.
+        let view = |rows: &[PRow], scroll: usize, avail: usize| -> Vec<String> {
+            let end = rows.len().saturating_sub(scroll.min(rows.len().saturating_sub(avail)));
+            rows[end.saturating_sub(avail)..end].iter().map(show).collect()
+        };
+        for avail in [0, 1, 7, 30, 1000] {
+            let all = transcript(&messages, "claude", usize::MAX, 44, 610.0, avail, &l);
+            assert!(all.len() > 300, "{} rows", all.len());
+            for scroll in [0, 1, 6, 29, 30, 31, 150, all.len() - 1, all.len(), all.len() + 40, usize::MAX] {
+                let reached = transcript(&messages, "claude", scroll.saturating_add(avail), 44, 610.0, avail, &l);
+                assert_eq!(view(&reached, scroll, avail), view(&all, scroll, avail), "scrolled back {scroll}, {avail} rows in view");
+                assert!(reached.len() <= all.len());
+            }
+        }
+        // At the end of a long transcript, most of it is left alone.
+        assert!(transcript(&messages, "claude", 30, 44, 610.0, 30, &l).len() < 60);
+    }
 
     #[test]
     fn wrap_keeps_spaces_between_words() {

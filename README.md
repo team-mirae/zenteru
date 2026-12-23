@@ -146,8 +146,10 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
     warning.
 - **Touch ID / YubiKey for sudo.** `zenteru sudo-auth [--yubikey]` sets up
   `/etc/pam.d/sudo_local` (`pam_tid`, `pam_u2f`) after showing the file
-  and asking first. Settings → touch id for sudo shows whether it's on
-  and runs it in a new tab.
+  and asking first. Rules you put there yourself stay as they are, and
+  its own lines go below any that must pass (`required`, `requisite`).
+  Settings → touch id for sudo shows whether it's on and runs it in a
+  new tab.
 - **Minimal dependencies.**
   - The core (`crates/zenteru-term`) is self-engineered Rust: VT parser,
     grid, pty, JSON and the API server.

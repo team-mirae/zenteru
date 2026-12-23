@@ -9,6 +9,13 @@
 //! Both are `sufficient`, so the password still works as a fallback.
 //! Nothing is changed without showing the file and asking first; the write
 //! goes through `sudo tee`, and the previous file is backed up.
+//!
+//! Only the two lines above, in exactly that form, are ours to add, rewrite
+//! or remove. Any other rule stays as it is and where it is, one for these
+//! modules included (`auth required pam_u2f.so`, a line with more
+//! options), and a new line never goes above a rule that is not
+//! `sufficient`: a `sufficient` module that succeeds ends the chain, so
+//! above a `required` one it would let touch id skip it.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -42,22 +49,82 @@ fn u2f_keys_path() -> std::path::PathBuf {
     base.join("Yubico/u2f_keys")
 }
 
-/// The new file content: existing non-auth lines kept, our lines first.
+const TID: &str = "pam_tid.so";
+const U2F: &str = "pam_u2f.so";
+
+/// A line of a pam.d file that is a rule (not blank, not a comment):
+/// (facility, control, module, options).
+fn rule(line: &str) -> Option<(&str, &str, &str, Vec<&str>)> {
+    let mut words = line.split_whitespace();
+    let (facility, control, module) = (words.next()?, words.next()?, words.next()?);
+    (!facility.starts_with('#')).then(|| (facility, control, module, words.collect()))
+}
+
+/// The control of `line` if it is an `auth` rule for the module `name`
+/// (given by file name or by path).
+fn auth_control<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (facility, control, module, _) = rule(line)?;
+    (facility == "auth" && module.rsplit('/').next() == Some(name)).then_some(control)
+}
+
+/// How sudo uses the module `name` now: the control of its first `auth`
+/// rule in the file (`sufficient` is what this tool writes), None if off.
+fn state<'a>(existing: &'a str, name: &str) -> Option<&'a str> {
+    existing.lines().find_map(|l| auth_control(l, name))
+}
+
+/// Is `line` one this tool writes (and so may rewrite or remove)? The
+/// module it is for, then.
+fn ours(line: &str) -> Option<&'static str> {
+    match rule(line)? {
+        ("auth", "sufficient", TID, options) if options.is_empty() => Some(TID),
+        ("auth", "sufficient", module, options) if options == ["cue"] && (module == U2F || U2F_PATHS.contains(&module)) => Some(U2F),
+        _ => None,
+    }
+}
+
+/// The modules of the `auth` rules that have to pass whatever comes after
+/// them (`required`, `requisite`, `binding`): the ones a `sufficient`
+/// line above them would skip.
+fn must_pass(existing: &str) -> Vec<&str> {
+    existing.lines().filter_map(rule).filter(|r| r.0 == "auth" && !matches!(r.1, "sufficient" | "optional")).map(|r| r.2).collect()
+}
+
+/// The new file content. Our lines are kept where they are, rewritten, or
+/// dropped (`touch_id` false, `u2f` None); every other rule is kept as it
+/// is, in its place. A module that has no `auth` rule yet gets ours, below
+/// the last rule that isn't `sufficient` (see the top of this file).
 pub fn plan(existing: &str, touch_id: bool, u2f: Option<&str>) -> String {
-    let mut out = String::from("# sudo_local: local config file which survives system update and is included for sudo\n");
-    out.push_str("# managed in part by `zenteru sudo-auth`.\n");
-    if touch_id {
-        out.push_str("auth       sufficient     pam_tid.so\n");
-    }
-    if let Some(m) = u2f {
-        out.push_str(&format!("auth       sufficient     {m} cue\n"));
-    }
+    let tid_line = "auth       sufficient     pam_tid.so".to_string();
+    let u2f_line = u2f.map(|m| format!("auth       sufficient     {m} cue"));
+    let mut body: Vec<String> = Vec::new();
     for l in existing.lines() {
         let t = l.trim();
-        if t.starts_with('#') || t.is_empty() || t.contains("pam_tid.so") || t.contains("pam_u2f.so") {
+        if t.starts_with('#') || t.is_empty() {
             continue;
         }
-        out.push_str(l);
+        let line = match ours(t) {
+            Some(TID) => touch_id.then(|| tid_line.clone()),
+            Some(_) => u2f_line.clone(),
+            None => Some(l.to_string()),
+        };
+        // Ours, written twice: once is enough.
+        body.extend(line.filter(|line| ours(line).is_none() || !body.contains(line)));
+    }
+    let has = |body: &[String], name: &str| body.iter().any(|l| auth_control(l, name).is_some());
+    let mut new = Vec::new();
+    if touch_id && !has(&body, TID) {
+        new.push(tid_line);
+    }
+    if let Some(l) = u2f_line.filter(|_| !has(&body, U2F)) {
+        new.push(l);
+    }
+    let at = body.iter().rposition(|l| rule(l).is_some_and(|r| r.0 == "auth" && r.1 != "sufficient")).map_or(0, |i| i + 1);
+    body.splice(at..at, new);
+    let mut out = String::from("# sudo_local: local config file which survives system update and is included for sudo\n");
+    out.push_str("# managed in part by `zenteru sudo-auth`.\n");
+    for l in body {
+        out.push_str(&l);
         out.push('\n');
     }
     out
@@ -91,13 +158,20 @@ pub fn run(args: &[String]) -> i32 {
     }
     let existing = std::fs::read_to_string(SUDO_LOCAL).unwrap_or_default();
     println!("zenteru sudo-auth — touch id / yubikey for sudo\n");
-    println!("  touch id (pam_tid):  {}", if existing.contains("pam_tid.so") { "already on" } else { "off" });
+    // A rule of the user's own for one of the modules (another control,
+    // more options) is reported, and left as it is.
+    let on = |control: &str| if control == "sufficient" { "already on".to_string() } else { format!("on, as `{control}` (your own rule: left as it is)") };
+    println!("  touch id (pam_tid):  {}", state(&existing, TID).map_or("off".to_string(), on));
     let u2f = u2f_module();
-    println!("  yubikey (pam_u2f):   {}", match (existing.contains("pam_u2f.so"), u2f) {
-        (true, _) => "already on".to_string(),
-        (false, Some(p)) => format!("available ({p})"),
-        (false, None) => "module not installed (brew install pam-u2f)".to_string(),
+    println!("  yubikey (pam_u2f):   {}", match (state(&existing, U2F), u2f) {
+        (Some(control), _) => on(control),
+        (None, Some(p)) => format!("available ({p})"),
+        (None, None) => "module not installed (brew install pam-u2f)".to_string(),
     });
+    let guards = must_pass(&existing);
+    if !guards.is_empty() {
+        println!("\n{SUDO_LOCAL} has rules that must pass ({}). new lines go below them, so they can't be skipped.", guards.join(", "));
+    }
 
     let mut u2f_line = None;
     if o.yubikey {
@@ -180,6 +254,67 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOMEBREW: &str = "/opt/homebrew/lib/pam/pam_u2f.so";
+
+    fn rules(p: &str) -> Vec<&str> {
+        p.lines().filter(|l| !l.starts_with('#')).collect()
+    }
+
+    #[test]
+    fn a_rule_that_must_pass_is_kept_and_stays_first() {
+        // Key and password, set up by hand. Touch id may stand in for the
+        // password; it must not stand in for the key.
+        let p = plan("auth required pam_u2f.so\n", true, None);
+        assert_eq!(rules(&p), ["auth required pam_u2f.so", "auth       sufficient     pam_tid.so"]);
+        // Asking for the yubikey as well adds no second rule for it.
+        let p = plan("auth required pam_u2f.so\n", true, Some(HOMEBREW));
+        assert_eq!(rules(&p), ["auth required pam_u2f.so", "auth       sufficient     pam_tid.so"]);
+        let p = plan("auth requisite pam_duo.so\nauth sufficient pam_other.so\n", true, Some(HOMEBREW));
+        assert_eq!(rules(&p), ["auth requisite pam_duo.so", "auth       sufficient     pam_tid.so", "auth       sufficient     /opt/homebrew/lib/pam/pam_u2f.so cue", "auth sufficient pam_other.so"]);
+    }
+
+    #[test]
+    fn a_rule_with_options_of_its_own_is_kept() {
+        let own = "auth sufficient pam_u2f.so cue pinverification=1 authfile=/etc/u2f_keys";
+        for u2f in [None, Some(HOMEBREW)] {
+            let p = plan(&format!("{own}\n"), true, u2f);
+            assert_eq!(rules(&p), ["auth       sufficient     pam_tid.so", own]);
+        }
+    }
+
+    #[test]
+    fn pam_reattach_stays_above_touch_id() {
+        let p = plan("auth optional pam_reattach.so\n", true, None);
+        assert_eq!(rules(&p), ["auth optional pam_reattach.so", "auth       sufficient     pam_tid.so"]);
+    }
+
+    #[test]
+    fn our_lines_follow_the_flags() {
+        let both = plan("", true, Some(HOMEBREW));
+        assert_eq!(rules(&both), ["auth       sufficient     pam_tid.so", "auth       sufficient     /opt/homebrew/lib/pam/pam_u2f.so cue"]);
+        // Again: nothing to change.
+        assert_eq!(plan(&both, true, Some(HOMEBREW)), both);
+        // --yubikey-only, and plain sudo-auth after --yubikey: the other line goes.
+        assert_eq!(rules(&plan(&both, false, Some(HOMEBREW))), ["auth       sufficient     /opt/homebrew/lib/pam/pam_u2f.so cue"]);
+        assert_eq!(rules(&plan(&both, true, None)), ["auth       sufficient     pam_tid.so"]);
+        // A line of ours from an intel mac is rewritten where it stands, and
+        // one written twice is written once.
+        let p = plan("auth sufficient /usr/local/lib/pam/pam_u2f.so cue\nauth sufficient pam_tid.so\nauth sufficient pam_tid.so\n", true, Some(HOMEBREW));
+        assert_eq!(rules(&p), ["auth       sufficient     /opt/homebrew/lib/pam/pam_u2f.so cue", "auth       sufficient     pam_tid.so"]);
+    }
+
+    #[test]
+    fn what_is_on_is_read_from_the_rules() {
+        // Apple's template, copied as it comes: the line is commented out.
+        let template = "# sudo_local: local config file which survives system update and is included for sudo\n# uncomment following line to enable Touch ID for sudo\n#auth       sufficient     pam_tid.so\n";
+        assert_eq!(state(template, TID), None);
+        assert_eq!(state("auth sufficient pam_tid.so\n", TID), Some("sufficient"));
+        assert_eq!(state("auth required /opt/homebrew/lib/pam/pam_u2f.so\n", U2F), Some("required"));
+        assert_eq!(state("session optional pam_u2f.so\n", U2F), None);
+        let mixed = "auth optional pam_reattach.so\nauth required pam_u2f.so\nauth sufficient pam_tid.so\naccount required pam_permit.so\n";
+        assert_eq!(must_pass(mixed), ["pam_u2f.so"]);
+    }
 
     #[test]
     fn plan_keeps_other_lines_and_dedups() {

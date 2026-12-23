@@ -2659,8 +2659,9 @@ impl App {
                 p.input_secret = false;
                 p.scroll = 0;
                 if !text.trim().is_empty() {
-                    if let (Some(api), Some(_)) = (&self.api, conn) {
-                        api.emit("panel", None, Json::obj().with("panel_id", pid.as_str()).with("type", "input").with("text", text));
+                    // To the plugin whose panel it is, and no other.
+                    if let (Some(api), Some(conn)) = (&self.api, conn) {
+                        api.emit_to(conn, "panel", Json::obj().with("panel_id", pid.as_str()).with("type", "input").with("text", text));
                     }
                 }
             }
@@ -2709,8 +2710,8 @@ impl App {
                     let i = p.modes.iter().position(|m| *m == p.mode).map_or(0, |i| (i + 1) % p.modes.len());
                     p.mode = p.modes[i].clone();
                     let mode = p.mode.clone();
-                    if let Some(api) = &self.api {
-                        api.emit("panel", None, Json::obj().with("panel_id", pid.as_str()).with("type", "mode").with("mode", mode));
+                    if let (Some(api), Some(conn)) = (&self.api, conn) {
+                        api.emit_to(conn, "panel", Json::obj().with("panel_id", pid.as_str()).with("type", "mode").with("mode", mode));
                     }
                 }
             }
@@ -2869,15 +2870,23 @@ impl App {
         self.notice(wid, &msg, false, None);
     }
 
+    /// A panel's event, for the connection that made the panel and no
+    /// other: its input can be a token typed for one plugin.
+    fn emit_panel(&self, pid: &str, data: Json) {
+        if let (Some(api), Some(p)) = (&self.api, self.panels.get(pid)) {
+            api.emit_to(p.conn, "panel", data.with("panel_id", pid));
+        }
+    }
+
     pub fn panel_action(&mut self, pid: &str, msg: u64, action: &str) {
-        self.emit("panel", None, Json::obj().with("panel_id", pid).with("type", "action").with("message_id", msg).with("action_id", action));
+        self.emit_panel(pid, Json::obj().with("type", "action").with("message_id", msg).with("action_id", action));
     }
 
     pub fn panel_mode(&mut self, pid: &str, mode: &str) {
         if let Some(p) = self.panels.get_mut(pid) {
             p.mode = mode.to_string();
         }
-        self.emit("panel", None, Json::obj().with("panel_id", pid).with("type", "mode").with("mode", mode));
+        self.emit_panel(pid, Json::obj().with("type", "mode").with("mode", mode));
     }
 
     pub fn close_panel_ui(&mut self, wid: &str) {
@@ -3010,7 +3019,9 @@ impl App {
 
     fn destroy_panel(&mut self, pid: &str) {
         if let Some(p) = self.panels.remove(pid) {
-            self.emit("panel", None, Json::obj().with("panel_id", pid).with("type", "closed"));
+            if let Some(api) = &self.api {
+                api.emit_to(p.conn, "panel", Json::obj().with("panel_id", pid).with("type", "closed"));
+            }
             let wid = p.window_id.clone();
             if let Some(w) = self.win(&wid) {
                 if w.panel.as_deref() == Some(pid) {
@@ -3380,7 +3391,9 @@ impl App {
             }
             m if m.starts_with("panel.") => {
                 let pid = p.get("panel_id").as_str().unwrap_or("").to_string();
-                if !self.panels.contains_key(&pid) {
+                // A panel answers to the connection that made it; for the
+                // others it does not exist (the ids are p1, p2, …).
+                if self.panels.get(&pid).is_none_or(|pan| pan.conn != conn) {
                     return Some(Err(("not_found", format!("no panel {pid}"))));
                 }
                 let wid = self.panels[&pid].window_id.clone();
@@ -3507,7 +3520,7 @@ impl App {
                         self.relayout(&i);
                     }
                     if !visible {
-                        self.emit("panel", None, Json::obj().with("panel_id", pid.as_str()).with("type", "hidden"));
+                        self.emit_panel(&pid, Json::obj().with("type", "hidden"));
                     }
                 }
                 let wid_now = self.panels.get(&pid).map(|p| p.window_id.clone());

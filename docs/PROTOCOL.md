@@ -244,6 +244,11 @@ Panel events arrive on subscription kind `panel` (`notify.subscribe {kind:"panel
 (destroyed). The core never echoes input into the transcript — the plugin
 decides what to show. `panel.update` with `actions: []` removes buttons.
 
+A panel belongs to the connection that created it: its events go to that
+connection's `panel` subscriptions only (what is typed into a panel can be
+a secret meant for one plugin), and `panel.*` calls from any other
+connection answer `not_found`.
+
 ### The command palette (core behaviour)
 ⌘⇧P, the header's `commands` button, the plugins menu, or left ⌘ + right ⌘
 (and ⌥ + ⌘) open the **command palette**: a field, and under it the

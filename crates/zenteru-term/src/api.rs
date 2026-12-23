@@ -293,7 +293,17 @@ impl ApiServer {
 
     /// Deliver an event to every matching subscription.
     pub fn emit(&self, kind: &str, session_id: Option<&str>, data: Json) {
-        let subs: Vec<Subscription> = self.shared.subs.lock().unwrap().iter().filter(|s| s.kind == kind).cloned().collect();
+        self.deliver(None, kind, session_id, data);
+    }
+
+    /// Deliver an event to the matching subscriptions of one connection
+    /// only: what is typed into a plugin's panel is for that plugin.
+    pub fn emit_to(&self, conn: ConnId, kind: &str, data: Json) {
+        self.deliver(Some(conn), kind, None, data);
+    }
+
+    fn deliver(&self, only: Option<ConnId>, kind: &str, session_id: Option<&str>, data: Json) {
+        let subs: Vec<Subscription> = self.shared.subs.lock().unwrap().iter().filter(|s| s.kind == kind && only.is_none_or(|c| c == s.conn)).cloned().collect();
         for s in subs {
             if let (Some(want), Some(have)) = (&s.session_id, session_id) {
                 if want != have && want != "all" {
@@ -805,6 +815,32 @@ mod tests {
         plugin.send(&format!(r#"{{"id":"{late}","result":{{}}}}"#));
         plugin.call(r#"{"id":3,"method":"notify.unsubscribe","params":{"subscription":0}}"#);
         assert!(srv.poll().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_to_reaches_one_connection_only() {
+        let dir = scratch("emitto");
+        let srv = ApiServer::start(&dir, "secret".into(), "0").unwrap();
+        let sub = r#"{"id":1,"method":"notify.subscribe","params":{"kind":"panel"}}"#;
+        let (mut owner, mut other) = (Client::hello(&srv), Client::hello(&srv));
+        assert!(owner.call(sub).get("error").is_null() && other.call(sub).get("error").is_null());
+        // The owner's connection id: it registers, the app hears from whom.
+        owner.call(r#"{"id":2,"method":"rpc.register","params":{"handler":"h","kind":"function"}}"#);
+        let mut conn = None;
+        wait("the registration", || {
+            conn = srv.poll().into_iter().find_map(|i| match i {
+                Incoming::Request { conn, .. } => Some(conn),
+                _ => None,
+            });
+            conn.is_some()
+        });
+        srv.emit_to(conn.unwrap(), "panel", Json::obj().with("type", "input").with("text", "TOKEN=hunter2"));
+        srv.emit("panel", None, Json::obj().with("type", "closed"));
+        assert_eq!(owner.recv().unwrap().get("data").get("text").as_str(), Some("TOKEN=hunter2"));
+        assert_eq!(owner.recv().unwrap().get("data").get("type").as_str(), Some("closed"));
+        // The other subscriber sees the broadcast, and nothing before it.
+        assert_eq!(other.recv().unwrap().get("data").get("type").as_str(), Some("closed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

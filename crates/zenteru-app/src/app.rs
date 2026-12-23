@@ -29,6 +29,8 @@ pub const TRAFFIC_LIGHTS_PT: f64 = 78.0;
 /// that never holds a tab, however many there are: the window is dragged
 /// by it.
 pub const BAR_GRIP_PT: f64 = 64.0;
+/// How long a tab that isn't showing wears 🔔 after its bell rang.
+pub const BELL_SHOWN: Duration = Duration::from_millis(1200);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -97,6 +99,8 @@ pub struct TabDrag {
 pub struct Hits {
     /// (tab id, x, w) in pixels.
     pub tabs: Vec<(String, f32, f32)>,
+    /// (tab id, the title drawn for it).
+    pub titles: Vec<(String, String)>,
     pub close: Vec<(String, f32, f32, f32, f32)>,
     pub new_tab: (f32, f32, f32, f32),
     /// Header buttons: `commands` and `settings`.
@@ -941,7 +945,7 @@ impl App {
                 let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
                 // A window nobody can see is not drawn: it stays dirty, and
                 // the first tick after it shows again draws it.
-                (w.dirty || w.tabs.iter().any(|t| t.session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire)))) && w.handle.is_visible()
+                (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible()
             };
             if needs {
                 crate::ui::draw(self, &id);
@@ -978,8 +982,10 @@ impl App {
         let mut exited = Vec::new();
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
-        let mut background_changed: Vec<String> = Vec::new();
-        let mut notices_changed: Vec<String> = Vec::new();
+        // (window, tab) of the sessions that printed, and the windows to
+        // draw again for another reason.
+        let mut printed: Vec<(String, String)> = Vec::new();
+        let mut redraw: Vec<String> = Vec::new();
         for sid in sids {
             let Some(s) = self.sessions.get_mut(&sid) else { continue };
             if s.s.exited.load(Ordering::Acquire) {
@@ -1012,7 +1018,12 @@ impl App {
             // password warnings below would miss the last keystroke).
             let changed = s.s.dirty.swap(false, Ordering::AcqRel);
             if changed {
-                background_changed.push(s.window_id.clone());
+                printed.push((s.window_id.clone(), s.tab_id.clone()));
+            }
+            // The bell on a tab's title goes away by itself.
+            if s.bell.is_some_and(|b| b.elapsed() >= BELL_SHOWN) {
+                s.bell = None;
+                redraw.push(s.window_id.clone());
             }
             if changed {
                 // Warnings depend on what's on screen.
@@ -1063,11 +1074,15 @@ impl App {
                 match e {
                     Event::Title(t) => {
                         s.title = t;
+                        redraw.push(s.window_id.clone());
                         if let Some(api) = &self.api {
                             api.emit("layout", None, Json::obj());
                         }
                     }
-                    Event::Bell => s.bell = Some(Instant::now()),
+                    Event::Bell => {
+                        s.bell = Some(Instant::now());
+                        redraw.push(s.window_id.clone());
+                    }
                     Event::Clipboard(t) => platform::set_clipboard_text(&t),
                     Event::Cwd(_) => {}
                     Event::Notify(t, b) => platform::notify(&t, &b),
@@ -1079,7 +1094,7 @@ impl App {
                     }
                     Event::Prompt(p) => {
                         if self.notices.on_prompt(&s.tab_id, p) {
-                            notices_changed.push(s.window_id.clone());
+                            redraw.push(s.window_id.clone());
                         }
                         if p == PromptPhase::Running {
                             if let Some(c) = &cmd {
@@ -1134,8 +1149,15 @@ impl App {
             }
             self.last_screen_emit = Instant::now();
         }
+        // What a tab prints shows only while it is the window's active
+        // tab. In any other tab it changes the picture only through what
+        // the tab bar says about it: its title (the job running in it,
+        // when the program set none), and a question bar's list of jobs.
+        let asking = self.close_guard.asking();
         for w in &mut self.windows {
-            if background_changed.contains(&w.id) || notices_changed.contains(&w.id) {
+            let showing = |tid: &str| w.tabs.get(w.active).is_some_and(|t| t.id == tid);
+            let retitled = |tid: &str| w.tabs.iter().find(|t| t.id == tid).is_some_and(|t| !w.hits.titles.iter().any(|(id, title)| id == tid && *title == crate::ui::tab_title(t, &self.sessions)));
+            if redraw.contains(&w.id) || printed.iter().any(|(wid, tid)| *wid == w.id && (asking || showing(tid) || retitled(tid))) {
                 w.dirty = true;
             }
         }

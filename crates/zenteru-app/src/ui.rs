@@ -34,7 +34,7 @@ const DIM: Rgb = Rgb(156, 151, 189);
 const ALERT_BG: Rgb = Rgb(90, 31, 42);
 
 /// A tab's title: its own, the program's, or the job running in it.
-fn tab_title(tab: &Tab, sessions: &std::collections::HashMap<String, Sess>) -> String {
+pub fn tab_title(tab: &Tab, sessions: &std::collections::HashMap<String, Sess>) -> String {
     if let Some(t) = tab.title.clone().filter(|t| !t.is_empty()) {
         return t;
     }
@@ -293,8 +293,9 @@ pub fn draw(app: &mut App, wid: &str) {
             }
         }
         let title = tab_title(tab, sessions);
+        hits.titles.push((tab.id.clone(), title.clone()));
         let pw = sess.is_some_and(|ss| ss.pwd.active);
-        let bell = sess.and_then(|ss| ss.bell).is_some_and(|b| b.elapsed().as_millis() < 1200);
+        let bell = sess.and_then(|ss| ss.bell).is_some_and(|b| b.elapsed() < crate::app::BELL_SHOWN);
         // Every tab shows its ×, not only on hover, while there is room for
         // a title beside it. Tabs narrower than that keep the title: the
         // active one still has its ×, the others close from their menu

@@ -388,6 +388,20 @@ impl Terminal {
     /// start of the cursor's logical line) to the end of that logical line,
     /// plus the cursor's grapheme index in it.
     pub fn edit_line(&self) -> (String, usize) {
+        self.edit_line_over(u64::MAX).unwrap_or_default()
+    }
+
+    /// `edit_line`, or `None` when the rows the line runs over hold more
+    /// than `max_cells` cells. For callers that ask after every burst of
+    /// output: megabytes printed without a line break are one logical line
+    /// under the cursor, no command line, and gathering them takes tens of
+    /// milliseconds.
+    pub fn edit_line_up_to(&self, max_cells: usize) -> Option<(String, usize)> {
+        self.edit_line_over((max_cells / self.cols) as u64)
+    }
+
+    /// `edit_line` if the line runs over at most `max_rows` rows.
+    fn edit_line_over(&self, max_rows: u64) -> Option<(String, usize)> {
         let (cy, cx) = self.cursor_abs();
         let start = match self.prompt.input_start {
             Some(s) if self.prompt.phase == PromptPhase::Editing && s <= (cy, cx) => s,
@@ -395,6 +409,9 @@ impl Terminal {
                 let mut l = cy;
                 while l > self.dropped && self.line(l - 1).is_some_and(|r| r.wrapped) {
                     l -= 1;
+                    if cy - l >= max_rows {
+                        return None;
+                    }
                 }
                 (l, 0)
             }
@@ -403,11 +420,14 @@ impl Terminal {
         while self.line(end_line).is_some_and(|r| r.wrapped) {
             end_line += 1;
         }
+        if end_line - start.0 >= max_rows {
+            return None;
+        }
         let before = self.text_range(start, (cy, cx));
         let mut all = self.text_range(start, (end_line, self.cols));
         all.truncate(all.trim_end_matches(' ').len());
         let cursor = zenteru_text::text::grapheme_count(&before);
-        (all, cursor)
+        Some((all, cursor))
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -2492,6 +2512,22 @@ mod tests {
         t.feed(b"\x1b[3C\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
         assert_eq!(t.prompt.command.as_deref(), Some("ls -la"));
         assert_eq!(t.prompt.exit_status, Some(0));
+    }
+
+    #[test]
+    fn edit_line_up_to_a_size() {
+        // A command line, wrapped over three rows: the same either way.
+        let mut t = term(10, 4, "\x1b]133;A\x07$ \x1b]133;B\x07echo 0123456789 한글 abc");
+        assert_eq!(t.edit_line(), ("echo 0123456789 한글 abc".to_string(), 22));
+        assert_eq!(t.edit_line_up_to(1 << 16), Some(t.edit_line()));
+        assert_eq!(t.edit_line_up_to(30), Some(t.edit_line()));
+        assert_eq!(t.edit_line_up_to(29), None);
+        // Output without a line break is one logical line however long.
+        t.feed(b"\r\n\x1b]133;C\x07");
+        t.feed(&[b'x'; 5000]);
+        assert_eq!(t.edit_line().0.len(), 5000);
+        assert!(t.edit_line_up_to(4999).is_none());
+        assert_eq!(t.edit_line_up_to(5000).map(|e| e.0.len()), Some(5000));
     }
 
     #[test]

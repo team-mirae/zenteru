@@ -966,6 +966,8 @@ impl App {
     }
 
     fn poll_sessions(&mut self) {
+        /// The longest line compared with remembered passwords, in cells.
+        const EDIT_LINE_CELLS: usize = 1 << 16;
         let mut exited = Vec::new();
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
@@ -1007,7 +1009,7 @@ impl App {
             }
             if changed {
                 // Warnings depend on what's on screen.
-                let (line_before_cursor, edit) = {
+                let (line_before_cursor, edit, alt, cur_line, editing) = {
                     let t = s.s.term.lock().unwrap();
                     let row = t.screen().get(t.cursor.y).map(|r| {
                         let mut txt = String::new();
@@ -1018,13 +1020,13 @@ impl App {
                         }
                         txt
                     });
-                    (row.unwrap_or_default(), t.edit_line().0)
+                    // The line is only compared with remembered passwords.
+                    // This runs after every burst of output: megabytes
+                    // printed without a line break are no command line.
+                    let edit = if self.secrets.is_empty() { None } else { t.edit_line_up_to(EDIT_LINE_CELLS) };
+                    (row.unwrap_or_default(), edit.unwrap_or_default().0, t.alt_screen(), t.cursor_abs().0, t.prompt.phase == PromptPhase::Editing)
                 };
                 let echo = s.s.echo_on();
-                let (alt, cur_line, editing) = {
-                    let t = s.s.term.lock().unwrap();
-                    (t.alt_screen(), t.cursor_abs().0, t.prompt.phase == PromptPhase::Editing)
-                };
                 if echo || alt || (s.raw_pw && (cur_line != s.raw_pw_line || (editing && s.last_phase != PromptPhase::Editing))) {
                     s.raw_pw = false;
                 } else if !s.raw_pw

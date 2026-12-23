@@ -489,11 +489,13 @@ fn resize_section(o: &Opts) {
 }
 
 fn editline_section(o: &Opts) {
-    println!("## editline: what the app asks after every burst of output (Terminal::edit_line), {}x{}", o.cols, o.rows);
-    println!("{:<34} {:>12} {:>12}", "screen", "ms", "chars");
-    let cases: [(&str, Box<dyn Fn(&mut Terminal)>); 3] = [
+    println!("## editline: what the app asked after every burst of output (Terminal::edit_line) and asks");
+    println!("   now when a password is remembered (edit_line_up_to 65536 cells), {}x{}", o.cols, o.rows);
+    println!("{:<34} {:>12} {:>12} {:>14}", "screen", "ms", "chars", "up_to: ms");
+    let cases: [(&str, Box<dyn Fn(&mut Terminal)>); 4] = [
         ("shell prompt", Box::new(|t| t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07git commit -m 'message'"))),
         ("cat of a file, short lines", Box::new(|t| fill(t, "shell", 12_000))),
+        ("a 60,000-character command line", Box::new(|t| t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07echo {}", "word ".repeat(12_000)).as_bytes()))),
         (
             "cat of one 6 MB line, no newline",
             Box::new(|t| {
@@ -509,7 +511,10 @@ fn editline_section(o: &Opts) {
         f(&mut t);
         let mut n = 0;
         let (ms, _, _) = time_ms(o.runs.min(5), || n = t.edit_line().0.chars().count());
-        println!("{:<34} {:>12.3} {:>12}", label, ms, n);
+        let (capped, _, _) = time_ms(o.runs.min(5), || {
+            std::hint::black_box(t.edit_line_up_to(1 << 16));
+        });
+        println!("{:<34} {:>12.3} {:>12} {:>14.4}", label, ms, n, capped);
     }
 }
 

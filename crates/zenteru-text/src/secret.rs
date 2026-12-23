@@ -83,6 +83,11 @@ impl SecretMemory {
         }
     }
 
+    /// Nothing is remembered: no line can match.
+    pub fn is_empty(&self) -> bool {
+        self.prints.is_empty()
+    }
+
     /// Does `line` contain a remembered secret as a whitespace-separated word
     /// or as the whole line?
     pub fn matches(&self, line: &str) -> bool {
@@ -118,7 +123,9 @@ mod tests {
     #[test]
     fn remembers_without_storing() {
         let mut m = SecretMemory::new(42);
+        assert!(m.is_empty());
         m.remember("hunter22");
+        assert!(!m.is_empty());
         assert!(m.matches("hunter22"));
         assert!(m.matches("  echo hunter22 "));
         assert!(!m.matches("hunter2"));

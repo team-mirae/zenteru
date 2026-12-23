@@ -10,9 +10,14 @@
 #   ZENTERU_VERSION=v0.1.0      install that release instead of the latest
 #   ZENTERU_APP_DIR=/path       where zenteru.app goes
 #   ZENTERU_BIN_DIR=/path       where the `zenteru` symlink goes ("" to skip)
+#   ZENTERU_NO_REGISTER=1       don't tell launch services about the app (tests)
 
 set -eu
 
+# One { group } down to the last line: sh reads a group to its closing brace
+# before it runs any of it, so a download cut short (curl … | sh) is a syntax
+# error that runs nothing, not the first half of an install.
+{
 REPO="team-mirae/zenteru"
 VERSION="${ZENTERU_VERSION:-latest}"
 ASSET="zenteru-macos-universal.zip"
@@ -75,7 +80,8 @@ if ! ditto "$tmp/x/zenteru.app" "$APP_DIR/zenteru.app"; then
 fi
 rm -rf "$APP_DIR/zenteru.app.old"
 xattr -dr com.apple.quarantine "$APP_DIR/zenteru.app" 2>/dev/null || true
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR/zenteru.app" 2>/dev/null || true
+[ -n "${ZENTERU_NO_REGISTER:-}" ] ||
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR/zenteru.app" 2>/dev/null || true
 
 if [ -n "$BIN_DIR" ]; then
     mkdir -p "$BIN_DIR"
@@ -92,3 +98,5 @@ if [ -n "$BIN_DIR" ]; then
             ;;
     esac
 fi
+exit 0
+}

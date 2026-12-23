@@ -270,6 +270,15 @@ mod tests {
         assert!(!looks_like_installer(""));
     }
 
+    /// install.sh itself, run against a made-up release in a scratch folder
+    /// (scripts/test_install.sh): no network, nothing outside that folder.
+    #[test]
+    fn the_installer_passes_its_own_tests() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_install.sh");
+        let out = Command::new("/bin/sh").arg(&script).output().expect("run scripts/test_install.sh");
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
     #[test]
     fn unwritable_folder_is_explained() {
         let dir = std::env::temp_dir().join(format!("zenteru-update-test-{}", std::process::id()));

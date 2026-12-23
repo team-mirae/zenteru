@@ -1,0 +1,168 @@
+#!/bin/sh
+# Tests for install.sh, against a made-up release in a scratch folder.
+#
+#   scripts/test_install.sh [path/to/install.sh]
+#
+# Nothing here touches the network, /Applications, your home folder or launch
+# services: curl is a stub that hands out the made-up release, and every run
+# of the installer gets ZENTERU_APP_DIR, ZENTERU_BIN_DIR and HOME inside the
+# scratch folder (a fresh mktemp -d, removed at the end). `cargo test` runs
+# this (crates/zenteru-app/src/update.rs).
+set -eu
+
+root="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+installer="${1:-$root/install.sh}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+checks=0
+fails=0
+
+# check WHAT COMMAND…: COMMAND must succeed.
+check() {
+    what="$1"
+    shift
+    checks=$((checks + 1))
+    if ! "$@" >/dev/null 2>&1; then
+        fails=$((fails + 1))
+        echo "FAIL: $what"
+        [ ! -f "$dir/out" ] || sed 's/^/    | /' "$dir/out"
+    fi
+}
+only_the_app() { [ "$(ls -A "$1/Applications")" = "zenteru.app" ]; }
+is_new() { [ ! -e "$1/Applications/zenteru.app/Contents/old-marker" ] && [ -x "$1/Applications/zenteru.app/Contents/MacOS/zenteru" ]; }
+is_old() { [ -f "$1/Applications/zenteru.app/Contents/old-marker" ] && [ ! -e "$1/Applications/zenteru.app/Contents/half-copied" ]; }
+says() { grep -q -- "$1" "$dir/out"; }
+
+# release DIR VERSION [BODY]: DIR gets the zip and checksum of a signed
+# zenteru.app whose "binary" is a shell script (BODY, or one that prints
+# VERSION the way zenteru --version ends).
+release() {
+    app="$1/src/zenteru.app"
+    mkdir -p "$app/Contents/MacOS"
+    cat >"$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.mirae.zenteru.install-test</string>
+<key>CFBundleName</key><string>zenteru-install-test</string>
+<key>CFBundleExecutable</key><string>zenteru</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$2</string>
+</dict></plist>
+EOF
+    printf '#!/bin/sh\n%s\n' "${3:-echo \"zenteru test $2\"}" >"$app/Contents/MacOS/zenteru"
+    chmod 755 "$app/Contents/MacOS/zenteru"
+    codesign --force --sign - "$app" 2>/dev/null
+    pack "$1"
+}
+pack() {
+    rm -f "$1/zenteru-macos-universal.zip"
+    (cd "$1/src" && ditto -c -k --sequesterRsrc --keepParent zenteru.app ../zenteru-macos-universal.zip)
+    (cd "$1" && shasum -a 256 zenteru-macos-universal.zip >zenteru-macos-universal.zip.sha256)
+}
+
+# old_app CASE: an installed zenteru.app from before, with a file to tell it by.
+old_app() {
+    mkdir -p "$work/$1/Applications/zenteru.app/Contents/MacOS"
+    echo old >"$work/$1/Applications/zenteru.app/Contents/old-marker"
+}
+
+# stub DIR NAME: a stand-in for the command NAME, its script on stdin; put
+# DIR first on a run's PATH to use it.
+stub() {
+    mkdir -p "$work/$1"
+    cat >"$work/$1/$2"
+    chmod 755 "$work/$1/$2"
+}
+
+# install CASE RELEASE [VAR=value…]: run the installer the way curl … | sh
+# does (the script on stdin). Its output lands in $dir/out, its exit status
+# in $status.
+install() {
+    dir="$work/$1"
+    rel="$2"
+    shift 2
+    mkdir -p "$dir/home"
+    status=0
+    env PATH="$work/bin:$PATH" HOME="$dir/home" RELEASE="$rel" CURL_LOG="$dir/curl.log" \
+        ZENTERU_APP_DIR="$dir/Applications" ZENTERU_BIN_DIR="$dir/bin" ZENTERU_NO_REGISTER=1 "$@" \
+        sh <"${script:-$installer}" >"$dir/out" 2>&1 || status=$?
+}
+
+# curl: "downloads" the address's last part from $RELEASE.
+stub bin curl <<'EOF'
+#!/bin/sh
+echo "$*" >>"$CURL_LOG"
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        https://*) url="$1" ;;
+    esac
+    shift
+done
+if [ -z "$out" ] || [ ! -f "$RELEASE/${url##*/}" ]; then
+    echo "curl: (22) The requested URL returned error: 404" >&2
+    exit 22
+fi
+cp "$RELEASE/${url##*/}" "$out"
+EOF
+
+good="$work/release-good"
+release "$good" 9.9.9
+
+# A first install, the same again over it, and an update.
+install fresh "$good"
+check "a first install succeeds" [ "$status" -eq 0 ]
+check "a first install puts the app in place" is_new "$dir"
+check "a first install leaves nothing else behind" only_the_app "$dir"
+check "the command is linked to the app" [ "$(readlink "$dir/bin/zenteru")" = "$dir/Applications/zenteru.app/Contents/MacOS/zenteru" ]
+check "the installed version is reported" says "installed zenteru test 9.9.9"
+install fresh "$good"
+check "installing over the same version succeeds" [ "$status" -eq 0 ]
+check "installing over the same version leaves nothing else behind" only_the_app "$dir"
+
+old_app update
+install update "$good" ZENTERU_VERSION=v9.9.9
+check "an update succeeds" [ "$status" -eq 0 ]
+check "an update replaces the old app" is_new "$dir"
+check "an update leaves nothing else behind" only_the_app "$dir"
+
+# What must stop an install, each time with the old app left as it was.
+bad="$work/release-bad-sum"
+mkdir -p "$bad"
+cp "$good/zenteru-macos-universal.zip" "$bad/"
+echo "0000000000000000000000000000000000000000000000000000000000000000  zenteru-macos-universal.zip" >"$bad/zenteru-macos-universal.zip.sha256"
+old_app bad-sum
+install bad-sum "$bad"
+check "a wrong checksum stops the install" [ "$status" -ne 0 ]
+check "a wrong checksum keeps the old app" is_old "$dir"
+check "a wrong checksum leaves nothing else behind" only_the_app "$dir"
+
+tampered="$work/release-tampered"
+release "$tampered" 9.9.9
+echo 'echo tampered' >>"$tampered/src/zenteru.app/Contents/MacOS/zenteru"
+pack "$tampered"
+old_app tampered
+install tampered "$tampered"
+check "a broken signature stops the install" [ "$status" -ne 0 ]
+check "a broken signature keeps the old app" is_old "$dir"
+check "a broken signature leaves nothing else behind" only_the_app "$dir"
+
+# A download of the installer itself that stops part-way runs nothing.
+size=$(wc -c <"$installer")
+for part in 2 3 4 5 6 7 8 9; do
+    head -c $((size * part / 10)) "$installer" >"$work/cut.sh"
+    script="$work/cut.sh"
+    install "cut-$part" "$good"
+    check "an installer cut at $part/10 fails" [ "$status" -ne 0 ]
+    check "an installer cut at $part/10 does nothing" [ ! -e "$dir/Applications" ]
+    check "an installer cut at $part/10 downloads nothing" [ ! -e "$dir/curl.log" ]
+done
+script=""
+
+if [ "$fails" -ne 0 ]; then
+    echo "$fails of $checks checks failed"
+    exit 1
+fi
+echo "ok: $checks checks"

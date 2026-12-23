@@ -2505,6 +2505,7 @@ impl App {
             Target::Url(url) => self.open_externally(wid, url.clone(), url, false),
             Target::File(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), false),
             Target::Reveal(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), true),
+            Target::Unnamed(p) => self.notice(wid, &format!("not opened: this link leads to {}, which its text doesn't name", p.display()), true, None),
             Target::Dir(p) => {
                 self.new_tab(wid, None, Some(&p.to_string_lossy()), None);
             }

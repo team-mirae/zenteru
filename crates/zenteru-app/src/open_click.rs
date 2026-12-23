@@ -2,7 +2,9 @@
 //! a folder in a new tab, a script in a new tab after a countdown you can
 //! cancel, and any other file in its default app. A file that would launch
 //! something else when opened (a .terminal, .inetloc, .webloc, .jar, an
-//! alias) is shown in Finder instead.
+//! alias) is shown in Finder instead; and an OSC 8 link only runs a
+//! script, launches an application or opens a folder when its text names
+//! that file, as a path on screen does.
 //!
 //! What's under the pointer: an OSC 8 hyperlink if the cell has one, else
 //! the word there (soft-wrapped rows joined), with surrounding quotes and
@@ -25,14 +27,43 @@ pub enum Target {
     /// A file that launches something of its own choosing when opened
     /// (`LAUNCHERS`): it is shown in Finder instead.
     Reveal(PathBuf),
+    /// An OSC 8 link to something that would run, under text that does
+    /// not name it: refused.
+    Unnamed(PathBuf),
 }
 
 /// The target under absolute line `abs`, column `col`.
 pub fn target_at(t: &Terminal, abs: u64, col: usize, cwd: Option<&Path>) -> Option<Target> {
     if let Some(uri) = link_at(t, abs, col) {
-        return classify(&uri, cwd);
+        let target = classify(&uri, cwd)?;
+        // A link's text need not say where it goes, and for a page or a
+        // document that is the usual thing. But what runs (a script after
+        // its countdown, an application, the shell of a new tab in some
+        // folder) runs because the user read its name and clicked it, as
+        // with a path printed on screen: the text has to be that name.
+        let runs = match &target {
+            Target::Script(p) | Target::Dir(p) => Some(p),
+            Target::File(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) => Some(p),
+            _ => None,
+        };
+        if let Some(p) = runs.filter(|p| !names(&label_at(t, abs, col).unwrap_or_default(), p, cwd)) {
+            return Some(Target::Unnamed(p.clone()));
+        }
+        return Some(target);
     }
     classify(&word_at(t, abs, col)?, cwd)
+}
+
+/// Does a link's text name `path`: its file name, the end of its path,
+/// or a path that leads to it?
+fn names(label: &str, path: &Path, cwd: Option<&Path>) -> bool {
+    let word = trim_word(label.trim());
+    let l = word.trim_end_matches('/');
+    let rel = l.strip_prefix("./").unwrap_or(l);
+    if rel.is_empty() {
+        return false;
+    }
+    (!rel.starts_with('/') && path.ends_with(rel)) || matches!(classify(l, cwd), Some(Target::Script(p) | Target::Dir(p) | Target::File(p)) if p == path)
 }
 
 fn link_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
@@ -50,13 +81,14 @@ fn is_delim(s: &str) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '\u{2500}'..='\u{259F}')
 }
 
-/// The word around the click, over soft-wrapped rows, trimmed.
-fn word_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
+/// The cells of the logical line through `abs` (soft-wrapped rows joined,
+/// spacers skipped) as (text, link id), and the index of the clicked one.
+fn line_cells(t: &Terminal, abs: u64, col: usize) -> Option<(Vec<(String, u16)>, usize)> {
     let mut start = abs;
     while start > t.dropped && t.line(start - 1).is_some_and(|r| r.wrapped) {
         start -= 1;
     }
-    let mut cells: Vec<String> = Vec::new();
+    let mut cells: Vec<(String, u16)> = Vec::new();
     let mut at = None;
     let mut l = start;
     while let Some(row) = t.line(l) {
@@ -72,21 +104,36 @@ fn word_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
             }
             let mut s = String::new();
             c.push_text(&mut s);
-            cells.push(s);
+            cells.push((s, c.link));
         }
         if !row.wrapped {
             break;
         }
         l += 1;
     }
-    let at = at?;
-    if is_delim(&cells[at]) {
+    Some((cells, at?))
+}
+
+/// The word around the click, over soft-wrapped rows, trimmed.
+fn word_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
+    let (cells, at) = line_cells(t, abs, col)?;
+    if is_delim(&cells[at].0) {
         return None;
     }
-    let a = (0..at).rev().take_while(|&i| !is_delim(&cells[i])).last().unwrap_or(at);
-    let b = (at..cells.len()).take_while(|&i| !is_delim(&cells[i])).last().unwrap_or(at);
-    let word = trim_word(&cells[a..=b].concat());
+    let a = (0..at).rev().take_while(|&i| !is_delim(&cells[i].0)).last().unwrap_or(at);
+    let b = (at..cells.len()).take_while(|&i| !is_delim(&cells[i].0)).last().unwrap_or(at);
+    let word = trim_word(&cells[a..=b].iter().map(|c| c.0.as_str()).collect::<String>());
     (!word.is_empty()).then_some(word)
+}
+
+/// The text of the hyperlink under the click: the run of cells around it
+/// that carry the same link.
+fn label_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
+    let (cells, at) = line_cells(t, abs, col)?;
+    let id = cells[at].1;
+    let a = (0..at).rev().take_while(|&i| cells[i].1 == id).last().unwrap_or(at);
+    let b = (at..cells.len()).take_while(|&i| cells[i].1 == id).last().unwrap_or(at);
+    Some(cells[a..=b].iter().map(|c| c.0.as_str()).collect())
 }
 
 /// Drop wrapping brackets and trailing sentence punctuation; a closing
@@ -396,6 +443,32 @@ mod tests {
         assert_eq!(classify("notes", Some(&d)), Some(Target::Reveal(d.join("notes"))));
         std::fs::write(d.join("plain.txt"), "book").unwrap();
         assert_eq!(classify("plain.txt", Some(&d)), Some(Target::File(d.join("plain.txt"))));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_link_must_name_what_it_would_run() {
+        let d = scratch("named");
+        std::fs::write(d.join("run.sh"), "echo hi").unwrap();
+        std::fs::create_dir_all(d.join("Tool.app")).unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("doc.txt"), "hi").unwrap();
+        let link = |file: &str, text: &str| term(&format!("\x1b]8;;file://{}/{file}\x07{text}\x1b]8;;\x07 after", d.display()), 120);
+        let at = |t: &Terminal| target_at(t, 0, 2, Some(Path::new("/")));
+        // Text that says something else: nothing runs, launches or opens a shell.
+        assert_eq!(at(&link("run.sh", "https://docs.example.com/guide")), Some(Target::Unnamed(d.join("run.sh"))));
+        assert_eq!(at(&link("Tool.app", "click here")), Some(Target::Unnamed(d.join("Tool.app"))));
+        assert_eq!(at(&link("sub", "release notes")), Some(Target::Unnamed(d.join("sub"))));
+        // Text that is the file's name or path (ls --hyperlink, fd, eza): as before.
+        assert_eq!(at(&link("run.sh", "run.sh")), Some(Target::Script(d.join("run.sh"))));
+        assert_eq!(at(&link("run.sh", &format!("{}/run.sh", d.display()))), Some(Target::Script(d.join("run.sh"))));
+        assert_eq!(at(&link("Tool.app", "Tool.app")), Some(Target::File(d.join("Tool.app"))));
+        assert_eq!(at(&link("sub", "sub/")), Some(Target::Dir(d.join("sub"))));
+        // Only the linked text counts, not what touches it (ls -F's "*").
+        let t = term(&format!("\x1b]8;;file://{}/run.sh\x07run.sh\x1b]8;;\x07* x", d.display()), 120);
+        assert_eq!(at(&t), Some(Target::Script(d.join("run.sh"))));
+        // A document or a web page behind any text is the usual thing.
+        assert_eq!(at(&link("doc.txt", "the notes")), Some(Target::File(d.join("doc.txt"))));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

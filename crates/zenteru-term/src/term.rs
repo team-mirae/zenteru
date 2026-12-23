@@ -6,7 +6,8 @@
 //! character that does not fit at the right margin wraps (leaving a
 //! padding spacer that reflow knows to drop).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use zenteru_text::cwidth::char_width;
 
@@ -186,7 +187,10 @@ pub struct Terminal {
     events: Vec<Event>,
     /// Rows scrolled back from the bottom in the view.
     pub display_offset: usize,
-    links: Vec<String>,
+    /// Hyperlink targets (OSC 8): a cell's `link` is an index here, plus 1.
+    links: Vec<Arc<str>>,
+    /// The id each target has, so the same one is not stored twice.
+    link_ids: HashMap<Arc<str>, u16>,
     parser: Option<Parser>,
     last_char: Option<char>,
     rng: u64,
@@ -212,6 +216,13 @@ const DEFAULT_SCROLLBACK: usize = 10_000;
 
 /// Capability names answered per XTGETTCAP request; the rest are dropped.
 const MAX_TCAP_NAMES: usize = 64;
+
+/// Hyperlink targets (OSC 8) held at once; a cell names its target by a
+/// 16-bit id, and 0 is "no link".
+const MAX_LINKS: usize = u16::MAX as usize - 1;
+
+/// Longest hyperlink target taken (bytes); what browsers accept.
+const MAX_LINK_LEN: usize = 2083;
 
 /// Longest notification title and body (characters) taken from OSC 9 / 777.
 const MAX_NOTIFY_TITLE: usize = 128;
@@ -248,6 +259,7 @@ impl Terminal {
             events: Vec::new(),
             display_offset: 0,
             links: Vec::new(),
+            link_ids: HashMap::new(),
             parser: Some(Parser::new()),
             last_char: None,
             rng: crate::lineref::seed(),
@@ -294,7 +306,7 @@ impl Terminal {
     }
 
     pub fn link(&self, id: u16) -> Option<&str> {
-        id.checked_sub(1).and_then(|i| self.links.get(i as usize)).map(String::as_str)
+        id.checked_sub(1).and_then(|i| self.links.get(i as usize)).map(|l| &**l)
     }
 
     /// Absolute index of the first screen row.
@@ -958,13 +970,79 @@ impl Terminal {
     }
 
     fn reset(&mut self) {
-        let (c, r, px) = (self.cols, self.rows, self.cell_px);
+        let (c, r, px, limit) = (self.cols, self.rows, self.cell_px, self.scrollback_limit);
         let sb = std::mem::take(&mut self.scrollback);
         let dropped = self.dropped;
+        // The scrollback is kept, and its cells name their hyperlinks by
+        // id: the table stays with it, or the next link written would
+        // take id 1 and old text would point at it.
+        let links = (std::mem::take(&mut self.links), std::mem::take(&mut self.link_ids));
         *self = Terminal::new(c, r);
         self.scrollback = sb;
+        self.scrollback_limit = limit;
         self.dropped = dropped;
         self.cell_px = px;
+        (self.links, self.link_ids) = links;
+    }
+
+    /// The id of a hyperlink target, new or known; 0 (no link) for what
+    /// is not a URI: too long, or with control characters in it.
+    fn link_id(&mut self, uri: &str) -> u16 {
+        if uri.len() > MAX_LINK_LEN || uri.chars().any(char::is_control) {
+            return 0;
+        }
+        if let Some(&id) = self.link_ids.get(uri) {
+            return id;
+        }
+        if self.links.len() >= MAX_LINKS {
+            self.collect_links();
+        }
+        let uri: Arc<str> = Arc::from(uri);
+        self.links.push(uri.clone());
+        let id = self.links.len() as u16;
+        self.link_ids.insert(uri, id);
+        id
+    }
+
+    /// The link table is full: keep the targets that cells still name,
+    /// under new ids, and free the rest. A cell never comes out naming a
+    /// target other than the one it was written with (emptying the table
+    /// did that: old text then opened whatever was written next). With
+    /// more than half of the table still in use the cells lose their
+    /// links instead, so this stays rare however links are produced.
+    fn collect_links(&mut self) {
+        let mut used = vec![false; self.links.len() + 1];
+        self.each_link(|id| {
+            if let Some(u) = used.get_mut(*id as usize) {
+                *u = true;
+            }
+        });
+        let keep = used.iter().filter(|u| **u).count() <= MAX_LINKS / 2;
+        let mut remap = vec![0u16; used.len()];
+        self.link_ids.clear();
+        for (i, uri) in std::mem::take(&mut self.links).into_iter().enumerate() {
+            if keep && used[i + 1] {
+                self.links.push(uri.clone());
+                remap[i + 1] = self.links.len() as u16;
+                self.link_ids.insert(uri, self.links.len() as u16);
+            }
+        }
+        self.each_link(|id| *id = remap.get(*id as usize).copied().unwrap_or(0));
+    }
+
+    /// Every place a hyperlink id is held: cells on and off screen, and
+    /// the attributes text is written with.
+    fn each_link(&mut self, mut f: impl FnMut(&mut u16)) {
+        let rows = self.scrollback.iter_mut().chain(&mut self.primary).chain(&mut self.alt).chain(self.alt_stack.iter_mut().flat_map(|a| a.rows.iter_mut()));
+        for cell in rows.flat_map(|r| r.cells.iter_mut()) {
+            if cell.link != 0 {
+                f(&mut cell.link);
+            }
+        }
+        let cursors = [&mut self.cursor].into_iter().chain(self.saved.iter_mut().map(|s| &mut s.cursor)).chain(self.alt_stack.iter_mut().flat_map(|a| [&mut a.cursor, &mut a.saved.cursor]));
+        for c in cursors {
+            f(&mut c.attrs.link);
+        }
     }
 
     fn respond(&mut self, s: &str) {
@@ -1167,21 +1245,7 @@ impl Terminal {
             "8" => {
                 // OSC 8 ; params ; uri
                 let uri = rest.split_once(';').map_or("", |(_, u)| u);
-                if uri.is_empty() {
-                    self.cursor.attrs.link = 0;
-                } else {
-                    let id = match self.links.iter().position(|l| l == uri) {
-                        Some(i) => i + 1,
-                        None => {
-                            if self.links.len() >= u16::MAX as usize - 1 {
-                                self.links.clear();
-                            }
-                            self.links.push(uri.to_string());
-                            self.links.len()
-                        }
-                    };
-                    self.cursor.attrs.link = id as u16;
-                }
+                self.cursor.attrs.link = if uri.is_empty() { 0 } else { self.link_id(uri) };
             }
             "9" => self.events.push(Event::Notify(String::new(), plain_text(rest, MAX_NOTIFY_BODY))),
             "777" => {
@@ -2324,5 +2388,56 @@ mod tests {
         }
         assert!(notes[0].0.is_empty() && notes[0].1.starts_with("abcxx"));
         assert!(notes[1].0.starts_with("titlexx") && notes[1].1.starts_with("bodyxx"));
+    }
+
+    #[test]
+    fn hyperlinks_keep_the_targets_they_were_written_with() {
+        let target = |t: &Terminal| t.link(t.scrollback[0].cells[0].link).map(String::from);
+        let mut t = term(20, 2, "\x1b]8;;https://good.example/\x07safe\x1b]8;;\x07\r\n\r\n\r\n");
+        assert_eq!(target(&t).as_deref(), Some("https://good.example/"));
+        // A reset keeps the scrollback but emptied the link table, so the
+        // next OSC 8 took id 1 and the old text pointed at the new target.
+        t.feed(b"\x1bc\x1b]8;;https://evil.example/\x07x\x1b]8;;\x07");
+        assert_eq!(target(&t).as_deref(), Some("https://good.example/"));
+        // A full table was emptied the same way. Now it keeps what cells
+        // still use, and frees the rest.
+        for i in 0..70_000 {
+            t.feed(format!("\x1b]8;;x:{i}\x07").as_bytes());
+        }
+        assert_eq!(target(&t).as_deref(), Some("https://good.example/"));
+        t.feed(b"\x1b]8;;https://new.example/\x07n");
+        assert_eq!(t.link(t.screen()[0].cells[1].link), Some("https://new.example/"));
+        assert_eq!(t.link(t.screen()[0].cells[0].link), Some("https://evil.example/"));
+        // Collected once, when it was full: the unused targets went.
+        assert!(t.links.len() < 5000, "{} targets held", t.links.len());
+    }
+
+    #[test]
+    fn hyperlinks_refuse_what_is_not_a_uri() {
+        // Longer than any real URI, or with control characters in it.
+        let long = format!("\x1b]8;;https://e.example/{}\x07L\x1b]8;;\x07", "a".repeat(3000));
+        let t = term(20, 2, &(long + "\x1b]8;;https://e.example/\rx\x07C\x1b]8;;https://ok.example/\x07K"));
+        let ids: Vec<u16> = t.screen()[0].cells[..3].iter().map(|c| c.link).collect();
+        assert_eq!((ids[0], ids[1]), (0, 0));
+        assert_eq!(t.link(ids[2]), Some("https://ok.example/"));
+    }
+
+    #[test]
+    fn a_table_full_of_live_hyperlinks_unlinks_them() {
+        // Every target still on screen or in scrollback: nothing can be
+        // freed, so the cells lose their links (never gain another's).
+        let mut t = Terminal::new(200, 2);
+        t.scrollback_limit = 1000;
+        for i in 0..MAX_LINKS + 10 {
+            t.feed(format!("\x1b]8;;x:{i}\x07k").as_bytes());
+        }
+        let on_screen = |t: &Terminal, id: u16| t.screen().iter().chain(t.scrollback.iter()).flat_map(|r| r.cells.iter()).filter(|c| c.link == id).count();
+        for id in 1..=t.links.len() as u16 {
+            let uri = t.link(id).unwrap().to_string();
+            let n: usize = uri[2..].parse().unwrap();
+            assert!(n >= MAX_LINKS, "{uri} survived, so it must be one written after the table was emptied");
+            assert_eq!(on_screen(&t, id), 1);
+        }
+        assert!(t.links.len() <= 10);
     }
 }

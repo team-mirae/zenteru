@@ -382,3 +382,74 @@ fn image_drop_cost() {
         encode + clone + serialise
     );
 }
+
+/// The real Python client against the real server: what a plugin waits for
+/// a small answer and for a screen of text. The server side answers at
+/// once (no tick), so this is the cost of the two ends and the socket.
+/// Needs python3 on PATH; the client is the one in python/zenteru.
+#[test]
+#[ignore]
+fn python_client_round_trips() {
+    let d = dir("py");
+    let srv = ApiServer::start(&d, "c".into(), "0").unwrap();
+    let sock = srv.socket_path.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let (screen, scrollback) = (screen_reply(118), screen_reply(10_000));
+    let answer = std::thread::spawn(move || {
+        while !stop2.load(Ordering::Acquire) {
+            for inc in srv.poll() {
+                if let Incoming::Request { conn, id, method, params } = inc {
+                    let r = match (method.as_str(), params.get("count").is_null()) {
+                        ("session.get_screen", true) => screen.clone(),
+                        ("session.get_screen", false) => scrollback.clone(),
+                        _ => Json::obj().with("value", "x"),
+                    };
+                    srv.reply(conn, &id, Ok(r));
+                }
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    });
+    let script = r#"
+import asyncio, time
+import zenteru
+
+async def main():
+    conn = await zenteru.Connection.async_create(name="bench")
+    out = []
+    for label, method, params, n in (
+        ("a variable", "session.get_variable", {"session_id": "s1"}, 2000),
+        ("a screen (81 KB)", "session.get_screen", {"session_id": "s1"}, 500),
+        ("10000 lines (6.9 MB)", "session.get_screen", {"session_id": "s1", "count": 10000}, 5),
+    ):
+        best = float("inf")
+        for _ in range(3):
+            t = time.perf_counter()
+            for _ in range(n):
+                await conn.async_call(method, params)
+            best = min(best, (time.perf_counter() - t) / n)
+        out.append(f"{label} {best * 1e6:.0f} us")
+    print("; ".join(out))
+    await conn.async_close()
+
+asyncio.run(main())
+"#;
+    let python_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python");
+    let out = std::process::Command::new("python3")
+        .args(["-c", script])
+        .env("PYTHONPATH", &python_dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("ZENTERU_API_SOCKET", &sock)
+        .env("ZENTERU_COOKIE", "c")
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::Release);
+    answer.join().unwrap();
+    println!(
+        "bench: python_client_round_trips (answers come at once): {}{}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -121,6 +121,7 @@ impl ApiServer {
                 if !same_user(&stream) {
                     continue;
                 }
+                roomy(&stream);
                 let id = next;
                 next += 1;
                 let (Ok(w), Ok(hangup)) = (stream.try_clone(), stream.try_clone()) else { continue };
@@ -340,6 +341,24 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Give a connection socket buffers of 1 MiB. The default is 8 KiB each
+/// way: a screen of text crossed in ten pieces and a dropped image in a
+/// thousand, each piece a wake-up of the writer here and of the plugin's
+/// event loop.
+fn roomy(s: &UnixStream) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    let size: i32 = 1 << 20;
+    for name in [SO_SNDBUF, SO_RCVBUF] {
+        unsafe { setsockopt(s.as_raw_fd(), SOL_SOCKET, name, &size, 4) };
+    }
+}
+
 /// Only accept peers running as our own user.
 fn same_user(s: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
@@ -432,12 +451,13 @@ mod tests {
         let (_stalled, _unread) = subscriber(&srv, "layout");
         let (_w, mut healthy) = subscriber(&srv, "layout");
         assert!(matches!(srv.poll().as_slice(), []));
-        // Far more than the socket buffers (8 KiB each way) and the limit
-        // hold. Sending used to block here for good.
+        // 5 MB: far more than the socket buffers (1 MiB each way) and the
+        // limit hold. Sending used to block here for good.
+        let pad = "x".repeat(1000);
         let t = std::time::Instant::now();
         let mut line = String::new();
         for i in 0..5000 {
-            srv.emit("layout", None, Json::obj().with("n", i));
+            srv.emit("layout", None, Json::obj().with("n", i).with("pad", pad.as_str()));
             // The subscriber that reads gets every event, in order.
             line.clear();
             healthy.read_line(&mut line).unwrap();

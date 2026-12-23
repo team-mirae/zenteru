@@ -7,6 +7,12 @@ pub fn char_width(c: char) -> usize {
     if (c as u32) < 0x7f {
         return if (c as u32) < 0x20 { 0 } else { 1 };
     }
+    // Hangul syllables, the CJK ideographs and kana are two columns under
+    // either width rule, and most of what a Korean or Japanese screen holds:
+    // no need to encode them and walk the width tables.
+    if matches!(c as u32, 0xAC00..=0xD7A3 | 0x4E00..=0x9FFF | 0x3041..=0x3096 | 0x30A0..=0x30FF) {
+        return 2;
+    }
     let mut buf = [0u8; 4];
     let s = c.encode_utf8(&mut buf);
     // Combining marks and zero-width joiners report 0 from unicode-width.
@@ -30,6 +36,16 @@ fn is_zero_width(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shortcut_for_hangul_han_and_kana_agrees_with_the_tables() {
+        for u in (0xAC00..=0xD7A3u32).chain(0x4E00..=0x9FFF).chain(0x3041..=0x3096).chain(0x30A0..=0x30FF) {
+            let c = char::from_u32(u).unwrap();
+            let mut buf = [0u8; 4];
+            assert!(!is_zero_width(c), "U+{u:04X}");
+            assert_eq!(grapheme_width(c.encode_utf8(&mut buf), 0).min(2), 2, "U+{u:04X}");
+        }
+    }
 
     #[test]
     fn widths() {

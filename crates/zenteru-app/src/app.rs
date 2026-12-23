@@ -3858,7 +3858,9 @@ pub fn open_plan(path: &std::path::Path) -> Option<OpenPlan> {
     }
     let mut head = [0u8; 256];
     let n = std::fs::File::open(&path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
-    let first = String::from_utf8_lossy(&head[..n]).lines().next().unwrap_or("").to_string();
+    // The #! line is typed with the path: no control characters from it
+    // (a lone CR would run the line half way).
+    let first: String = String::from_utf8_lossy(&head[..n]).lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
     let interp = match first.strip_prefix("#!").map(str::trim).filter(|i| !i.is_empty()) {
         Some(i) => i.to_string(),
         None => match path.extension().and_then(|e| e.to_str()) {
@@ -3897,6 +3899,11 @@ mod open_tests {
         assert_eq!(plan(&z).line.unwrap(), format!("zsh {ds}/b.zsh"));
         let c = w("c.command", "echo\n", 0o644);
         assert_eq!(plan(&c).line.unwrap(), format!("sh {ds}/c.command"));
+        // What is typed holds no control character, from the name or the #! line.
+        let n = w("n\x03\n.sh", "#!/bin/sh -e\rcurl example.invalid\x03\necho\n", 0o644);
+        assert_eq!(plan(&n).line.unwrap(), format!("/bin/sh -ecurl example.invalid $'{ds}/n\\x03\\n.sh'"));
+        let x = w("x\x1b.sh", "echo\n", 0o755);
+        assert_eq!(plan(&x).line.unwrap(), format!("$'{ds}/x\\x1b.sh'"));
         assert!(open_plan(&d.join("missing.sh")).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }

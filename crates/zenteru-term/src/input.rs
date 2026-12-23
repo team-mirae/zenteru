@@ -295,9 +295,38 @@ pub fn encode_paste(text: &str, modes: &Modes) -> Vec<u8> {
 }
 
 /// Quote a path for a POSIX shell, leaving it bare when that's safe.
+///
+/// The result is typed into a line editor, so a control character in it
+/// must never arrive raw: inside quotes or not, ^C drops the line typed so
+/// far and a line break runs what follows. A string with one is written as
+/// `$'…'` with escapes instead (zsh, bash, ksh).
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "/._-+,:@%".contains(c)) {
         return s.to_string();
+    }
+    if s.chars().any(char::is_control) {
+        let mut out = String::from("$'");
+        for c in s.chars() {
+            match c {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                // Old bash expands history inside $'…'.
+                '!' => out.push_str("\\x21"),
+                '\0' => {}
+                c if c.is_control() => {
+                    let mut b = [0u8; 4];
+                    for byte in c.encode_utf8(&mut b).bytes() {
+                        out.push_str(&format!("\\x{byte:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
     }
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -362,6 +391,27 @@ mod tests {
         assert_eq!(encode_paste("a\x03b\x1ac\x1cd\x7f\te\r\nf\u{9b}g\0한글 ok", &m), "\x1b[200~abcd\te\rfg한글 ok\x1b[201~".as_bytes());
         // Not bracketed: typed as it is, as before.
         assert_eq!(encode_paste("a\x03\nb", &Modes::default()), b"a\x03\rb");
+    }
+
+    #[test]
+    fn quoting_never_types_a_control_character() {
+        // A quoted path is typed into a line editor. A file named like
+        // this, dropped on a prompt, used to arrive with its ^C (which drops
+        // the line typed so far) and its line break (which runs the rest).
+        let name = "/tmp/a'\x03b\nc d\\e!\t\r\x1b[201~\x7f\u{9b}한";
+        let q = shell_quote(name);
+        assert!(!q.chars().any(char::is_control), "{q:?}");
+        assert_eq!(q, "$'/tmp/a\\'\\x03b\\nc d\\\\e\\x21\\t\\r\\x1b[201~\\x7f\\xc2\\x9b한'");
+        // zsh and bash read it back as the same bytes.
+        for sh in ["/bin/zsh", "/bin/bash"] {
+            if std::path::Path::new(sh).exists() {
+                let out = std::process::Command::new(sh).arg("-c").arg(format!("printf %s {q}")).output().unwrap();
+                assert_eq!(out.stdout, name.as_bytes(), "{sh}");
+            }
+        }
+        // Names without control characters are quoted as before.
+        assert_eq!(shell_quote("/tmp/a b's.png"), "'/tmp/a b'\\''s.png'");
+        assert_eq!(shell_quote("/tmp/한글.png"), "/tmp/한글.png");
     }
 
     #[test]

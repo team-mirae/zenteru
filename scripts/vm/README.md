@@ -71,6 +71,29 @@ $Z exec 'cat /tmp/zenteru.log'
 $Z deploy --app dist/zenteru.app         # test a bundle built elsewhere (e.g. a universal release)
 ```
 
+## Measuring the frame loop
+
+`perf.py` runs in the VM: it reads zenteru's frame counters (`debug.state`
+→ `perf`) and the process's CPU time and wakeups twice, some seconds apart,
+and prints the rates in between as JSON. `tui.py` is a stand-in for a
+full-screen program: it repaints the alternate screen (ASCII, 한글, かな)
+at a given rate, wholly or in part.
+
+```sh
+$Z exec python3 - 20 < scripts/vm/perf.py          # what 20 idle seconds cost
+$Z exec /bin/sh -c 'cat > /tmp/tui.py' < scripts/vm/tui.py
+$Z type --send 'python3 /tmp/tui.py 30 0.05'$'\n'  # 30 repaints a second, 5% of the rows each
+$Z exec python3 - 10 < scripts/vm/perf.py
+```
+
+`ticks_per_s` is how often the main loop ran, `frames_per_s` how many
+frames it built, `build_ms` / `render_ms` / `drawable_ms` the main
+thread's time per frame (queueing it, the renderer, and of that the wait
+for a drawable), `idle_wakeups_per_s` the kernel's count for the process.
+The VM's GPU is paravirtualised: trust the counts and the CPU times, not
+GPU timings. The display comes up at 1920×1080; `up --display 3840x2160`
+plus a mode switch inside the VM gives a 4K screen at 1x.
+
 ## How it works, and what to know
 
 - **Commands run through the Tart Guest Agent** (`tart exec`), which every

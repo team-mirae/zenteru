@@ -279,7 +279,11 @@ fn dump(t: &mut Terminal, log: &mut Vec<u8>, events: &mut Vec<Event>) -> String 
     }
     probe(t, b"\x1b[?47h", &mut s, log, events);
     probe(t, b"\x1b[?47l\x1b8\x1b[6n", &mut s, log, events);
-    s.push_str(&format!("responses {:?}\nevents {:?}\n", String::from_utf8_lossy(log), events));
+    // The version report (XTVERSION) names the build. It is hashed as it
+    // read when the table was taken, so that a release, which changes
+    // nothing a program draws, does not change the table.
+    let responses = String::from_utf8_lossy(log).replace(concat!("|zenteru ", env!("CARGO_PKG_VERSION")), "|zenteru 0.1.37");
+    s.push_str(&format!("responses {:?}\nevents {:?}\n", responses, events));
     s
 }
 

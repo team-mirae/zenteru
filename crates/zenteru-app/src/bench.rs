@@ -145,8 +145,8 @@ fn bench_detached_programs() {
 
 /// What poll_sessions reads off a screen each time it changed (up to 120
 /// times a second for a tab that prints), for the password warnings.
-/// "with the command line" is what it always read before, and reads now
-/// only while a password is remembered.
+/// "with the command line" is what it reads while a password is
+/// remembered (and always read before, through edit_line: "as before").
 #[test]
 #[ignore]
 fn bench_changed_screen_check() {
@@ -168,7 +168,10 @@ fn bench_changed_screen_check() {
         let (_, without) = time_ms(runs, || {
             std::hint::black_box(crate::app::screen_texts(&t, false));
         });
-        println!("bench: changed screen: {label}: with the command line {:.1} us, without {:.1} us", with * 1e3, without * 1e3);
+        let (_, before) = time_ms(runs, || {
+            std::hint::black_box(t.edit_line());
+        });
+        println!("bench: changed screen: {label}: with the command line {:.1} us (as before: {:.1} us), without {:.1} us", with * 1e3, before * 1e3, without * 1e3);
     }
 }
 

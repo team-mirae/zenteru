@@ -3760,7 +3760,7 @@ pub fn screen_texts(t: &zenteru_term::term::Terminal, with_command_line: bool) -
         }
         txt
     });
-    (row.unwrap_or_default(), if with_command_line { t.edit_line().0 } else { String::new() })
+    (row.unwrap_or_default(), if with_command_line { t.edit_text() } else { String::new() })
 }
 
 fn set_private(p: &std::path::Path) {

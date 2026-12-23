@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -40,10 +40,34 @@ pub struct Registration {
     pub params: Json,
 }
 
+/// The most that may wait to be written to one connection. A peer this far
+/// behind has stopped reading: it is hung up on, so the queue of a stalled
+/// plugin can't grow without bound. (One message may be tens of megabytes:
+/// a dropped image travels inline.)
+const MAX_QUEUED: usize = 256 << 20;
+
 struct Conn {
-    stream: Mutex<UnixStream>,
+    /// Lines on their way to the peer. A thread of the connection's own
+    /// writes them (`write_lines`), so nobody who sends, the app's main
+    /// thread above all, ever waits for a plugin to read.
+    out: Sender<String>,
+    /// Bytes in `out` that are not written yet.
+    queued: Arc<AtomicUsize>,
+    /// For hanging up.
+    stream: UnixStream,
     authed: Mutex<bool>,
     name: Mutex<String>,
+}
+
+impl Conn {
+    fn push(&self, line: String, max_queued: usize) {
+        if self.queued.fetch_add(line.len(), Ordering::AcqRel) + line.len() > max_queued {
+            // The reader thread sees the hang-up and tidies the connection away.
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let _ = self.out.send(line);
+    }
 }
 
 struct Shared {
@@ -53,6 +77,7 @@ struct Shared {
     cookie: String,
     version: String,
     next_sub: AtomicU64,
+    max_queued: usize,
 }
 
 pub struct ApiServer {
@@ -65,6 +90,10 @@ pub struct ApiServer {
 impl ApiServer {
     /// Bind `dir/api.sock` (dir is created 0700) and start accepting.
     pub fn start(dir: &Path, cookie: String, version: &str) -> io::Result<ApiServer> {
+        Self::start_with(dir, cookie, version, MAX_QUEUED)
+    }
+
+    fn start_with(dir: &Path, cookie: String, version: &str, max_queued: usize) -> io::Result<ApiServer> {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let socket_path = dir.join("api.sock");
@@ -82,6 +111,7 @@ impl ApiServer {
             cookie,
             version: version.to_string(),
             next_sub: AtomicU64::new(1),
+            max_queued,
         });
         let (tx, rx) = channel();
         let sh = shared.clone();
@@ -93,8 +123,13 @@ impl ApiServer {
                 }
                 let id = next;
                 next += 1;
-                let Ok(w) = stream.try_clone() else { continue };
-                let conn = Arc::new(Conn { stream: Mutex::new(w), authed: Mutex::new(false), name: Mutex::new(String::new()) });
+                let (Ok(w), Ok(hangup)) = (stream.try_clone(), stream.try_clone()) else { continue };
+                let (out, lines) = channel();
+                let queued = Arc::new(AtomicUsize::new(0));
+                let conn = Arc::new(Conn { out, queued: queued.clone(), stream: hangup, authed: Mutex::new(false), name: Mutex::new(String::new()) });
+                if std::thread::Builder::new().name(format!("api-out-{id}")).spawn(move || write_lines(w, lines, queued)).is_err() {
+                    continue;
+                }
                 sh.conns.lock().unwrap().insert(id, conn.clone());
                 let (sh2, tx2) = (sh.clone(), tx.clone());
                 let _ = std::thread::Builder::new().name(format!("api-conn-{id}")).spawn(move || serve(id, stream, conn, sh2, tx2));
@@ -158,14 +193,32 @@ impl ApiServer {
     }
 }
 
+/// Queue a message for a connection. Never blocks: see `Conn`.
 fn send(sh: &Shared, conn: ConnId, msg: &Json) {
     let c = sh.conns.lock().unwrap().get(&conn).cloned();
     if let Some(c) = c {
         let mut line = msg.to_string();
         line.push('\n');
-        let mut s = c.stream.lock().unwrap();
-        if s.write_all(line.as_bytes()).is_err() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+        c.push(line, sh.max_queued);
+    }
+}
+
+/// The writing side of a connection: lines go out in the order they were
+/// queued, as many as are waiting in one write. Ends when the connection
+/// is gone (its `Conn` dropped) or can't be written to.
+fn write_lines(mut stream: UnixStream, lines: Receiver<String>, queued: Arc<AtomicUsize>) {
+    for mut buf in lines.iter() {
+        while buf.len() < 64 << 10 {
+            match lines.try_recv() {
+                Ok(more) => buf.push_str(&more),
+                Err(_) => break,
+            }
+        }
+        let ok = stream.write_all(buf.as_bytes()).is_ok();
+        queued.fetch_sub(buf.len(), Ordering::AcqRel);
+        if !ok {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
         }
     }
 }
@@ -345,6 +398,77 @@ mod tests {
         l.clear();
         r.read_line(&mut l).unwrap();
         assert_eq!(Json::parse(&l).unwrap().get("event").as_str(), Some("layout"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Connect, say hello and subscribe to `kind`; every answer is read.
+    fn subscriber(srv: &ApiServer, kind: &str) -> (UnixStream, BufReader<UnixStream>) {
+        let s = UnixStream::connect(&srv.socket_path).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        for msg in [r#"{"id":1,"method":"auth.hello","params":{"cookie":"secret","name":"t"}}"#.to_string(), format!(r#"{{"id":2,"method":"notify.subscribe","params":{{"kind":"{kind}"}}}}"#)] {
+            w.write_all(msg.as_bytes()).unwrap();
+            w.write_all(b"\n").unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            assert!(Json::parse(&line).unwrap().get("error").is_null(), "{line}");
+        }
+        (w, r)
+    }
+
+    #[test]
+    fn a_peer_that_stops_reading_holds_nobody_up() {
+        let dir = std::env::temp_dir().join(format!("zt-api-stall-{}", std::process::id()));
+        // A small limit, so the test reaches it: 64 KiB may wait.
+        let srv = ApiServer::start_with(&dir, "secret".into(), "0.1.0", 64 << 10).unwrap();
+        let (_stalled, _unread) = subscriber(&srv, "layout");
+        let (_w, mut healthy) = subscriber(&srv, "layout");
+        assert!(matches!(srv.poll().as_slice(), []));
+        // Far more than the socket buffers (8 KiB each way) and the limit
+        // hold. Sending used to block here for good.
+        let t = std::time::Instant::now();
+        let mut line = String::new();
+        for i in 0..5000 {
+            srv.emit("layout", None, Json::obj().with("n", i));
+            // The subscriber that reads gets every event, in order.
+            line.clear();
+            healthy.read_line(&mut line).unwrap();
+            assert_eq!(Json::parse(&line).unwrap().get("data").get("n").as_i64(), Some(i));
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(20), "emitting took {:?}", t.elapsed());
+        // The one that doesn't was hung up on at the limit, and is gone.
+        let mut closed = false;
+        for _ in 0..200 {
+            closed |= srv.poll().iter().any(|i| matches!(i, Incoming::Closed(1)));
+            if closed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(closed, "the stalled connection was not closed");
+        assert_eq!(srv.shared.subs.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_and_small_messages_arrive_whole_and_in_order() {
+        let dir = std::env::temp_dir().join(format!("zt-api-order-{}", std::process::id()));
+        let srv = ApiServer::start(&dir, "secret".into(), "0.1.0").unwrap();
+        let (_w, mut r) = subscriber(&srv, "screen_update");
+        let big = "가나다 zenteru ".repeat(40_000);
+        for i in 0..40 {
+            let text = if i % 4 == 0 { big.as_str() } else { "x" };
+            srv.emit("screen_update", None, Json::obj().with("n", i).with("text", text));
+        }
+        let mut line = String::new();
+        for i in 0..40 {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let v = Json::parse(&line).unwrap();
+            assert_eq!(v.get("data").get("n").as_i64(), Some(i));
+            assert_eq!(v.get("data").get("text").as_str().map(str::len), Some(if i % 4 == 0 { big.len() } else { 1 }));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

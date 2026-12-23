@@ -1018,7 +1018,12 @@ impl App {
                         }
                         txt
                     });
-                    (row.unwrap_or_default(), t.edit_line().0)
+                    // The line being edited is read only to find a remembered
+                    // password in it. With none remembered (or in a password
+                    // field) it is not put together: for a long wrapped line
+                    // of output that took milliseconds, in every tick.
+                    let edit = if pw || self.secrets.is_empty() { String::new() } else { t.edit_line().0 };
+                    (row.unwrap_or_default(), edit)
                 };
                 let echo = s.s.echo_on();
                 let (alt, cur_line, editing) = {

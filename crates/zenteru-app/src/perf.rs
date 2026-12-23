@@ -5,7 +5,9 @@
 //!   cargo test --release -p zenteru-app -- --ignored --nocapture --test-threads=1 perf_
 //!
 //! Timings are the minimum of several runs (the median beside it); counts
-//! (allocations, instances, rasters) are exact. `composite` draws a frame's
+//! (allocations, instances, rasters) are exact. A glyph is only new once
+//! in a process (Core Graphics keeps what it has drawn), so perf_cold
+//! wants a run of its own to mean what it says. `composite` draws a frame's
 //! instances the way the shader would, so a change to how frames are built
 //! can be checked against the pixels it produced before.
 
@@ -891,6 +893,29 @@ fn perf_widths() {
         let mut t = Terminal::new(COLS, ROWS);
         let (feed, _) = time(20, || t.feed(bytes.as_bytes()));
         println!("{name:12} char_width {:5.1} ns | feeding {} of them to a {COLS} x {ROWS} grid: {feed:.3} ms, {:.1} ns each (widths sum to {})", min * 1e6 / n as f64, COLS * ROWS, feed * 1e6 / (COLS * ROWS) as f64, sum / (50 * 20));
+    }
+}
+
+/// What looking for a remembered password in the line under the cursor
+/// costs (app.rs `poll_sessions` does it in every tick with new output,
+/// once a password has been typed into a password field): the line is
+/// everything back to the last hard line break, however long.
+#[test]
+#[ignore = "a measurement"]
+fn perf_edit_line() {
+    for kib in [1usize, 16, 256, 2048] {
+        let mut t = Terminal::new(COLS, ROWS);
+        t.feed("function(a,b){return a+b} ".repeat(kib * 1024 / 26).as_bytes());
+        let (line, _) = time(10, || {
+            std::hint::black_box(t.edit_line());
+        });
+        let (text, _) = t.edit_line();
+        let mut secrets = zenteru_text::secret::SecretMemory::new(7);
+        secrets.remember("hunter22");
+        let (matching, _) = time(10, || {
+            std::hint::black_box(secrets.matches(&text));
+        });
+        println!("output in one wrapped line of {kib:4} KiB: edit_line {line:7.3} ms, SecretMemory::matches {matching:.3} ms");
     }
 }
 

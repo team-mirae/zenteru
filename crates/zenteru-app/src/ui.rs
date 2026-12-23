@@ -220,6 +220,9 @@ pub fn draw(app: &mut App, wid: &str) {
     // is begun: a little slower than the display, never faster.
     let interval = win.handle.frame_interval();
     win.next_frame = started + interval;
+    // The first frame after a rest earns a spare one; any other spends it.
+    win.spare = started.saturating_duration_since(win.drawn) >= interval * 2;
+    win.drawn = started;
     let l: Layout = win.layout.clone();
     if l.w < 10.0 || l.h < 10.0 {
         return;
@@ -1073,6 +1076,7 @@ pub fn draw(app: &mut App, wid: &str) {
     // Leave one beat out, so that it catches up and the next ones don't wait.
     if waited * 4 > interval {
         win.next_frame = std::time::Instant::now() + interval * 2;
+        win.spare = false;
     }
     renderer.recycle(f);
 }

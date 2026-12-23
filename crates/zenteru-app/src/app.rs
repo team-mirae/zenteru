@@ -219,6 +219,10 @@ pub struct Win {
     /// Its display has no use for another frame before this (`ui::draw`
     /// sets it, a frame's time ahead).
     pub next_frame: Instant,
+    /// When its last frame was begun, and whether one more may come before
+    /// `next_frame`: the first frame after a rest earns that (`frame_at`).
+    pub drawn: Instant,
+    pub spare: bool,
     /// Its last frame was dropped and queued again (the atlas was emptied
     /// under it).
     pub requeued: bool,
@@ -242,6 +246,15 @@ impl Win {
 
     pub fn active_tab_id(&self) -> Option<String> {
         self.tabs.get(self.active).map(|t| t.id.clone())
+    }
+
+    /// When it may be drawn next. Frames keep the display's frame time
+    /// apart, but the first one after a rest may be followed by a second
+    /// at once: it is often not the one that matters (a key marks the
+    /// window before the program has answered; a repaint arrives in two
+    /// pieces), and the display has room for both.
+    pub fn frame_at(&self, now: Instant) -> Instant {
+        if self.spare { now.min(self.next_frame) } else { self.next_frame }
     }
 }
 
@@ -665,6 +678,8 @@ impl App {
             dirty: true,
             unseen: 0,
             next_frame: Instant::now(),
+            drawn: Instant::now(),
+            spare: false,
             requeued: false,
             panel_drag: false,
             panel_resize: None,
@@ -884,6 +899,8 @@ impl App {
                     dirty: true,
                     unseen: 0,
                     next_frame: Instant::now(),
+                    drawn: Instant::now(),
+                    spare: false,
                     requeued: false,
                     panel_drag: false,
                             panel_resize: None,
@@ -1051,7 +1068,7 @@ impl App {
         // session's output brings that) or for `SYNC_MAX`.
         let held = |w: &Win| w.active_session().and_then(|sid| self.sessions.get(sid)).and_then(|s| s.sync_since).map(|t| t + SYNC_MAX).filter(|t| *t > now);
         // Its frame waits for nothing else: not for a tick that drew nothing.
-        if let Some(at) = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| held(w).unwrap_or(w.next_frame)).min() {
+        if let Some(at) = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| held(w).unwrap_or(w.frame_at(now))).min() {
             want(at);
         }
         // What a session printed is looked at when its window can draw it,
@@ -1061,7 +1078,7 @@ impl App {
         // event for a plugin.
         for (sid, s) in self.sessions.iter().filter(|(_, s)| s.s.dirty.load(Ordering::Acquire)) {
             let shows = self.windows.iter().find(|w| w.id == s.window_id && w.active_session() == Some(sid.as_str()) && w.handle.is_visible());
-            want(shows.map_or(self.heard + UNSEEN_POLL, |w| w.next_frame.max(self.heard + TICK_MIN)));
+            want(shows.map_or(self.heard + UNSEEN_POLL, |w| w.frame_at(now).max(self.heard + TICK_MIN)));
         }
         // What is due by the clock keeps `TICK_MIN` from the last tick,
         // whatever else goes wrong.
@@ -1143,7 +1160,7 @@ impl App {
                 // A window nobody can see is not drawn: it stays dirty, and
                 // the first tick after it shows again draws it. Nor is one
                 // drawn more often than its display shows frames.
-                (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible() && now >= w.next_frame
+                (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible() && now >= w.frame_at(now)
             };
             if needs && !self.mid_update(&id, now) {
                 crate::ui::draw(self, &id);

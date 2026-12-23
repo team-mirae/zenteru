@@ -300,6 +300,8 @@ pub struct Sess {
     pub open_click: bool,
     /// A clicked script waiting to run in this (new) tab.
     pub countdown: Option<crate::open_click::Countdown>,
+    /// Paces the notifications its output asks for (OSC 9 / 777).
+    pub notify_gate: platform::NotifyGate,
 }
 
 impl Sess {
@@ -671,6 +673,7 @@ impl App {
                 sel_origin: None,
                 open_click: false,
                 countdown: None,
+                notify_gate: platform::NotifyGate::new(Instant::now()),
             },
         );
         if std::mem::take(&mut self.splash_pending) {
@@ -1061,7 +1064,11 @@ impl App {
                     Event::Bell => s.bell = Some(Instant::now()),
                     Event::Clipboard(t) => platform::set_clipboard_text(&t),
                     Event::Cwd(_) => {}
-                    Event::Notify(t, b) => platform::notify(&t, &b),
+                    Event::Notify(t, b) => {
+                        if s.notify_gate.allow(Instant::now()) {
+                            platform::notify(&t, &b);
+                        }
+                    }
                     Event::UserVar(n, v) => {
                         s.vars.insert(format!("user.{n}"), v.clone());
                         if let Some(api) = &self.api {

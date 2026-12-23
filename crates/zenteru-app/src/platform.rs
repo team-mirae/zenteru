@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
@@ -91,7 +92,42 @@ pub fn input_source_id() -> String {
 pub fn notify(title: &str, body: &str) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(if title.is_empty() { "zenteru" } else { title }));
-    let _ = Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn();
+    if let Ok(mut child) = Command::new("/usr/bin/osascript").arg("-e").arg(script).spawn() {
+        // Wait for it: an unwaited child stays in the process table as a
+        // zombie for as long as zenteru runs.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+/// Notifications that terminal output asks for (OSC 9, OSC 777) start a
+/// process each, and any program can ask. A tab gets a few at once, then
+/// one every few seconds; what comes faster is dropped.
+pub struct NotifyGate {
+    tokens: f64,
+    at: Instant,
+}
+
+impl NotifyGate {
+    const BURST: f64 = 3.0;
+    const EVERY: Duration = Duration::from_secs(5);
+
+    pub fn new(now: Instant) -> NotifyGate {
+        NotifyGate { tokens: Self::BURST, at: now }
+    }
+
+    /// May a notification go out at `now`?
+    pub fn allow(&mut self, now: Instant) -> bool {
+        let earned = now.saturating_duration_since(self.at).as_secs_f64() / Self::EVERY.as_secs_f64();
+        self.tokens = (self.tokens + earned).min(Self::BURST);
+        self.at = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
 }
 
 /// Where `plugins/`, `python/` and `shell/` live: the app bundle's
@@ -167,4 +203,24 @@ pub fn app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let bundle = exe.parent()?.parent()?.parent()?;
     (bundle.extension().is_some_and(|e| e == "app")).then(|| bundle.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_notifications_are_rate_limited() {
+        let t0 = Instant::now();
+        let mut g = NotifyGate::new(t0);
+        // A flood of OSC 9 gets a burst through, not a process each.
+        assert_eq!((0..100_000).filter(|_| g.allow(t0)).count(), 3);
+        // Then one every five seconds.
+        assert!(!g.allow(t0 + Duration::from_secs(4)));
+        assert!(g.allow(t0 + Duration::from_secs(5)));
+        assert!(!g.allow(t0 + Duration::from_secs(5)));
+        // A quiet tab has its burst back, and no more than that.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!((0..100).filter(|_| g.allow(later)).count(), 3);
+    }
 }

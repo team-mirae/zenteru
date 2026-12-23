@@ -213,6 +213,10 @@ const DEFAULT_SCROLLBACK: usize = 10_000;
 /// Capability names answered per XTGETTCAP request; the rest are dropped.
 const MAX_TCAP_NAMES: usize = 64;
 
+/// Longest notification title and body (characters) taken from OSC 9 / 777.
+const MAX_NOTIFY_TITLE: usize = 128;
+const MAX_NOTIFY_BODY: usize = 512;
+
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Self {
         let cols = cols.max(2);
@@ -1179,12 +1183,12 @@ impl Terminal {
                     self.cursor.attrs.link = id as u16;
                 }
             }
-            "9" => self.events.push(Event::Notify(String::new(), rest.to_string())),
+            "9" => self.events.push(Event::Notify(String::new(), plain_text(rest, MAX_NOTIFY_BODY))),
             "777" => {
                 let mut it = rest.splitn(3, ';');
                 if it.next() == Some("notify") {
-                    let t = it.next().unwrap_or("").to_string();
-                    let b = it.next().unwrap_or("").to_string();
+                    let t = plain_text(it.next().unwrap_or(""), MAX_NOTIFY_TITLE);
+                    let b = plain_text(it.next().unwrap_or(""), MAX_NOTIFY_BODY);
                     self.events.push(Event::Notify(t, b));
                 }
             }
@@ -1687,6 +1691,12 @@ fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
         Some((v * 255 / max) as u8)
     });
     Some((it.next()??, it.next()??, it.next()??))
+}
+
+/// Text from an escape sequence that is shown outside the grid: at most
+/// `max` characters, none of them a control character.
+fn plain_text(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 fn percent_decode(s: &str) -> String {
@@ -2292,5 +2302,27 @@ mod tests {
         let t = term(6, 3, "abc한한\x1b[1;6H\x1b[P");
         let r = &t.screen()[0];
         assert!(r.cells[3].is_wide() && r.cells[4].is_spacer());
+    }
+
+    #[test]
+    fn notifications_are_short_plain_text() {
+        // OSC 9 and 777 took up to a megabyte each, control characters and all.
+        let long = "x".repeat(5000);
+        let mut t = term(10, 1, &format!("\x1b]9;a\rb\x00c{long}\x07\x1b]777;notify;ti\ttle{long};bo\ndy{long}\x07"));
+        let notes: Vec<(String, String)> = t
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Notify(t, b) => Some((t, b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 2);
+        for (title, body) in &notes {
+            assert!(title.chars().count() <= 128 && body.chars().count() <= 512);
+            assert!(!title.chars().chain(body.chars()).any(char::is_control));
+        }
+        assert!(notes[0].0.is_empty() && notes[0].1.starts_with("abcxx"));
+        assert!(notes[1].0.starts_with("titlexx") && notes[1].1.starts_with("bodyxx"));
     }
 }

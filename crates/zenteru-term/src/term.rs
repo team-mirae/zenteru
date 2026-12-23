@@ -1830,32 +1830,43 @@ fn hex_encode(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02X}")).collect()
 }
 
-/// Rewrap `lines` (scrollback + screen) to `cols`. `cursor` is (x, line
-/// index). Returns the new lines and the cursor's new (x, line index).
-/// `floor` is a row index whose logical line must stay at or below the top
-/// of the screen; its new row index is returned alongside.
+/// Rewrap `lines` (scrollback + screen) from `old_cols` to `cols`. `cursor` is (x,
+/// line index). Returns the new lines and the cursor's new (x, line
+/// index). `floor` is a row index whose logical line must stay at or below
+/// the top of the screen; its new row index is returned alongside.
+///
+/// Most rows are lines of their own that fit the new width as well: those
+/// are handed on as they are, buffer and all. Only a line that is
+/// soft-wrapped, too long for the new width or under the cursor has its
+/// cells gathered and laid out again.
 fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize, floor: Option<usize>) -> (Vec<Row>, (usize, usize), Option<usize>) {
-    // Gather logical lines.
-    let mut logical: Vec<(Vec<Cell>, bool, Vec<u128>, u128)> = Vec::new(); // (cells, holds cursor, per-cell stamps, first row's stamp)
+    let mut out: Vec<Row> = Vec::with_capacity(lines.len());
+    let mut new_cursor = (0, 0);
+    let mut new_floor = None;
+    // Where the first logical line ends in `out`, and the cursor's.
+    let mut first_end = None;
+    let mut cursor_end = None;
+
+    // The logical line being gathered: its cells, where each source row's
+    // cells start among them (with that row's stamp), and what is on it.
     let mut cur: Vec<Cell> = Vec::new();
-    let mut cur_st: Vec<u128> = Vec::new();
-    let mut cur_first: Option<u128> = None;
+    let mut starts: Vec<(usize, u128)> = Vec::new();
     let mut cur_has = false;
+    let mut cur_floor = false;
     let mut cursor_off = 0usize;
-    let mut cursor_line = 0usize;
-    let mut floor_logical: Option<usize> = None;
-    for (i, row) in lines.into_iter().enumerate() {
+
+    let mut lines = lines.into_iter().enumerate().peekable();
+    while let Some((i, row)) = lines.next() {
         let is_cursor_row = i == cursor.1;
-        if Some(i) == floor {
-            floor_logical = Some(logical.len());
-        }
+        cur_floor |= Some(i) == floor;
+        let (wrapped, id) = (row.wrapped, row.id);
         let mut cells = row.cells.into_vec();
-        // Drop a wrap padding spacer (a spacer not preceded by a wide cell).
-        if row.wrapped {
+        if wrapped {
             // A row that continues on the next one is as wide as the screen was.
             if cells.len() < old_cols {
                 cells.resize_with(old_cols, Cell::default);
             }
+            // Drop a wrap padding spacer (a spacer not preceded by a wide cell).
             if let Some(last) = cells.last() {
                 let n = cells.len();
                 if last.is_spacer() && !(n >= 2 && cells[n - 2].is_wide()) {
@@ -1874,77 +1885,31 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize,
             }
             cells.truncate(used);
         }
-        if is_cursor_row {
-            cursor_off = cur.len() + cursor.0;
-            cur_has = true;
-        }
-        cur_st.extend(std::iter::repeat_n(row.id, cells.len()));
-        cur_first.get_or_insert(row.id);
-        cur.extend(cells);
-        if !row.wrapped {
-            if cur_has {
-                cursor_line = logical.len();
-            }
-            logical.push((std::mem::take(&mut cur), cur_has, std::mem::take(&mut cur_st), cur_first.take().unwrap_or(0)));
-            cur_has = false;
-        }
-    }
-    if !cur.is_empty() || cur_has {
-        if cur_has {
-            cursor_line = logical.len();
-        }
-        logical.push((cur, cur_has, cur_st, cur_first.unwrap_or(0)));
-    }
-    // Drop blank lines after the cursor's line.
-    while logical.len() > cursor_line + 1 && logical.last().is_some_and(|(c, ..)| c.iter().all(Cell::is_blank)) {
-        logical.pop();
-    }
-
-    let mut out: Vec<Row> = Vec::new();
-    let mut new_cursor = (0, 0);
-    let mut new_floor = None;
-    for (li, (cells, has, stamps, first_stamp)) in logical.into_iter().enumerate() {
         let first = out.len();
-        if Some(li) == floor_logical {
-            new_floor = Some(first);
-        }
-        let mut row: Vec<Cell> = Vec::with_capacity(cols);
-        // A rewrapped row lands when its first cell's source row did.
-        let mut row_stamp = first_stamp;
-        let mut offsets: Vec<(usize, usize, usize)> = Vec::new(); // (logical idx, out row, col)
-        for (i, c) in cells.into_iter().enumerate() {
-            let w = if c.is_wide() { 2 } else { 1 };
-            if c.is_spacer() && row.last().is_some_and(Cell::is_wide) {
-                offsets.push((i, out.len(), row.len()));
-                row.push(c);
+        // A wide character in the last column is the one thing that has to
+        // move in a row no longer than the new width.
+        let fits = cells.len() < cols || (cells.len() == cols && !cells[cols - 1].is_wide());
+        if !wrapped && starts.is_empty() && !is_cursor_row && fits {
+            out.push(Row { cells: cells.into(), wrapped: false, id });
+        } else {
+            if is_cursor_row {
+                cursor_off = cur.len() + cursor.0;
+                cur_has = true;
+            }
+            starts.push((cur.len(), id));
+            cur.append(&mut cells);
+            if wrapped && lines.peek().is_some() {
                 continue;
             }
-            if row.len() + w > cols {
-                if row.len() < cols {
-                    let mut pad = Cell::default();
-                    pad.flags = flags::SPACER;
-                    row.push(pad);
-                }
-                out.push(Row { cells: std::mem::take(&mut row).into(), wrapped: true, id: row_stamp });
-                row_stamp = stamps.get(i).copied().unwrap_or(0);
-            }
-            offsets.push((i, out.len(), row.len()));
-            row.push(c);
-        }
-        out.push(Row { cells: row.into(), wrapped: false, id: row_stamp });
-        if has {
-            new_cursor = match offsets.iter().find(|(i, _, _)| *i == cursor_off) {
-                Some(&(_, r, c)) => (c, r),
-                None => {
+            let total = cur.len();
+            let landed = rewrap(&mut cur, &starts, cols, &mut out, cur_has.then_some(cursor_off));
+            if cur_has {
+                new_cursor = landed.unwrap_or_else(|| {
                     // Past the end of the content.
-                    let len: usize = out[first..].iter().map(|r| r.cells.len()).sum::<usize>();
-                    let extra = cursor_off.saturating_sub(offsets.len());
-                    let _ = len;
                     let last = out.len() - 1;
-                    let x = out[last].cells.len() + extra;
+                    let x = out[last].cells.len() + cursor_off.saturating_sub(total);
                     if x >= cols {
-                        let more = x / cols;
-                        for _ in 0..more {
+                        for _ in 0..x / cols {
                             out.last_mut().unwrap().wrapped = true;
                             out.push(Row { cells: Cells::default(), wrapped: false, id: 0 });
                         }
@@ -1952,14 +1917,68 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize,
                     } else {
                         (x, last)
                     }
-                }
-            };
+                });
+                cursor_end = Some(out.len());
+            }
+            starts.clear();
+            cur_has = false;
         }
+        if std::mem::take(&mut cur_floor) {
+            new_floor = Some(first);
+        }
+        first_end.get_or_insert(out.len());
     }
+    // Drop blank lines after the cursor's line (after the first line if the
+    // cursor is on none).
+    let keep = cursor_end.or(first_end).unwrap_or(0);
+    while out.len() > keep {
+        let start = out[keep..out.len() - 1].iter().rposition(|r| !r.wrapped).map_or(keep, |p| keep + p + 1);
+        if !out[start..].iter().all(|r| r.cells.iter().all(Cell::is_blank)) {
+            break;
+        }
+        out.truncate(start);
+    }
+    new_floor = new_floor.filter(|&f| f < out.len());
     if out.is_empty() {
         out.push(Row { cells: Cells::default(), wrapped: false, id: 0 });
     }
     (out, new_cursor, new_floor)
+}
+
+/// Lay the cells of one logical line out in rows of `cols`, appended to
+/// `out`. `starts` is where each source row's cells begin among them, with
+/// the row's stamp: a rewrapped row lands when its first cell's source row
+/// did. Returns where the cell at index `cursor` went, as (column, row).
+fn rewrap(cells: &mut Vec<Cell>, starts: &[(usize, u128)], cols: usize, out: &mut Vec<Row>, cursor: Option<usize>) -> Option<(usize, usize)> {
+    let total = cells.len();
+    let mut landed = None;
+    let mut source = 0;
+    let mut stamp = starts.first().map_or(0, |s| s.1);
+    let mut row: Vec<Cell> = Vec::with_capacity(cols.min(total));
+    for (i, c) in cells.drain(..).enumerate() {
+        while source + 1 < starts.len() && starts[source + 1].0 <= i {
+            source += 1;
+        }
+        let w = if c.is_wide() { 2 } else { 1 };
+        // The second half of a wide character goes where the first did.
+        let second_half = c.is_spacer() && row.last().is_some_and(Cell::is_wide);
+        if !second_half && row.len() + w > cols {
+            if row.len() < cols {
+                let mut pad = Cell::default();
+                pad.flags = flags::SPACER;
+                row.push(pad);
+            }
+            let next = Vec::with_capacity(cols.min(total - i));
+            out.push(Row { cells: std::mem::replace(&mut row, next).into(), wrapped: true, id: stamp });
+            stamp = starts[source].1;
+        }
+        if cursor == Some(i) {
+            landed = Some((row.len(), out.len()));
+        }
+        row.push(c);
+    }
+    out.push(Row { cells: row.into(), wrapped: false, id: stamp });
+    landed
 }
 
 /// The row as scrollback keeps it: its cells, without the blank ones at
@@ -1973,6 +1992,183 @@ fn history_row(row: &mut Row) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `reflow` as it was before it learned to leave alone the rows that need
+    /// no rewrapping: every cell gathered into logical lines, every line laid
+    /// out again. Kept to check the new one against.
+    fn reflow_reference(lines: Vec<Row>, cursor: (usize, usize), old_cols: usize, cols: usize, floor: Option<usize>) -> (Vec<Row>, (usize, usize), Option<usize>) {
+        // Gather logical lines.
+        let mut logical: Vec<(Vec<Cell>, bool, Vec<u128>, u128)> = Vec::new(); // (cells, holds cursor, per-cell stamps, first row's stamp)
+        let mut cur: Vec<Cell> = Vec::new();
+        let mut cur_st: Vec<u128> = Vec::new();
+        let mut cur_first: Option<u128> = None;
+        let mut cur_has = false;
+        let mut cursor_off = 0usize;
+        let mut cursor_line = 0usize;
+        let mut floor_logical: Option<usize> = None;
+        for (i, row) in lines.into_iter().enumerate() {
+            let is_cursor_row = i == cursor.1;
+            if Some(i) == floor {
+                floor_logical = Some(logical.len());
+            }
+            let mut cells = row.cells.into_vec();
+            // Drop a wrap padding spacer (a spacer not preceded by a wide cell).
+            if row.wrapped {
+                // A row that continues on the next one is as wide as the screen was.
+                if cells.len() < old_cols {
+                    cells.resize_with(old_cols, Cell::default);
+                }
+                if let Some(last) = cells.last() {
+                    let n = cells.len();
+                    if last.is_spacer() && !(n >= 2 && cells[n - 2].is_wide()) {
+                        cells.pop();
+                    }
+                }
+            } else {
+                let mut used = cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
+                if is_cursor_row {
+                    // Blanks up to the cursor stay (a cursor saved at another
+                    // size can be past the margin: the row never was).
+                    used = used.max(cursor.0.min(old_cols));
+                }
+                if cells.len() < used {
+                    cells.resize_with(used, Cell::default);
+                }
+                cells.truncate(used);
+            }
+            if is_cursor_row {
+                cursor_off = cur.len() + cursor.0;
+                cur_has = true;
+            }
+            cur_st.extend(std::iter::repeat_n(row.id, cells.len()));
+            cur_first.get_or_insert(row.id);
+            cur.extend(cells);
+            if !row.wrapped {
+                if cur_has {
+                    cursor_line = logical.len();
+                }
+                logical.push((std::mem::take(&mut cur), cur_has, std::mem::take(&mut cur_st), cur_first.take().unwrap_or(0)));
+                cur_has = false;
+            }
+        }
+        if !cur.is_empty() || cur_has {
+            if cur_has {
+                cursor_line = logical.len();
+            }
+            logical.push((cur, cur_has, cur_st, cur_first.unwrap_or(0)));
+        }
+        // Drop blank lines after the cursor's line.
+        while logical.len() > cursor_line + 1 && logical.last().is_some_and(|(c, ..)| c.iter().all(Cell::is_blank)) {
+            logical.pop();
+        }
+
+        let mut out: Vec<Row> = Vec::new();
+        let mut new_cursor = (0, 0);
+        let mut new_floor = None;
+        for (li, (cells, has, stamps, first_stamp)) in logical.into_iter().enumerate() {
+            let first = out.len();
+            if Some(li) == floor_logical {
+                new_floor = Some(first);
+            }
+            let mut row: Vec<Cell> = Vec::with_capacity(cols);
+            // A rewrapped row lands when its first cell's source row did.
+            let mut row_stamp = first_stamp;
+            let mut offsets: Vec<(usize, usize, usize)> = Vec::new(); // (logical idx, out row, col)
+            for (i, c) in cells.into_iter().enumerate() {
+                let w = if c.is_wide() { 2 } else { 1 };
+                if c.is_spacer() && row.last().is_some_and(Cell::is_wide) {
+                    offsets.push((i, out.len(), row.len()));
+                    row.push(c);
+                    continue;
+                }
+                if row.len() + w > cols {
+                    if row.len() < cols {
+                        let mut pad = Cell::default();
+                        pad.flags = flags::SPACER;
+                        row.push(pad);
+                    }
+                    out.push(Row { cells: std::mem::take(&mut row).into(), wrapped: true, id: row_stamp });
+                    row_stamp = stamps.get(i).copied().unwrap_or(0);
+                }
+                offsets.push((i, out.len(), row.len()));
+                row.push(c);
+            }
+            out.push(Row { cells: row.into(), wrapped: false, id: row_stamp });
+            if has {
+                new_cursor = match offsets.iter().find(|(i, _, _)| *i == cursor_off) {
+                    Some(&(_, r, c)) => (c, r),
+                    None => {
+                        // Past the end of the content.
+                        let len: usize = out[first..].iter().map(|r| r.cells.len()).sum::<usize>();
+                        let extra = cursor_off.saturating_sub(offsets.len());
+                        let _ = len;
+                        let last = out.len() - 1;
+                        let x = out[last].cells.len() + extra;
+                        if x >= cols {
+                            let more = x / cols;
+                            for _ in 0..more {
+                                out.last_mut().unwrap().wrapped = true;
+                                out.push(Row { cells: Cells::default(), wrapped: false, id: 0 });
+                            }
+                            (x % cols, out.len() - 1)
+                        } else {
+                            (x, last)
+                        }
+                    }
+                };
+            }
+        }
+        if out.is_empty() {
+            out.push(Row { cells: Cells::default(), wrapped: false, id: 0 });
+        }
+        (out, new_cursor, new_floor)
+    }
+
+    #[test]
+    fn reflow_matches_the_reference_on_random_rows() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        let cell = |c: char, f: u16| Cell { c, flags: f, ..Cell::default() };
+        for case in 0..30_000 {
+            let (old_cols, cols) = (2 + below(11), 2 + below(11));
+            let mut rows: Vec<Row> = Vec::new();
+            for _ in 0..below(10) {
+                let wrapped = below(10) < 4;
+                let mut cells: Vec<Cell> = Vec::new();
+                let len = if below(4) == 0 { old_cols } else { below(old_cols + 1) };
+                while cells.len() < len {
+                    match below(20) {
+                        0..=7 => cells.push(cell((b'a' + below(26) as u8) as char, 0)),
+                        8..=10 => cells.push(Cell::default()),
+                        // Blank to is_blank, but not a default cell.
+                        11 => cells.push(Cell { fg: Color::Indexed(1), link: 3, ..Cell::default() }),
+                        12 => cells.push(Cell { bg: Color::Indexed(2), ..Cell::default() }),
+                        13..=16 if cells.len() + 2 <= len => {
+                            cells.push(cell('한', flags::WIDE));
+                            cells.push(cell(' ', flags::SPACER));
+                        }
+                        // Halves on their own, as edits can leave them.
+                        17 => cells.push(cell(' ', flags::SPACER)),
+                        18 if below(3) == 0 => cells.push(cell('日', flags::WIDE)),
+                        _ => cells.push(cell('x', flags::BOLD)),
+                    }
+                }
+                rows.push(Row { cells: cells.into(), wrapped, id: [0, 0, 7, 8, 9, 10][below(6)] });
+            }
+            let cursor = (below(old_cols + 4), below(rows.len() + 2));
+            let floor = (below(3) == 0).then(|| below(rows.len() + 2));
+            let want = reflow_reference(rows.clone(), cursor, old_cols, cols, floor);
+            let got = reflow(rows.clone(), cursor, old_cols, cols, floor);
+            assert_eq!(got, want, "case {case}: {old_cols} -> {cols} columns, cursor {cursor:?}, floor {floor:?}, rows {rows:#?}");
+            // No row comes out with room it does not use, bar the cells of the row it was.
+            assert!(got.0.iter().all(|r| r.cells.len() <= cols.max(old_cols)), "case {case}");
+        }
+    }
 
     fn term(cols: usize, rows: usize, input: &str) -> Terminal {
         let mut t = Terminal::new(cols, rows);

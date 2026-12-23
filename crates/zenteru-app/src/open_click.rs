@@ -32,7 +32,7 @@ pub fn target_at(t: &Terminal, abs: u64, col: usize, cwd: Option<&Path>) -> Opti
 
 fn link_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
     let row = t.line(abs)?;
-    let mut c = col.min(row.cells.len().checked_sub(1)?);
+    let mut c = col.min(t.cols - 1);
     if c > 0 && row.cells[c].is_spacer() {
         c -= 1;
     }
@@ -55,7 +55,9 @@ fn word_at(t: &Terminal, abs: u64, col: usize) -> Option<String> {
     let mut at = None;
     let mut l = start;
     while let Some(row) = t.line(l) {
-        for (i, c) in row.cells.iter().enumerate() {
+        // Every column up to the margin: a row is blank past what it stores.
+        for i in 0..t.cols {
+            let c = &row.cells[i];
             if c.is_spacer() {
                 if l == abs && i == col {
                     at = cells.len().checked_sub(1);
@@ -315,6 +317,11 @@ mod tests {
         let t = term("\x1b]8;;https://example.com/\x07click\x1b]8;;\x07 here", 80);
         assert_eq!(target_at(&t, 0, 2, None), Some(Target::Url("https://example.com/".into())));
         assert_eq!(target_at(&t, 0, 7, None), None);
+        // Past the end of a line there is nothing to click, whatever the
+        // line ends in (the row holds no cells there).
+        let t = term("\x1b]8;;https://example.com/\x07click", 80);
+        assert_eq!(target_at(&t, 0, 4, None), Some(Target::Url("https://example.com/".into())));
+        assert_eq!((target_at(&t, 0, 5, None), target_at(&t, 0, 79, None), target_at(&t, 1, 3, None)), (None, None, None));
     }
 
     #[test]

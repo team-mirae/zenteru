@@ -52,24 +52,15 @@ impl Params {
         self.len == 0
     }
 
-    /// Groups of `[value, sub...]`.
-    pub fn groups(&self) -> Vec<&[u16]> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.len {
-            let mut j = i + 1;
-            while j < self.len && self.sub[j] {
-                j += 1;
-            }
-            out.push(&self.vals[i..j]);
-            i = j;
-        }
-        out
+    /// Groups of `[value, sub...]`, in order. Nothing is allocated: this
+    /// runs for every SGR and cursor move a program sends.
+    pub fn groups(&self) -> Groups<'_> {
+        Groups { params: self, at: 0 }
     }
 
     /// The `i`-th top-level parameter, with `default` used for 0 / missing.
     pub fn get(&self, i: usize, default: u16) -> u16 {
-        match self.groups().get(i).map(|g| g[0]) {
+        match self.raw(i) {
             Some(0) | None => default,
             Some(v) => v,
         }
@@ -77,12 +68,46 @@ impl Params {
 
     /// Like `get` but returns 0 when given as 0.
     pub fn raw(&self, i: usize) -> Option<u16> {
-        self.groups().get(i).map(|g| g[0])
+        // The first entry is never a sub-parameter, so the top-level
+        // parameters are the entries not marked as one.
+        (0..self.len).filter(|&k| !self.sub[k]).nth(i).map(|k| self.vals[k])
+    }
+}
+
+/// Iterator over the parameter groups of a `Params`.
+#[derive(Clone)]
+pub struct Groups<'a> {
+    params: &'a Params,
+    at: usize,
+}
+
+impl<'a> Iterator for Groups<'a> {
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<&'a [u16]> {
+        let p = self.params;
+        let i = self.at;
+        if i >= p.len {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < p.len && p.sub[j] {
+            j += 1;
+        }
+        self.at = j;
+        Some(&p.vals[i..j])
     }
 }
 
 pub trait Perform {
     fn print(&mut self, c: char);
+    /// A run of printable ASCII (0x20..=0x7E), which `print` would get a
+    /// byte at a time. Implement it to take the run in one go.
+    fn print_ascii(&mut self, run: &[u8]) {
+        for &b in run {
+            self.print(b as char);
+        }
+    }
     fn execute(&mut self, b: u8);
     fn csi(&mut self, params: &Params, inter: &[u8], action: char);
     fn esc(&mut self, inter: &[u8], b: u8);
@@ -146,8 +171,62 @@ impl Parser {
     }
 
     pub fn advance<P: Perform>(&mut self, p: &mut P, bytes: &[u8]) {
-        for &b in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            // Most of what a terminal reads is text and plain CSI sequences
+            // (ESC [ digits ; digits final). Both are taken here without a
+            // trip through the state machine for every byte; `byte` does
+            // everything else, and gives the same result for these when it
+            // gets them (a sequence cut short by the end of a read, say).
+            if self.utf8_need == 0 {
+                match self.state {
+                    State::Ground if (0x20..0x7F).contains(&b) => {
+                        let start = i;
+                        i += 1;
+                        while i < bytes.len() && (0x20..0x7F).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        p.print_ascii(&bytes[start..i]);
+                        continue;
+                    }
+                    State::Ground if b >= 0xC2 => {
+                        if let Some((c, len)) = decode_utf8(&bytes[i..]) {
+                            p.print(c);
+                            i += len;
+                            continue;
+                        }
+                    }
+                    State::Ground if b == 0x1B && bytes.get(i + 1) == Some(&b'[') => {
+                        self.clear();
+                        self.state = State::CsiEntry;
+                        i += 2;
+                        continue;
+                    }
+                    State::CsiEntry | State::CsiParam if b.is_ascii_digit() || b == b';' => {
+                        self.state = State::CsiParam;
+                        while i < bytes.len() {
+                            match bytes[i] {
+                                d @ b'0'..=b'9' => self.params.digit(d),
+                                b';' => self.params.push(false),
+                                _ => break,
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    State::CsiEntry | State::CsiParam if (0x40..=0x7E).contains(&b) => {
+                        self.params.finish();
+                        p.csi(&self.params, &self.inter, b as char);
+                        self.state = State::Ground;
+                        i += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             self.byte(p, b);
+            i += 1;
         }
     }
 
@@ -396,6 +475,30 @@ impl Parser {
     }
 }
 
+/// The character at the start of `s` and its length in bytes, when the
+/// whole sequence is there: a lead byte followed by all the continuation
+/// bytes it asks for. Like the state machine fed the same bytes one at a
+/// time, a sequence that is complete but not valid UTF-8 (overlong, a
+/// surrogate, past U+10FFFF) is one U+FFFD. `None` leaves the bytes to the
+/// state machine: a sequence cut short or broken off by another byte.
+fn decode_utf8(s: &[u8]) -> Option<(char, usize)> {
+    let cont = |i: usize| s.get(i).filter(|&&b| b & 0xC0 == 0x80).map(|&b| (b & 0x3F) as u32);
+    let b0 = s[0];
+    let (cp, len, valid) = match b0 {
+        0xC2..=0xDF => ((b0 as u32 & 0x1F) << 6 | cont(1)?, 2, true),
+        0xE0..=0xEF => {
+            let (b1, b2) = (cont(1)?, cont(2)?);
+            ((b0 as u32 & 0x0F) << 12 | b1 << 6 | b2, 3, !(b0 == 0xE0 && b1 < 0x20) && !(b0 == 0xED && b1 >= 0x20))
+        }
+        0xF0..=0xF4 => {
+            let (b1, b2, b3) = (cont(1)?, cont(2)?, cont(3)?);
+            ((b0 as u32 & 0x07) << 18 | b1 << 12 | b2 << 6 | b3, 4, !(b0 == 0xF0 && b1 < 0x10) && !(b0 == 0xF4 && b1 >= 0x10))
+        }
+        _ => return None,
+    };
+    Some((if valid { char::from_u32(cp).unwrap_or('\u{FFFD}') } else { '\u{FFFD}' }, len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +517,7 @@ mod tests {
             self.0.push(format!(
                 "csi{}{:?}{action}",
                 String::from_utf8_lossy(inter),
-                params.groups()
+                params.groups().collect::<Vec<_>>()
             ));
         }
         fn esc(&mut self, inter: &[u8], b: u8) {
@@ -448,6 +551,103 @@ mod tests {
         assert_eq!(run(b"\x1b[m"), ["csi[]m"]);
         assert_eq!(run(b"\x1b[;5H"), ["csi[[0], [5]]H"]);
         assert_eq!(run(b"\x1b[2 q"), ["csi [[2]]q"]);
+    }
+
+    #[test]
+    fn whole_utf8_sequences_decode_as_std_does() {
+        let check = |seq: &[u8]| {
+            let want = std::str::from_utf8(seq).ok().and_then(|s| s.chars().next()).unwrap_or('\u{FFFD}');
+            assert_eq!(decode_utf8(seq), Some((want, seq.len())), "{seq:02x?}");
+            // Followed by more input, cut short, and broken off.
+            let mut longer = seq.to_vec();
+            longer.push(b'x');
+            assert_eq!(decode_utf8(&longer), Some((want, seq.len())));
+            assert_eq!(decode_utf8(&seq[..seq.len() - 1]), None);
+            *longer.last_mut().unwrap() = 0x1B;
+            longer.swap(seq.len() - 1, seq.len());
+            assert_eq!(decode_utf8(&longer[..seq.len()]), None);
+        };
+        for b0 in 0xC2..=0xDFu8 {
+            for b1 in 0x80..=0xBFu8 {
+                check(&[b0, b1]);
+            }
+        }
+        for b0 in 0xE0..=0xEFu8 {
+            for b1 in 0x80..=0xBFu8 {
+                for b2 in [0x80, 0x81, 0x9F, 0xA0, 0xBE, 0xBF] {
+                    check(&[b0, b1, b2]);
+                }
+            }
+        }
+        for b0 in 0xF0..=0xF4u8 {
+            for b1 in 0x80..=0xBFu8 {
+                for b2 in [0x80, 0x8F, 0x90, 0xBF] {
+                    for b3 in [0x80, 0xA5, 0xBF] {
+                        check(&[b0, b1, b2, b3]);
+                    }
+                }
+            }
+        }
+        for lead in (0x00..0xC2u8).chain(0xF5..=0xFF) {
+            assert_eq!(decode_utf8(&[lead, 0x80, 0x80, 0x80]), None);
+        }
+    }
+
+    #[test]
+    fn looking_ahead_changes_nothing() {
+        // The same bytes whole (runs of text, whole UTF-8 sequences and CSI
+        // parameters are taken at once) and one at a time (the state
+        // machine sees every byte): the same calls, in the same order.
+        const PIECES: &[&[u8]] = &[
+            b"plain text", b" ", b"~", b"\x7f", b"\r\n", b"\t", b"\x1b", b"\x1b[", b"\x1b[1;2H", b"\x1b[38:2::1:2:3;4m", b"\x1b[?1049h", b"\x1b[;;5", b"12;", b"9999999",
+            b":", b"m", b"H", b"\x18", b"\x1a", b"\x1b]0;t\xed\x95\x9c\x07", b"\x1b]8;;x\x1b\\", b"\x1bP$qm\x1b\\", b"\x1b(0", b"\x1b[ q", b"\x1b[>c",
+            "한글".as_bytes(), "日本語".as_bytes(), "é".as_bytes(), "😀".as_bytes(), b"\xe3\x81", b"\xf0\x9f\x98", b"\xc3", b"\x80", b"\xbf", b"\xc0\xaf", b"\xe0\x80\x80",
+            b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xff", b"\xf5", b"\x9c", b"\x00",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..400 {
+            let mut bytes = Vec::new();
+            for _ in 0..(1 + next() % 40) {
+                bytes.extend_from_slice(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            let whole = run(&bytes);
+            let mut one = Log::default();
+            let mut parser = Parser::new();
+            for b in &bytes {
+                parser.advance(&mut one, std::slice::from_ref(b));
+            }
+            assert_eq!(whole, one.0, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn params_by_position() {
+        struct Get(Vec<(Option<u16>, u16)>);
+        impl Perform for Get {
+            fn print(&mut self, _: char) {}
+            fn execute(&mut self, _: u8) {}
+            fn csi(&mut self, p: &Params, _: &[u8], _: char) {
+                self.0 = (0..4).map(|i| (p.raw(i), p.get(i, 7))).collect();
+            }
+            fn esc(&mut self, _: &[u8], _: u8) {}
+            fn osc(&mut self, _: &[u8]) {}
+            fn dcs(&mut self, _: &Params, _: &[u8], _: char, _: &[u8]) {}
+        }
+        let get = |bytes: &[u8]| {
+            let mut g = Get(Vec::new());
+            Parser::new().advance(&mut g, bytes);
+            g.0
+        };
+        // Sub-parameters belong to their group and are not counted.
+        assert_eq!(get(b"\x1b[4:3;0;9m"), [(Some(4), 4), (Some(0), 7), (Some(9), 9), (None, 7)]);
+        assert_eq!(get(b"\x1b[;5H"), [(Some(0), 7), (Some(5), 5), (None, 7), (None, 7)]);
+        assert_eq!(get(b"\x1b[m"), [(None, 7); 4]);
     }
 
     #[test]

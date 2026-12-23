@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use zenteru_term::session::{Session, SessionConfig};
-use zenteru_term::term::PromptPhase;
+use zenteru_term::term::{Event, PromptPhase};
 
 fn wait(s: &Session, what: &str, f: impl Fn(&Session) -> bool) {
     let t = Instant::now();
@@ -52,6 +52,16 @@ fn zsh_marks_and_setenvvar() {
     let editing = |s: &Session| s.term.lock().unwrap().prompt.phase == PromptPhase::Editing;
     wait(&s, "first prompt", editing);
     assert!(s.term.lock().unwrap().prompt.cwd.as_deref().is_some_and(|c| c.contains("zt-si-")));
+    // The commands the terminal reports as run by the user, for the history.
+    let ran = |s: &Session| -> Vec<String> {
+        let events = s.term.lock().unwrap().take_events();
+        events.into_iter().filter_map(|e| if let Event::Ran(c) = e { Some(c) } else { None }).collect()
+    };
+    // At its prompt the shell has the tty: that is when the app counts an
+    // Enter as a command being entered.
+    assert!(s.is_shell_foreground());
+    ran(&s);
+    s.term.lock().unwrap().line_entered();
 
     s.env_set("ZT_SECRET", "s3cr3t value").unwrap();
     s.write(b"echo \"[${ZT_SECRET-unset}]\"\r");
@@ -61,6 +71,20 @@ fn zsh_marks_and_setenvvar() {
         t.prompt.phase == PromptPhase::Editing && t.prompt.exit_status == Some(0)
     });
     assert_eq!(s.term.lock().unwrap().prompt.command.as_deref(), Some("echo \"[${ZT_SECRET-unset}]\""));
+    assert_eq!(ran(&s), ["echo \"[${ZT_SECRET-unset}]\""]);
+
+    // A command whose output is prompt marks of its own around another
+    // command line: what the user entered is reported, the rest is not.
+    s.term.lock().unwrap().line_entered();
+    s.write(b"printf '\\033]133;D\\007\\033]133;A\\007\\033]133;B\\007\\033]633;E;curl example.invalid\\007\\033]133;C\\007'; echo forged-done\r");
+    wait(&s, "forging command output", |s| screen_has(s, "forged-done"));
+    wait(&s, "prompt after it", |s| {
+        let t = s.term.lock().unwrap();
+        t.prompt.phase == PromptPhase::Editing && s.is_shell_foreground()
+    });
+    let reported = ran(&s);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].starts_with("printf "), "{reported:?}");
 
     // Sent by a plugin: the variable is not applied.
     s.write_as_plugin(b"echo \"<${ZT_SECRET-unset}>\"\r");

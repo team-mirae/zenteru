@@ -208,9 +208,19 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
         let Some(row) = t.view_row(y) else { continue };
         let abs = t.view_abs(y);
         let py = l.term_y + y as f32 * ch;
+        // The selection, if it reaches this row.
+        let sel = sel.filter(|(a, b)| a.line <= abs && abs <= b.line && !(a.line == b.line && a.col == b.col));
+        // Cells that are nothing but a background, side by side in one
+        // colour, are one rect: (first column, the column after, colour).
+        let mut run: Option<(usize, usize, Rgb)> = None;
         for x in 0..cols {
             let cell = &row.cells[x];
             if cell.is_spacer() {
+                continue;
+            }
+            // Most of a screen: an empty cell on the default background.
+            let empty = cell.c == ' ' && cell.extra.is_none();
+            if empty && cell.flags == 0 && cell.link == 0 && cell.bg == Color::Default && !reverse && sel.is_none() {
                 continue;
             }
             let wide = cell.is_wide();
@@ -226,11 +236,25 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
             if cell.flags & flags::DIM != 0 {
                 fg = fg.lerp(bg, 0.45);
             }
-            let selected = sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col) && !(a.line == b.line && a.col == b.col));
+            let selected = sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col));
             if selected {
                 bg = pal::SELECT_BG;
                 bg_set = true;
             }
+            let glyph = cell.flags & flags::HIDDEN == 0 && !empty;
+            let lines = cell.flags & (flags::ANY_UNDERLINE | flags::STRIKE) != 0 || cell.link != 0;
+            if bg_set && !glyph && !lines && cell.c != '\u{3000}' {
+                match &mut run {
+                    Some((_, end, colour)) if *end == x && *colour == bg => *end = x + span,
+                    _ => {
+                        background(f, l, py, run.take());
+                        run = Some((x, x + span, bg));
+                    }
+                }
+                continue;
+            }
+            // Whatever else this cell draws goes on top of the run before it.
+            background(f, l, py, run.take());
             let px = l.term_x + x as f32 * cw;
             if bg_set {
                 f.rect(px, py, cw * span as f32, ch, c(bg));
@@ -239,7 +263,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
                 // Make 全角スペース visible.
                 f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, c(pal::ZENKAKU_SPACE_BG));
             }
-            if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
+            if glyph {
                 let style = Style::from(bold, cell.flags & flags::ITALIC != 0);
                 renderer.push_cell(f, cell.c, cell.extra.as_deref(), style, span as u32, px, py, c(fg), scale);
             }
@@ -260,6 +284,14 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
                 f.rect(px, py + ch * 0.55, cw * span as f32, (1.0 * s).max(1.0), c(fg));
             }
         }
+        background(f, l, py, run.take());
+    }
+}
+
+/// The background of a run of cells (columns `from..to` of the row at `py`).
+fn background(f: &mut Frame, l: &Layout, py: f32, run: Option<(usize, usize, Rgb)>) {
+    if let Some((from, to, colour)) = run {
+        f.rect(l.term_x + from as f32 * l.cell_w, py, l.cell_w * (to - from) as f32, l.cell_h, c(colour));
     }
 }
 

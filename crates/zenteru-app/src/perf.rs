@@ -512,6 +512,131 @@ fn perf_cold() {
     println!("atlas: {glyphs} glyph rasters, {ui} ui rasters, shelf at {shelf:?} of 4096");
 }
 
+/// The cell walk as it was first written, one cell at a time with nothing
+/// merged or skipped: what `ui::cells` has to match, pixel for pixel.
+fn reference_cells(renderer: &mut Renderer, f: &mut Frame, t: &Terminal, l: &Layout, sel: Option<(crate::app::Pos, crate::app::Pos)>, fg_default: pal::Rgb, bg_default: pal::Rgb) {
+    use crate::font::Style;
+    use zenteru_term::cell::{Color, flags};
+    let resolve = |color: Color, default: pal::Rgb, bold_bright: bool| match color {
+        Color::Default => default,
+        Color::Indexed(mut i) => {
+            if bold_bright && i < 8 {
+                i += 8;
+            }
+            t.palette[i as usize].map_or(pal::ansi256(i), |(r, g, b)| pal::Rgb(r, g, b))
+        }
+        Color::Rgb(r, g, b) => pal::Rgb(r, g, b),
+    };
+    let scale = l.scale;
+    let s = scale as f32;
+    let (cw, ch) = (l.cell_w, l.cell_h);
+    let ascent = renderer.fonts(scale).ascent;
+    for y in 0..l.rows.min(t.rows) {
+        let Some(row) = t.view_row(y) else { continue };
+        let abs = t.view_abs(y);
+        let py = l.term_y + y as f32 * ch;
+        for x in 0..l.cols.min(t.cols) {
+            let cell = &row.cells[x];
+            if cell.is_spacer() {
+                continue;
+            }
+            let span = if cell.is_wide() { 2 } else { 1 };
+            let bold = cell.flags & flags::BOLD != 0;
+            let mut fg = resolve(cell.fg, fg_default, bold);
+            let mut bg = resolve(cell.bg, bg_default, false);
+            let mut bg_set = cell.bg != Color::Default;
+            if (cell.flags & flags::INVERSE != 0) != t.modes.reverse_video {
+                std::mem::swap(&mut fg, &mut bg);
+                bg_set = true;
+            }
+            if cell.flags & flags::DIM != 0 {
+                fg = fg.lerp(bg, 0.45);
+            }
+            if sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col) && !(a.line == b.line && a.col == b.col)) {
+                bg = pal::SELECT_BG;
+                bg_set = true;
+            }
+            let px = l.term_x + x as f32 * cw;
+            if bg_set {
+                f.rect(px, py, cw * span as f32, ch, rgba(bg, 1.0));
+            }
+            if cell.c == '\u{3000}' {
+                f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, rgba(pal::ZENKAKU_SPACE_BG, 1.0));
+            }
+            if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
+                renderer.push_glyph(f, &cell.text(), Style::from(bold, cell.flags & flags::ITALIC != 0), span as u32, px, py, rgba(fg, 1.0), None, scale);
+            }
+            if cell.flags & flags::ANY_UNDERLINE != 0 || cell.link != 0 {
+                let ul = match cell.ul {
+                    Color::Default => fg,
+                    other => resolve(other, fg, false),
+                };
+                let uy = py + ch - (ch - ascent) * 0.55;
+                let th = (1.0 * s).max(1.0);
+                f.rect(px, uy, cw * span as f32, th, rgba(ul, if cell.flags & flags::ANY_UNDERLINE == 0 { 0.5 } else { 1.0 }));
+                if cell.flags & flags::DOUBLE_UNDERLINE != 0 {
+                    f.rect(px, uy + 2.0 * th, cw * span as f32, th, rgba(ul, 1.0));
+                }
+            }
+            if cell.flags & flags::STRIKE != 0 {
+                f.rect(px, py + ch * 0.55, cw * span as f32, (1.0 * s).max(1.0), rgba(fg, 1.0));
+            }
+        }
+    }
+}
+
+/// The corners of the walk: hidden and blank cells on backgrounds, 全角
+/// spaces, wide cells, links and underlines of every kind, runs of one
+/// background broken by text.
+fn corners(cols: usize) -> String {
+    let mut out = String::from("\x1b[?7l\x1b[H");
+    out.push_str("\x1b[41m          \x1b[42m  x  \x1b[41m     \x1b[0m  plain  \x1b[44m\x1b[K\r\n");
+    out.push_str("\x1b[0;8;45mhidden text 한글\x1b[0;45m   \x1b[8m 　 \x1b[0m 　 全角\x1b[46m　　\x1b[0m\r\n");
+    out.push_str("\x1b[41m   \x1b[0m   \x1b[41m   \x1b[0m \x1b[41m \x1b[0m  \x1b[8;41mh\x1b[0m  \x1b[41m 한\x1b[8m글\x1b[0;41m \x1b[0m\r\n");
+    out.push_str("\x1b[0;7m inverse   한 \x1b[27m not \x1b[7;31;43m both \x1b[0m\r\n");
+    out.push_str("\x1b[0;4munder \x1b[21mdouble \x1b[4:3mcurly \x1b[58;5;196mred \x1b[0;9mstrike 한글\x1b[0;4;9;41m   \x1b[0m\r\n");
+    out.push_str("\x1b]8;;https://example.com/\x07a link 링크   \x1b]8;;\x07 after\r\n");
+    out.push_str("\x1b[48;2;30;30;46m가나다 abc \x1b[3mitalic f\x1b[23m    \x1b[1mW\x1b[0;48;2;30;30;46m😀 👩‍💻 e\u{301}\x1b[K\r\n");
+    out.push_str(&format!("\x1b[0;100m{}\x1b[0m", " ".repeat(cols)));
+    out
+}
+
+/// `ui::cells` against `reference_cells`: the same pixels, from no more
+/// instances, for every screen here, with and without a selection and
+/// reverse video.
+#[test]
+#[ignore = "needs CoreText and a Metal device"]
+fn perf_cells_match_reference() {
+    use crate::app::Pos;
+    let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
+    let (cols, rows) = (160, 40);
+    let l = layout(&mut r, cols, rows, 1.0);
+    for (name, text) in [("corners", corners(cols)), ("dense", dense(cols, rows)), ("typical", typical(cols, rows)), ("themed", themed(cols, rows))] {
+        for reverse in [false, true] {
+            let mut t = screen(&text, cols, rows);
+            if reverse {
+                t.feed(b"\x1b[?5h");
+            }
+            let base = t.view_abs(0);
+            let sels = [None, Some((Pos { line: base + 1, col: 5 }, Pos { line: base + 4, col: 30 })), Some((Pos { line: base, col: 0 }, Pos { line: base + rows as u64, col: 0 })), Some((Pos { line: base + 2, col: 7 }, Pos { line: base + 2, col: 7 }))];
+            for sel in sels {
+                let mut want = Frame::new(rgba(pal::BG, 1.0));
+                reference_cells(&mut r, &mut want, &t, &l, sel, pal::FG, pal::BG);
+                let mut got = Frame::new(rgba(pal::BG, 1.0));
+                crate::ui::cells(&mut r, &mut got, &t, &l, sel, pal::FG, pal::BG);
+                let (atlas, asize) = r.atlas_pixels();
+                let (w, h) = (l.w as usize, l.h as usize);
+                let a = composite(&want.insts, &atlas, asize, w, h, want.clear);
+                let b = composite(&got.insts, &atlas, asize, w, h, got.clear);
+                let wrong = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
+                assert_eq!(wrong, 0, "{name}, reverse {reverse}, selection {sel:?}: {wrong} pixels differ");
+                assert!(got.insts.len() <= want.insts.len(), "{name}: {} instances, the reference {}", got.insts.len(), want.insts.len());
+            }
+        }
+        println!("{name}: the same pixels as the reference walk");
+    }
+}
+
 /// A window title a program might set: all different, all about as long.
 fn title(i: usize) -> String {
     format!("~/Projects/zenteru — cargo build [{i}/4096] 빌드 중")

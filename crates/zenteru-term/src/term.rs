@@ -1810,9 +1810,12 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // Bytes, not a slice of the str: what follows a % need not be two
+        // hex digits, and can be the start of a multi-byte character.
+        let hex = |c: u8| (c as char).to_digit(16);
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
             }
@@ -2634,6 +2637,16 @@ mod tests {
         assert_eq!(t.edit_line().0.len(), 5000);
         assert!(t.edit_line_up_to(4999).is_none());
         assert_eq!(t.edit_line_up_to(5000).map(|e| e.0.len()), Some(5000));
+    }
+
+    #[test]
+    fn cwd_with_a_percent_sign_before_a_wide_character() {
+        // The shell integration reports the folder with only its spaces
+        // encoded: a % in its name arrives as it is.
+        let t = term(20, 2, "\x1b]7;file://host/tmp/100%완료\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/100%완료"));
+        let t = term(20, 2, "\x1b]7;file://host/a%20b%2F%a한%+f%4\x07");
+        assert_eq!(t.prompt.cwd.as_deref(), Some("/a b/%a한%+f%4"));
     }
 
     #[test]

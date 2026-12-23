@@ -255,6 +255,29 @@ impl Shelves {
     }
 }
 
+/// One drawing of a line of UI text: how it was asked for, and its raster
+/// with the width drawn (None: nothing to draw).
+struct UiLine {
+    weight: UiWeight,
+    /// Size in tenths of a pixel.
+    size: u32,
+    color: [u8; 4],
+    /// `Renderer::key` of the scale.
+    scale: u32,
+    cut: Cut,
+    drawn: Option<(GlyphEntry, f32)>,
+}
+
+/// Whether a line of UI text was shortened to fit.
+enum Cut {
+    /// No: it fitted, at this width, and is the same raster wherever it
+    /// fits. A title is asked for at a new width with every step of a
+    /// window resize.
+    Whole(f64),
+    /// Cut for this width in whole pixels (or nothing to draw at it).
+    At(u32),
+}
+
 /// More glyph rasters than this are dropped whether or not the atlas has
 /// room: text that draws nothing takes none, and nothing else bounds it.
 const GLYPHS_MAX: usize = 1 << 17;
@@ -368,8 +391,8 @@ pub struct Renderer {
     /// Panel images scaled to a size: (image key, w px, h px).
     images: HashMap<(u64, u32, u32), Option<GlyphEntry>>,
     fonts: HashMap<u32, Fonts>,
-    /// SF Pro UI lines: (text, weight, size, max width, colour, scale).
-    ui: HashMap<(String, UiWeight, u32, u32, [u8; 4], u32), Option<(GlyphEntry, f32)>>,
+    /// SF Pro UI lines by text: each way a text was drawn, the latest last.
+    ui: HashMap<Box<str>, Vec<UiLine>>,
     /// UI font (ascent, descent) by size in tenths of a pixel.
     ui_metrics: HashMap<u32, (f32, f32)>,
     /// Widths of UI text already measured: by text, then (weight, size in
@@ -750,11 +773,19 @@ impl Renderer {
     pub fn ui_text_pt(&mut self, f: &mut Frame, s: &str, x: f32, top: f32, band_h: f32, max_w: f32, color: Rgba, weight: UiWeight, pt: f64, scale: f64) -> f32 {
         let size_px = pt * scale;
         let c8 = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let key = (s.to_string(), weight, (size_px * 10.0) as u32, max_w.max(0.0) as u32, c8, Self::key(scale));
-        let entry = match self.ui.get(&key) {
-            Some(e) => *e,
+        let (size, at, scale_key) = ((size_px * 10.0) as u32, max_w.max(0.0) as u32, Self::key(scale));
+        let found = self.ui.get(s).and_then(|lines| {
+            let fits = |l: &UiLine| match l.cut {
+                Cut::Whole(w) => max_w >= 1.0 && w <= max_w as f64,
+                Cut::At(a) => a == at,
+            };
+            lines.iter().rev().find(|l| l.weight == weight && l.size == size && l.color == c8 && l.scale == scale_key && fits(l))
+        });
+        let entry = match found {
+            Some(l) => l.drawn,
             None => {
                 let r = self.fonts(scale).rasterize_ui(s, weight, size_px, max_w as f64, color);
+                let cut = r.as_ref().and_then(|u| u.whole).map_or(Cut::At(at), Cut::Whole);
                 let e = r.and_then(|u| {
                     let r = u.raster;
                     if r.w == 0 || r.h == 0 {
@@ -767,7 +798,13 @@ impl Renderer {
                     let g = GlyphEntry { uv: [ax as f32 / sz, ay as f32 / sz, (ax + r.w) as f32 / sz, (ay + r.h) as f32 / sz], w: r.w as f32, h: r.h as f32, left: r.left as f32, top: r.top as f32, color: true };
                     Some((g, u.width))
                 });
-                self.ui.insert(key, e);
+                let line = UiLine { weight, size, color: c8, scale: scale_key, cut, drawn: e };
+                match self.ui.get_mut(s) {
+                    Some(lines) => lines.push(line),
+                    None => {
+                        self.ui.insert(s.into(), vec![line]);
+                    }
+                }
                 e
             }
         };
@@ -828,7 +865,7 @@ impl Renderer {
     /// (glyph rasters, ui rasters, (atlas rows of glyphs, rows of the rest)).
     pub fn counts(&self) -> (usize, usize, (u32, u32)) {
         let s = &self.shelves;
-        (self.glyphs.len(), self.ui.len(), (s.top.1 + s.top.2, s.size - s.bottom.1 + s.bottom.2))
+        (self.glyphs.len(), self.ui.values().map(Vec::len).sum(), (s.top.1 + s.top.2, s.size - s.bottom.1 + s.bottom.2))
     }
 
     /// The atlas as BGRA bytes, and its side in pixels.

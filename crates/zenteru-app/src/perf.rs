@@ -801,6 +801,45 @@ fn perf_chrome() {
     println!("wrapping a panel's transcript of 100 messages ({} KiB): {:.3} ms", 100 * msg.len() / 1024, min);
 }
 
+/// A line of UI text that fits is cached once and used at every width it
+/// fits (render.rs `Cut::Whole`). That holds only if CoreText leaves a
+/// line alone exactly when its width is no more than the width given:
+/// checked here on the rasters themselves.
+#[test]
+#[ignore = "needs CoreText and a Metal device"]
+fn perf_ui_text_whole_at_any_width() {
+    use crate::font::UiWeight;
+    let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
+    let color = [0.9, 0.8, 1.0, 0.9];
+    for scale in [1.0, 2.0] {
+        let fonts = r.fonts(scale);
+        for text in ["zenteru — perf/text", "commands", "×", "설정 · 設定 😀 ｶﾅ", "~/Projects/zenteru — cargo build [12/4096] 빌드 중", "a"] {
+            for weight in [UiWeight::Regular, UiWeight::Semibold] {
+                let size = 13.0 * scale;
+                let whole = fonts.rasterize_ui(text, weight, size, 1e6, color).expect("drawn");
+                let full_w = whole.whole.expect("nothing to cut at a million pixels");
+                assert_eq!(whole.width, full_w as f32);
+                // (A line with fallback fonts measures a few 1e-10 apart from one time to the next.)
+                for max_w in [full_w + 1e-3, full_w.ceil() + 1.0, full_w + 50.0, 4000.0] {
+                    let u = fonts.rasterize_ui(text, weight, size, max_w, color).expect("drawn");
+                    assert!(u.whole.is_some_and(|w| (w - full_w).abs() < 1e-6), "{text:?} at {max_w} of {full_w}: {:?}", u.whole);
+                    let (a, b) = (&u.raster, &whole.raster);
+                    assert!((u.width - whole.width).abs() < 1e-3 && (a.w, a.h, a.left, a.top) == (b.w, b.h, b.left, b.top) && a.data == b.data, "{text:?} at {max_w}: not the raster of the whole line");
+                }
+                for max_w in [full_w - 0.01, full_w * 0.6] {
+                    if max_w < 1.0 {
+                        continue;
+                    }
+                    let u = fonts.rasterize_ui(text, weight, size, max_w, color).expect("drawn");
+                    assert_eq!(u.whole, None, "{text:?} at {max_w} of {full_w}");
+                    assert!(u.width <= max_w as f32 + 0.01 || text.chars().count() == 1, "{text:?} cut to {max_w} is {} wide", u.width);
+                }
+            }
+        }
+    }
+    println!("whole lines: the same raster at every width they fit");
+}
+
 /// For a sampling profiler: prints its pid, then redraws one screen for a
 /// while. `ZENTERU_PERF_SPIN` picks the screen (dense, typical, themed,
 /// blank) or `unseen` (every hangul syllable and kanji once per style);

@@ -2100,6 +2100,10 @@ fn reflow(lines: Vec<Row>, cursor: (usize, usize), cols: usize, floor: Option<us
 }
 
 #[cfg(test)]
+#[path = "term_fuzz.rs"]
+mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

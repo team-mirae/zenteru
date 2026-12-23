@@ -81,7 +81,8 @@ Semantics an IME MUST respect:
   is **not** in `line` and is never counted: the core discards it first (§6).
 * `text` is inserted as typed keys (no bracketed paste). It MUST be valid for
   the shell at that spot: shell-quote file names (`My\ Docs/`), keep an
-  open quote open.
+  open quote open. Control characters in it are not typed (a line break
+  would run the line): write them the way the shell quotes them (`$'\n'`).
 * The order of `items` is the ranking. `score` is informational only.
 * `source` is honest: an item derived from the IME is `"ime"` even when it
   completes to a file name; an item that came from `session.complete_shell`

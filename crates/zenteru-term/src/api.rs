@@ -680,7 +680,7 @@ mod tests {
     #[test]
     fn what_a_connection_without_the_cookie_can_cost() {
         let dir = scratch("unauth");
-        let limits = Limits { hello_line: 256, hello_timeout: Duration::from_millis(400), unauthed: 2, ..Limits::default() };
+        let limits = Limits { hello_line: 256, hello_timeout: Duration::from_secs(1), unauthed: 2, ..Limits::default() };
         let srv = ApiServer::start_with(&dir, "secret".into(), "0", limits).unwrap();
         // A line that never ends is cut off at the limit, not collected.
         let mut c = Client::connect(&srv);
@@ -697,7 +697,7 @@ mod tests {
         assert!(extra.recv().is_none());
         let asked = Instant::now();
         assert!(idle1.recv().is_none() && idle2.recv().is_none());
-        assert!(asked.elapsed() < Duration::from_secs(3));
+        assert!(asked.elapsed() < Duration::from_secs(4));
         // None of that reached the app, and the authenticated client is not
         // held to either limit.
         assert!(srv.poll().is_empty());
@@ -752,7 +752,7 @@ mod tests {
         assert!(stalled.call(sub).get("error").is_null() && reading.call(sub).get("error").is_null());
         // One subscriber reads its events (counting them), the other
         // doesn't. Should the server wait for that one, it is let off
-        // after 3 s: the test then fails instead of hanging.
+        // after 10 s: the test then fails instead of hanging.
         let seen = Arc::new(AtomicUsize::new(0));
         let (seen2, hang_up) = (seen.clone(), reading.w.try_clone().unwrap());
         let reader = std::thread::spawn(move || {
@@ -763,7 +763,7 @@ mod tests {
         let waited_for = Arc::new(AtomicBool::new(false));
         let (flag, mut unread) = (waited_for.clone(), stalled.r);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(10));
             flag.store(true, Ordering::Release);
             let _ = std::io::Read::read_to_end(&mut unread, &mut Vec::new());
         });

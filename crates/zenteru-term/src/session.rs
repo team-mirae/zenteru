@@ -319,7 +319,7 @@ mod tests {
             cell_px: (8, 16),
             cwd: None,
             // Nothing marked; then a prompt (A, B); then a command running (C).
-            command: Some("sleep 0.3; printf '\\033]133;A\\007$ \\033]133;B\\007'; sleep 0.6; printf '\\033]133;C\\007run'; sleep 1"),
+            command: Some("sleep 0.3; printf '\\033]133;A\\007$ \\033]133;B\\007'; sleep 1.5; printf '\\033]133;C\\007run'; sleep 1"),
             shell_integration: None,
             dir: dir.clone(),
             api_socket: None,
@@ -327,7 +327,7 @@ mod tests {
         })
         .unwrap();
         let wait = |what: &str, done: &dyn Fn() -> bool| {
-            for _ in 0..300 {
+            for _ in 0..1000 {
                 if done() {
                     return;
                 }

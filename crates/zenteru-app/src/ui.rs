@@ -195,6 +195,7 @@ fn elide(s: &str, max: usize) -> String {
 }
 
 pub fn draw(app: &mut App, wid: &str) {
+    let started = std::time::Instant::now();
     let Some(wi) = app.win_index(wid) else { return };
     let items = app.windows[wi].palette.as_ref().map(|p| app.command_items(&p.text)).unwrap_or_default();
     // A right-⌘W question shows in its tab, the ⌘Q one in every window, the
@@ -1049,6 +1050,8 @@ pub fn draw(app: &mut App, wid: &str) {
     if animate {
         win.dirty = true;
     }
+    renderer.stats.frames += 1;
+    renderer.stats.build_ns += started.elapsed().as_nanos() as u64;
     win.handle.present(renderer, &f, (l.w, l.h));
 }
 

@@ -918,6 +918,13 @@ impl App {
     // ---- the main loop ------------------------------------------------
 
     pub fn tick(&mut self) {
+        let started = Instant::now();
+        self.tick_inner();
+        self.renderer.stats.ticks += 1;
+        self.renderer.stats.tick_ns += started.elapsed().as_nanos() as u64;
+    }
+
+    fn tick_inner(&mut self) {
         self.poll_api();
         self.poll_sessions();
         self.expire_waits();
@@ -3603,6 +3610,20 @@ impl App {
                                 .unwrap_or_default(),
                         ),
                     )
+                    .with("perf", {
+                        let s = &self.renderer.stats;
+                        Json::obj()
+                            .with("ticks", s.ticks)
+                            .with("tick_ns", s.tick_ns)
+                            .with("frames", s.frames)
+                            .with("presented", s.presented)
+                            .with("build_ns", s.build_ns)
+                            .with("render_ns", s.render_ns)
+                            .with("drawable_ns", s.drawable_ns)
+                            .with("drawable_max_ns", s.drawable_max_ns)
+                            .with("insts", s.insts)
+                            .with("bytes", s.bytes)
+                    })
                     .with("tabs_asking", self.close_guard.bulk.as_ref().map(|b| b.tabs.len()))
                     .with("glass", self.glass.as_str())
                     .with("commands_open", pal.is_some())

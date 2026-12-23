@@ -240,6 +240,27 @@ impl Frame {
     }
 }
 
+/// Counters for `debug.state` (ZENTERU_DEBUG): how often the loop runs and
+/// what a frame costs. Times are nanosecond totals since launch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Passes of the main loop (`App::tick`), and the time spent in them.
+    pub ticks: u64,
+    pub tick_ns: u64,
+    /// Frames built (`ui::draw`), and of those the ones a drawable took.
+    pub frames: u64,
+    pub presented: u64,
+    /// Building frames, up to the renderer.
+    pub build_ns: u64,
+    /// `Renderer::render` in all, and its wait for a drawable.
+    pub render_ns: u64,
+    pub drawable_ns: u64,
+    pub drawable_max_ns: u64,
+    /// Instances in the last frame; instance bytes handed to Metal in all.
+    pub insts: u64,
+    pub bytes: u64,
+}
+
 pub struct Renderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -260,6 +281,7 @@ pub struct Renderer {
     pub font_size: f64,
     /// The Latin font by name (settings: `latin font`); None: SF Mono.
     pub latin_font: Option<String>,
+    pub stats: Stats,
 }
 
 /// Point size of UI text (tab titles, the window header, Settings). It
@@ -303,6 +325,7 @@ impl Renderer {
             ui_metrics: HashMap::new(),
             font_size,
             latin_font: None,
+            stats: Stats::default(),
         }
     }
 
@@ -539,11 +562,27 @@ impl Renderer {
     }
 
     pub fn render(&mut self, layer: &CAMetalLayer, frame: &Frame, size: (f32, f32)) {
-        let Some(drawable) = layer.nextDrawable() else { return };
-        let texture = drawable.texture();
+        let t0 = std::time::Instant::now();
+        let drawable = layer.nextDrawable();
+        let waited = t0.elapsed().as_nanos() as u64;
+        self.stats.drawable_ns += waited;
+        self.stats.drawable_max_ns = self.stats.drawable_max_ns.max(waited);
+        self.stats.insts = frame.insts.len() as u64;
+        let Some(drawable) = drawable else { return };
+        if let Some(cmd) = self.encode(&drawable.texture(), frame, size) {
+            let d: &ProtocolObject<dyn objc2_metal::MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+            cmd.presentDrawable(d);
+            cmd.commit();
+            self.stats.presented += 1;
+        }
+        self.stats.render_ns += t0.elapsed().as_nanos() as u64;
+    }
+
+    /// One render pass that draws `frame` into `texture`, ready to commit.
+    fn encode(&mut self, texture: &ProtocolObject<dyn MTLTexture>, frame: &Frame, size: (f32, f32)) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let pass = MTLRenderPassDescriptor::new();
         let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        ca.setTexture(Some(&texture));
+        ca.setTexture(Some(texture));
         ca.setLoadAction(MTLLoadAction::Clear);
         ca.setStoreAction(MTLStoreAction::Store);
         // Premultiplied, like everything drawn: with a see-through window
@@ -551,11 +590,12 @@ impl Renderer {
         let c = frame.clear;
         let a = c[3] as f64;
         ca.setClearColor(MTLClearColor { red: c[0] as f64 * a, green: c[1] as f64 * a, blue: c[2] as f64 * a, alpha: a });
-        let Some(cmd) = self.queue.commandBuffer() else { return };
-        let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return };
+        let cmd = self.queue.commandBuffer()?;
+        let enc = cmd.renderCommandEncoderWithDescriptor(&pass)?;
         if !frame.insts.is_empty() {
             enc.setRenderPipelineState(&self.pipeline);
             let bytes = frame.insts.len() * std::mem::size_of::<Inst>();
+            self.stats.bytes += bytes as u64;
             let buf = unsafe {
                 self.device.newBufferWithBytes_length_options(
                     NonNull::new(frame.insts.as_ptr() as *mut _).unwrap(),
@@ -565,7 +605,7 @@ impl Renderer {
             };
             let Some(buf) = buf else {
                 enc.endEncoding();
-                return;
+                return None;
             };
             let vp: [f32; 2] = [size.0, size.1];
             unsafe {
@@ -576,9 +616,7 @@ impl Renderer {
             }
         }
         enc.endEncoding();
-        let d: &ProtocolObject<dyn objc2_metal::MTLDrawable> = ProtocolObject::from_ref(&*drawable);
-        cmd.presentDrawable(d);
-        cmd.commit();
+        Some(cmd)
     }
 }
 
@@ -591,3 +629,144 @@ mod unicode_segmentation_shim {
 }
 
 pub fn _unused(_: &dyn CAMetalDrawable) {}
+
+#[cfg(test)]
+mod bench {
+    //! What a frame costs the renderer, measured off screen (no window and
+    //! no drawable, so it runs anywhere):
+    //!
+    //!     cargo test --release -p zenteru-app -- --ignored --nocapture frame_cost
+    use super::*;
+    use std::time::Instant;
+
+    /// A 4K display at 1x holds about this many cells full screen.
+    const COLS: usize = 480;
+    const ROWS: usize = 118;
+
+    /// A screen as `ui::draw` queues it: `fill` percent of the cells hold
+    /// a glyph (ASCII, with every third row 한글 and かな), a tenth of
+    /// them on a background.
+    fn screen(r: &mut Renderer, fill: usize) -> (Frame, (f32, f32)) {
+        let (cw, ch) = {
+            let f = r.fonts(1.0);
+            (f.cell_w, f.cell_h)
+        };
+        let ascii: Vec<String> = (33u8..127).map(|b| (b as char).to_string()).collect();
+        let wide: Vec<String> = "한글텍스트를그리는데드는비용ひらがなカタカナ漢字日本語".chars().map(String::from).collect();
+        let mut f = Frame::new([0.07, 0.06, 0.1, 0.8]);
+        for y in 0..ROWS {
+            let zenkaku = y % 3 == 2;
+            let mut x = 0;
+            while x < COLS {
+                let span = if zenkaku && x + 1 < COLS { 2 } else { 1 };
+                if (x * 31 + y * 17) % 100 < fill {
+                    let (px, py) = (x as f32 * cw, y as f32 * ch);
+                    if (x + y) % 10 == 0 {
+                        f.rect(px, py, cw * span as f32, ch, [0.2, 0.2, 0.3, 1.0]);
+                    }
+                    let text = if span == 2 { &wide[(x / 2 + y) % wide.len()] } else { &ascii[(x * 7 + y) % ascii.len()] };
+                    r.push_glyph(&mut f, text, Style::Regular, span as u32, px, py, [0.9, 0.9, 0.95, 1.0], None, 1.0);
+                }
+                x += span;
+            }
+        }
+        (f, (COLS as f32 * cw, ROWS as f32 * ch))
+    }
+
+    /// `n` cell-sized instances of one kind, tiled over the target.
+    fn tiles(n: usize, size: (f32, f32), make: impl Fn([f32; 4]) -> Inst) -> Frame {
+        let mut f = Frame::new([0.07, 0.06, 0.1, 0.8]);
+        let (w, h) = (8.0f32, 18.0f32);
+        let per_row = (size.0 / w) as usize;
+        for i in 0..n {
+            f.insts.push(make([(i % per_row) as f32 * w, ((i / per_row) as f32 * h) % (size.1 - h), w, h]));
+        }
+        f
+    }
+
+    fn target(r: &Renderer, w: usize, h: usize) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w, h, false) };
+        td.setUsage(MTLTextureUsage::RenderTarget);
+        td.setStorageMode(objc2_metal::MTLStorageMode::Private);
+        r.device.newTextureWithDescriptor(&td).expect("offscreen target")
+    }
+
+    /// Draw `frame` `n` times: (min, median) CPU ms to encode and commit
+    /// one, and the same for the GPU's time on it.
+    fn run(r: &mut Renderer, tex: &ProtocolObject<dyn MTLTexture>, frame: &Frame, size: (f32, f32), n: usize) -> [(f64, f64); 2] {
+        let (mut cpu, mut gpu) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let t = Instant::now();
+            let cmd = r.encode(tex, frame, size).expect("command buffer");
+            cmd.commit();
+            cpu.push(t.elapsed().as_secs_f64() * 1e3);
+            cmd.waitUntilCompleted();
+            gpu.push((cmd.GPUEndTime() - cmd.GPUStartTime()) * 1e3);
+        }
+        [cpu, gpu].map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[0], v[v.len() / 2])
+        })
+    }
+
+    #[test]
+    #[ignore = "a benchmark: run it alone, in release"]
+    fn frame_cost() {
+        let mut r = Renderer::new(13.0);
+        let (w, h) = (3840usize, 2160usize);
+        let tex = target(&r, w, h);
+        println!("instance: {} bytes; target {w}x{h}", std::mem::size_of::<Inst>());
+        for fill in [100, 40, 10] {
+            let (frame, size) = screen(&mut r, fill);
+            let build = (0..20)
+                .map(|_| {
+                    let t = Instant::now();
+                    let f = screen(&mut r, fill);
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    drop(f);
+                    ms
+                })
+                .fold(f64::MAX, f64::min);
+            let bytes0 = r.stats.bytes;
+            let [cpu, gpu] = run(&mut r, &tex, &frame, size, 200);
+            let mb = (r.stats.bytes - bytes0) as f64 / 200.0 / (1 << 20) as f64;
+            println!(
+                "screen {COLS}x{ROWS}, {fill:3}% full: {:6} instances, {mb:5.2} MiB/frame | queue {build:6.3} ms | encode+commit min {:6.3} median {:6.3} ms | gpu min {:6.3} median {:6.3} ms",
+                frame.insts.len(),
+                cpu.0,
+                cpu.1,
+                gpu.0,
+                gpu.1
+            );
+        }
+        // What the fragment shader costs per kind of instance: 50,000 cell-sized
+        // quads of each, and the clear alone.
+        let size = (w as f32, h as f32);
+        let uv = [0.0, 0.0, 8.0 / 4096.0, 18.0 / 4096.0];
+        let (c1, c2) = ([0.9, 0.5, 0.7, 0.8], [0.5, 0.4, 0.9, 0.8]);
+        let kinds: [(&str, Box<dyn Fn([f32; 4]) -> Inst>); 7] = [
+            ("rect", Box::new(|rect| Inst { rect, color: c1, ..Default::default() })),
+            ("round rect", Box::new(|rect| Inst { rect, color: c1, radius: 3.0, ..Default::default() })),
+            ("span rect", Box::new(|rect| Inst { rect, color: c1, color2: c2, extra: [0.0, 3840.0, 0.0, 0.0], ..Default::default() })),
+            ("glyph", Box::new(|rect| Inst { rect, uv, color: c1, color2: c1, kind: 1, ..Default::default() })),
+            ("colour glyph", Box::new(|rect| Inst { rect, uv, color: [1.0; 4], kind: 2, ..Default::default() })),
+            ("gradient rect", Box::new(|rect| Inst { rect, color: c1, color2: c2, kind: 3, radius: 3.0, ..Default::default() })),
+            ("gradient border", Box::new(|rect| Inst { rect, color: c1, color2: c2, extra: [rect[0], rect[0] + rect[2], 1.0, 0.0], kind: 4, radius: 3.0, ..Default::default() })),
+        ];
+        let [_, clear] = run(&mut r, &tex, &Frame::new([0.07, 0.06, 0.1, 0.8]), size, 100);
+        println!("clear only: gpu min {:.3} median {:.3} ms", clear.0, clear.1);
+        for (name, make) in kinds {
+            let [_, gpu] = run(&mut r, &tex, &tiles(50_000, size, make), size, 100);
+            println!("50,000 x {name:15}: gpu min {:.3} median {:.3} ms", gpu.0, gpu.1);
+        }
+        // Overdraw: whole-target translucent rects on top of each other.
+        for layers in [1, 4] {
+            let mut f = Frame::new([0.07, 0.06, 0.1, 0.8]);
+            for _ in 0..layers {
+                f.rect(0.0, 0.0, size.0, size.1, [0.2, 0.2, 0.3, 0.5]);
+            }
+            let [_, gpu] = run(&mut r, &tex, &f, size, 100);
+            println!("{layers} full-target rect(s): gpu min {:.3} median {:.3} ms", gpu.0, gpu.1);
+        }
+    }
+}

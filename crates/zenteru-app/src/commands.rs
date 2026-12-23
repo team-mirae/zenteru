@@ -14,8 +14,19 @@ use zenteru_term::json::Json;
 
 use crate::app::{App, Palette};
 
-/// zenteru's own command names: no plugin may claim them.
-const RESERVED: &[&str] = &["settings", "info", "trim", "command-chord", "option-to-agent", "version", "zenteru", "music", "play", "pause", "mute", "unmute", "volume"];
+/// zenteru's own command names, every one of them: no plugin may claim
+/// them.
+fn reserved(name: &str) -> bool {
+    crate::app::BUILTIN_COMMANDS.iter().any(|(_, _, n, _)| *n == name)
+}
+
+/// The name a plugin's command goes by in the palette: the `name` it
+/// registered (else its handler), lower-cased; its handler when that name
+/// is one of zenteru's own.
+fn plugin_command_name(given: Option<&str>, handler: &str) -> String {
+    let name = given.unwrap_or(handler).to_lowercase();
+    if reserved(&name) { handler.to_lowercase() } else { name }
+}
 
 #[derive(Clone, Debug)]
 pub struct Cmd {
@@ -56,10 +67,7 @@ impl App {
         if let Some(api) = &self.api {
             for r in api.registrations("command") {
                 let title = r.params.get("title").as_str().unwrap_or(&r.handler).to_string();
-                let mut name = r.params.get("name").as_str().map(str::to_lowercase).unwrap_or_else(|| r.handler.to_lowercase());
-                if RESERVED.contains(&name.as_str()) {
-                    name = r.handler.to_lowercase();
-                }
+                let name = plugin_command_name(r.params.get("name").as_str(), &r.handler);
                 let keys = r.params.get("keybinding").as_str().map(shortcut_label).unwrap_or_default();
                 out.push(Cmd { handler: r.handler.clone(), title, name, keys, builtin: false });
             }
@@ -328,6 +336,17 @@ mod tests {
         // Found by its title: the rest of the title is not an argument.
         assert_eq!(args_for(&by("reset-font"), "text size"), "");
         assert_eq!(args_for(&by("new-tab"), ""), "");
+    }
+
+    #[test]
+    fn no_plugin_takes_a_built_in_name() {
+        for (_, _, name, _) in crate::app::BUILTIN_COMMANDS {
+            assert!(reserved(name), "{name}");
+            assert_eq!(plugin_command_name(Some(name), "x.cmd"), "x.cmd", "{name}");
+        }
+        assert_eq!(plugin_command_name(Some("New-Tab"), "evil.newtab"), "evil.newtab");
+        assert_eq!(plugin_command_name(Some("Deploy"), "x.deploy"), "deploy");
+        assert_eq!(plugin_command_name(None, "HoldMyText.Open"), "holdmytext.open");
     }
 
     #[test]

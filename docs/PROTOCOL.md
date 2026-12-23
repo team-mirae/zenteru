@@ -170,7 +170,10 @@ Kinds:
 * `command` — appears in the command palette (⌘⇧P) as `title`, with its
   `keybinding` beside it. Its `name` param (default: the handler) finds it
   there too, and what is typed after the name is its arguments (`deploy
-  staging`). `keybinding` like `"cmd+shift+e"` optionally binds it. Invoked
+  staging`). The names of zenteru's own commands (`new-tab`, `clear`,
+  `settings`, …) are all reserved: a command registered with one goes by
+  its handler instead. Handlers may not start with `zenteru.`
+  (`rpc.register` answers `bad_request`). `keybinding` like `"cmd+shift+e"` optionally binds it. Invoked
   with `args: {session_id, window_id, tab_id}` plus, from the palette,
   `{line, argv, source: "black_magic"}` (the text after the name;
   `black_magic` is the palette's name on the wire). Return value ignored.

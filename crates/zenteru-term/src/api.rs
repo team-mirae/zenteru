@@ -521,6 +521,13 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
                     reply(Err(err("bad_request", "handler and kind required")));
                     continue;
                 };
+                // `zenteru.<name>` is how the app's own commands are called
+                // (rpc.call, the palette): a handler of that name would
+                // only ever be listed, and run the built-in instead.
+                if handler.to_lowercase().starts_with("zenteru.") {
+                    reply(Err(err("bad_request", "handler names starting with zenteru. are reserved")));
+                    continue;
+                }
                 let mut regs = sh.regs.lock().unwrap();
                 if regs.iter().filter(|r| r.conn == id && r.handler != handler).count() >= sh.limits.registrations {
                     drop(regs);
@@ -713,6 +720,7 @@ mod tests {
         let reg = |h: &str| format!(r#"{{"id":3,"method":"rpc.register","params":{{"handler":"{h}","kind":"function"}}}}"#);
         assert!(c.call(&reg("a")).get("error").is_null() && c.call(&reg("b")).get("error").is_null());
         assert_eq!(message(&c.call(&reg("c"))), Some("too many registrations on this connection"));
+        assert_eq!(message(&c.call(&reg("Zenteru.close_tab"))), Some("handler names starting with zenteru. are reserved"));
         assert!(c.call(&reg("a")).get("error").is_null(), "registering a handler again replaces it");
         // (Each accepted registration also tells the app to refresh its menus.)
         let mut told = 0;

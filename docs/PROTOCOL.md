@@ -115,7 +115,7 @@ Prompt = {state: "editing"|"running"|"finished"|"unknown",
 ### Line references
 * `rel` — relative index: 0 is the cursor's line, then -1, -2, … upward,
   into scrollback. Agentic helpers get these from lines like
-  `@why did -3 fail?`.
+  `why did -3 fail?`.
 * `id` — the line's UUIDv7, minted when the line first got content (48-bit
   Unix ms landing time + random salt; times are never adjusted), so a line
   can be found again after more output has arrived. `landed_ms` is its
@@ -156,17 +156,18 @@ zenteru touches `$ZENTERU_SESSION_DIR/skip-env-once`; the hook consumes it.
 | `rpc.unregister` | `{handler}` | `{}` |
 
 Kinds:
-* `command` — appears in Black Magic (⌘⇧P or `@`) as `title`, typed as
-  `@<name>` (`name` param; default: the handler). `keybinding` like
-  `"cmd+shift+e"` optionally binds it. Invoked with
-  `args: {session_id, window_id, tab_id}` plus, from Black Magic,
-  `{line, argv, source: "black_magic"}` (the text after the name). Return
-  value ignored.
-* `agent` — an **agentic helper** (Consumer<String>): Black Magic lines that
+* `command` — appears in the command palette (⌘⇧P) as `title`, with its
+  `keybinding` beside it. Its `name` param (default: the handler) finds it
+  there too, and what is typed after the name is its arguments (`deploy
+  staging`). `keybinding` like `"cmd+shift+e"` optionally binds it. Invoked
+  with `args: {session_id, window_id, tab_id}` plus, from the palette,
+  `{line, argv, source: "black_magic"}` (the text after the name;
+  `black_magic` is the palette's name on the wire). Return value ignored.
+* `agent` — an **agentic helper** (Consumer<String>): palette lines that
   match no command go to the registered helper with the highest `priority`,
   as `args: {text, session_id, window_id, tab_id, source: "black_magic"}`.
   Left ⌥ + right ⌥ calls one helper (the default from settings → helper
-  or `@option-to-agent set-helper NAME`, else the most recently used, else
+  or `option-to-agent set-helper NAME`, else the most recently used, else
   the one with the highest `priority`) with `text: ""` and
   `source: "open"`: show and focus your UI, ask nothing. Answer at once and work in the background. Guide:
   [AGENTIC_HELPERS.md](AGENTIC_HELPERS.md).
@@ -232,22 +233,25 @@ Panel events arrive on subscription kind `panel` (`notify.subscribe {kind:"panel
 (destroyed). The core never echoes input into the transcript — the plugin
 decides what to show. `panel.update` with `actions: []` removes buttons.
 
-### Black Magic (core behaviour)
-Typing `@` opens **Black Magic** (the label is never translated) when no
-program is reading keys itself: an empty shell prompt (exact with shell
-integration; over ssh/mosh or without integration, nothing typed since
-Enter and the cursor right after a `$ % # ❯ » ➜`-style prompt that isn't a
-box-drawn input field), or vim/nvim outside insert/replace/command-line
-mode. ⌘⇧P opens the same bar. `@@` types a literal `@`. `@music [focus|play|pause|mute|unmute|volume …|next|prev]`
-plus `@music-focus`, `@play`, `@pause`, `@mute`, `@unmute`, `@volume …` are
-built in (reserved). `@info`, `@version` and `@zenteru` (reserved:
-no plugin may claim them) print the ゼ splash above the prompt (zenteru
-writes `$ZENTERU_SESSION_DIR/info.ans` and sends `ESC [ 9236 ~` to the
-shell integration, which prints it with `zle -I`). Enter runs a
-built-in command, else a plugin `command` (by name, handler or title), else
-hands the whole line to the `agent`; with no agent it says
-`unknown command` and stays open. ↑/↓ pick a suggestion, ⇥ completes it,
-Esc or ⌫ on an empty line closes.
+### The command palette (core behaviour)
+⌘⇧P, the header's `commands` button, the plugins menu, or left ⌘ + right ⌘
+(and ⌥ + ⌘) open the **command palette**: a field, and under it the
+commands that match what is typed, each with its shortcut. Typing narrows
+the list by a command's `name`, then by its title. Enter (or a click) runs
+the highlighted command, ↑/↓ move the highlight, ⇥ puts the command's name
+in the field, ready for arguments, and Esc, ⌫ on an empty field or a click
+anywhere else closes it. Text after a command's name is passed to it as
+arguments (`volume 40`). When nothing matches, Enter hands the whole line
+to the `agent`; with no agent the palette says `no command matches …` and
+stays open. Nothing typed in the terminal opens it: `@` is an ordinary
+character there.
+
+`music [focus|play|pause|mute|unmute|volume …|next|prev]` plus
+`music-focus`, `play`, `pause`, `mute`, `unmute`, `volume …` are built
+in (reserved). `info`, `version` and `zenteru` (reserved: no plugin may
+claim them) print the ゼ splash above the prompt (zenteru writes
+`$ZENTERU_SESSION_DIR/info.ans` and sends `ESC [ 9236 ~` to the shell
+integration, which prints it with `zle -I`).
 
 With `ZENTERU_DEBUG` set, `debug.type {text}`, `debug.key {key}` and
 `debug.flags {flags}` (raw modifier flags, for the chords) drive zenteru's

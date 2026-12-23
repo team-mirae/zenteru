@@ -54,7 +54,7 @@ _zenteru_precmd() {
   _zt_at_prompt=1
 }
 
-# @info / @version / @zenteru (bash 4+ can bind shell functions to keys).
+# The info / version / zenteru commands (bash 4+ can bind shell functions to keys).
 _zenteru_info() { [ -r "${ZENTERU_SESSION_DIR-}/info.ans" ] && cat -- "$ZENTERU_SESSION_DIR/info.ans"; }
 if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then bind -x '"\e[9236~": _zenteru_info' 2>/dev/null; fi
 

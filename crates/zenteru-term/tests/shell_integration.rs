@@ -80,7 +80,7 @@ fn zsh_marks_and_setenvvar() {
     assert_eq!(s.term.lock().unwrap().edit_line().1, 9);
     s.write(&[0x15]);
 
-    // @trim (ESC[9237~): whitespace around the real buffer goes, trailing
+    // `trim` (ESC[9237~): whitespace around the real buffer goes, trailing
     // spaces the screen can't show included; the cursor stays on its letter.
     s.write(b"   echo  hi   \x1b[D\x1b[D\x1b[D\x1b[D\x1b[D");
     wait(&s, "untrimmed", |s| s.term.lock().unwrap().edit_line() == ("   echo  hi".to_string(), 9));

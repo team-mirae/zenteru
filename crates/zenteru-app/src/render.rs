@@ -2,7 +2,7 @@
 //! panels, menus — is one instanced draw of quads:
 //!
 //! * solid / gradient rectangles with optional rounded corners,
-//! * concave corners (the curved feet of the active tab),
+//! * corner pieces (the curves where the tab bar meets the active tab),
 //! * gradient borders (the zencode pink → violet ring for password fields),
 //! * glyphs from a BGRA atlas, tinted (optionally along a gradient) or, for
 //!   colour emoji, drawn as is.
@@ -32,7 +32,7 @@ struct Inst {
     float4 uv;      // u0, v0, u1, v1
     float4 color;
     float4 color2;
-    float4 extra;   // grad_x0, grad_x1, border thickness, concave corner side
+    float4 extra;   // grad_x0, grad_x1, border thickness (corner: 1 = bottom), corner side
     uint kind;
     float radius;
     float2 pad;
@@ -87,11 +87,13 @@ fragment float4 fmain(VOut v [[stage_in]], texture2d<float> atlas [[texture(0)]]
         c = grad(v, (v.px_x - v.extra.x) / (v.extra.y - v.extra.x));
     }
     float mask = 1.0;
-    if (v.kind == 6) {
-        // Concave corner: the rect minus a circle centred on one of its
-        // top corners (extra.w: -1 left, +1 right).
-        float2 centre = float2(v.extra.w * v.half_size.x, -v.half_size.y);
-        mask = clamp(length(v.local - centre) - v.radius + 0.5, 0.0, 1.0);
+    if (v.kind == 6 || v.kind == 7) {
+        // A corner piece: a circle centred on one of the rect's corners
+        // (extra.w: -1 left, +1 right; extra.z: 0 top, 1 bottom). Kind 6
+        // is the rect outside the circle, kind 7 the quarter disc inside.
+        float2 centre = float2(v.extra.w * v.half_size.x, (v.extra.z > 0.5 ? 1.0 : -1.0) * v.half_size.y);
+        float d = length(v.local - centre) - v.radius;
+        mask = clamp((v.kind == 6 ? d : -d) + 0.5, 0.0, 1.0);
     } else if (v.radius > 0.0 || v.kind == 4) {
         float d = sdf_round_rect(v.local, v.half_size, v.radius);
         mask = clamp(0.5 - d, 0.0, 1.0);
@@ -156,6 +158,26 @@ pub struct Grad {
     pub to: Rgba,
 }
 
+/// A horizontal gradient over a screen x range, for a shape drawn in
+/// several pieces (the tab bar around the active tab): each piece takes
+/// its colours from where it sits in the span.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub x0: f32,
+    pub x1: f32,
+    pub from: Rgba,
+    pub to: Rgba,
+}
+
+/// Which corner of its square a corner piece's circle is centred on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 pub struct Frame {
     pub insts: Vec<Inst>,
     pub clear: Rgba,
@@ -180,12 +202,28 @@ impl Frame {
         self.insts.push(Inst { rect: [x, y, w, h], color: from, color2: to, kind: 3, radius: r, ..Default::default() });
     }
 
-    /// A square of side `size` minus a circle of that radius centred on its
-    /// top-left corner (or top-right, with `right`): the outward curve at
-    /// the foot of the active tab. Nothing is painted inside the circle.
-    pub fn concave_corner(&mut self, x: f32, y: f32, size: f32, right: bool, color: Rgba) {
-        let side = if right { 1.0 } else { -1.0 };
-        self.insts.push(Inst { rect: [x, y, size, size], color, extra: [0.0, 0.0, 0.0, side], kind: 6, radius: size, ..Default::default() });
+    /// A rect coloured from `span`.
+    pub fn span_rect(&mut self, x: f32, y: f32, w: f32, h: f32, span: &Span) {
+        if w > 0.0 && h > 0.0 {
+            self.insts.push(Inst { rect: [x, y, w, h], color: span.from, color2: span.to, extra: [span.x0, span.x1, 0.0, 0.0], ..Default::default() });
+        }
+    }
+
+    /// A square of side `size` split by a circle of that radius centred on
+    /// one of its corners, coloured from `span`: with `disc` the quarter
+    /// disc inside the circle, else the rest of the square.
+    pub fn span_corner(&mut self, x: f32, y: f32, size: f32, centre: Corner, disc: bool, span: &Span) {
+        let side = if matches!(centre, Corner::TopRight | Corner::BottomRight) { 1.0 } else { -1.0 };
+        let bottom = if matches!(centre, Corner::BottomLeft | Corner::BottomRight) { 1.0 } else { 0.0 };
+        self.insts.push(Inst {
+            rect: [x, y, size, size],
+            color: span.from,
+            color2: span.to,
+            extra: [span.x0, span.x1, bottom, side],
+            kind: if disc { 7 } else { 6 },
+            radius: size,
+            ..Default::default()
+        });
     }
 
     /// Rounded border of thickness `t`, coloured along a horizontal gradient.
@@ -508,8 +546,11 @@ impl Renderer {
         ca.setTexture(Some(&texture));
         ca.setLoadAction(MTLLoadAction::Clear);
         ca.setStoreAction(MTLStoreAction::Store);
+        // Premultiplied, like everything drawn: with a see-through window
+        // the clear colour is its tint.
         let c = frame.clear;
-        ca.setClearColor(MTLClearColor { red: c[0] as f64, green: c[1] as f64, blue: c[2] as f64, alpha: c[3] as f64 });
+        let a = c[3] as f64;
+        ca.setClearColor(MTLClearColor { red: c[0] as f64 * a, green: c[1] as f64 * a, blue: c[2] as f64 * a, alpha: a });
         let Some(cmd) = self.queue.commandBuffer() else { return };
         let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return };
         if !frame.insts.is_empty() {

@@ -1,4 +1,4 @@
-//! `@music` and friends: focus whatever is playing, play / pause, mute,
+//! `music` and friends: focus whatever is playing, play / pause, mute,
 //! volume.
 //!
 //! * "What is playing" comes from CoreAudio's process objects (public since
@@ -222,7 +222,7 @@ fn focus_music_tab(browser: &str) -> bool {
     Command::new("/usr/bin/osascript").arg("-e").arg(script).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok")
 }
 
-/// `@music` / `@music focus`.
+/// `music` / `music focus`.
 pub fn focus() -> Result<String, String> {
     let apps = playing_apps();
     let Some(app) = apps.first() else {
@@ -404,15 +404,15 @@ pub fn parse_volume(arg: &str, now: u32) -> Result<u32, String> {
     })
 }
 
-/// A mistyped `@volume`: says what it takes. Starts with `@` (see
-/// `is_usage`).
+/// A mistyped `volume`: says what it takes (see `is_usage`).
 fn usage_volume(arg: &str) -> String {
-    format!("@volume takes up, down, min, max, 0–100 or 0.00–1.00, not {arg:?}")
+    format!("volume takes up, down, min, max, 0–100 or 0.00–1.00, not {arg:?}")
 }
 
-/// The line itself was wrong (retrying it won't help).
+/// The line itself was wrong (retrying it won't help): the messages that
+/// say what a command takes.
 pub fn is_usage(err: &str) -> bool {
-    err.starts_with('@')
+    err.starts_with("volume takes ") || err.starts_with("music takes ")
 }
 
 fn media_failed(verb: &str) -> String {
@@ -442,7 +442,7 @@ pub fn run(line: &str) -> Result<String, String> {
                 Some(arg) => set_volume(&out, parse_volume(arg, now)?),
             }
         }
-        other => Err(format!("@music takes focus, play, pause, mute, unmute, volume, next or prev, not {other:?}")),
+        other => Err(format!("music takes focus, play, pause, mute, unmute, volume, next or prev, not {other:?}")),
     }
 }
 

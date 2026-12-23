@@ -1,4 +1,4 @@
-//! The startup / `@info` splash: ゼ as half-block art in the zencode
+//! The startup / `info` splash: ゼ as half-block art in the zencode
 //! gradient (30° clockwise from rightwards, like the logo), with zenteru,
 //! its version and a few facts beside it — fastfetch style.
 

@@ -1,6 +1,6 @@
 """holdmytext — a scratchpad on the right for text you want at hand.
 
-``@holdmytext`` (or "hold my text" in ⌘⇧P) opens or closes a side panel
+``hold my text`` in the command palette (⌘⇧P) opens or closes a side panel
 with two pads:
 
 * **plaintext** (top) — notes, commands, snippets.

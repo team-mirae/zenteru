@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn natural_editing_uses_letterblocks() {
-        // @trim from the screen: leading run always, trailing up to the cursor.
+        // `trim` from the screen: leading run always, trailing up to the cursor.
     assert_eq!(trim_keys("  ls -l", 9), [b"\x7f".repeat(2), vec![0x01, 0x04, 0x04], b"\x1b[C".repeat(5)].concat());
     assert_eq!(trim_keys("  ls", 3), [vec![0x01, 0x04, 0x04], b"\x1b[C".repeat(1)].concat());
     assert_eq!(trim_keys("　한국어", 4), [vec![0x01, 0x04], b"\x1b[C".repeat(3)].concat());

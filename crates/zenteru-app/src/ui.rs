@@ -1,6 +1,8 @@
 //! Drawing: tab bar, terminal grid, IME preedit, password overlays,
 //! completion menu, side panel and command palette — all through one
-//! Metal frame, in the zencode palette.
+//! Metal frame, in the zencode palette, on the window's glass: sumi at
+//! the opacity chosen in settings → window, over a blur of whatever is
+//! behind the window (view.rs sets that up).
 
 use std::sync::OnceLock;
 
@@ -9,12 +11,25 @@ use zenteru_term::cell::{Color, flags};
 use zenteru_text::palette::{self as pal, Rgb};
 use zenteru_text::text::{grapheme_width, str_width};
 
-use crate::app::{App, Confirm, Focus, Hits, Layout, PadHit, Panel, Sess, Tab, TRAFFIC_LIGHTS_PT};
+use crate::app::{App, BAR_GRIP_PT, Confirm, Focus, Hits, Layout, PadHit, Panel, Sess, Tab, TRAFFIC_LIGHTS_PT};
 use crate::font::{Style, UiWeight};
-use crate::render::{Frame, Grad, Rgba, rgba};
+use crate::render::{Corner, Frame, Grad, Rgba, Span, rgba};
 
 /// Decorative 1px hairlines (dividers), never control borders.
 const LINE: Rgb = Rgb(46, 42, 64);
+const WHITE: Rgb = Rgb(255, 255, 255);
+/// A tab narrower than this (points) has no room for a title beside its ×.
+const NARROW_TAB_PT: f32 = 72.0;
+/// The tab bar's stain over the window's glass: sumi at this opacity, then
+/// the zencode gradient at this one. Dark enough for light text whatever
+/// is behind the window.
+const BAR_SUMI: f32 = 0.34;
+const BAR_GRADIENT: f32 = 0.36;
+/// Titles and button labels on the bar.
+const ON_BAR: Rgb = Rgb(236, 232, 247);
+/// A floating panel (the command palette) and the quieter text on it.
+const PANEL: Rgb = Rgb(22, 20, 31);
+const DIM: Rgb = Rgb(156, 151, 189);
 /// The password banner's ground.
 const ALERT_BG: Rgb = Rgb(90, 31, 42);
 
@@ -38,6 +53,69 @@ fn c(rgb: Rgb) -> Rgba {
 
 fn grad_to() -> Rgba {
     c(pal::GRADIENT_TO)
+}
+
+/// The bar's stain as one colour at each end: the gradient over sumi, both
+/// see-through.
+fn bar_span(w: f32) -> Span {
+    let stain = |g: Rgb| {
+        let (ga, sa) = (BAR_GRADIENT, BAR_SUMI * (1.0 - BAR_GRADIENT));
+        let a = ga + sa;
+        let mix = |g: u8, sumi: u8| (g as f32 * ga + sumi as f32 * sa) / a / 255.0;
+        [mix(g.0, pal::BG.0), mix(g.1, pal::BG.1), mix(g.2, pal::BG.2), a]
+    };
+    Span { x0: 0.0, x1: w, from: stain(pal::GRADIENT_FROM), to: stain(pal::GRADIENT_TO) }
+}
+
+/// Stain the tab bar (`w` × `h`), all but the active tab: `gap` is its
+/// (x, top, width, corner radius). The gap has rounded top corners and
+/// feet that curve outward, Chrome style, and shows the window's own
+/// glass, the same as the terminal under it.
+fn bar(f: &mut Frame, w: f32, h: f32, gap: Option<(f32, f32, f32, f32)>) {
+    let span = bar_span(w);
+    let Some((x0, top, tab_w, r)) = gap else {
+        f.span_rect(0.0, 0.0, w, h, &span);
+        return;
+    };
+    let x1 = x0 + tab_w;
+    // Left of the tab: whole, then the strip above its foot, then the foot.
+    f.span_rect(0.0, 0.0, x0 - r, h, &span);
+    f.span_rect(x0 - r, 0.0, r, h - r, &span);
+    f.span_corner(x0 - r, h - r, r, Corner::TopLeft, true, &span);
+    // Above the tab, and outside its rounded top corners.
+    f.span_rect(x0, 0.0, tab_w, top, &span);
+    f.span_corner(x0, top, r, Corner::BottomRight, false, &span);
+    f.span_corner(x1 - r, top, r, Corner::BottomLeft, false, &span);
+    // Right of the tab, mirrored.
+    f.span_rect(x1, 0.0, r, h - r, &span);
+    f.span_corner(x1, h - r, r, Corner::TopRight, true, &span);
+    f.span_rect(x1 + r, 0.0, w - x1 - r, h, &span);
+}
+
+/// One of the bars under the tabs that ask before closing (⌘Q, several
+/// tabs from a tab's menu): the question, what it would end, and its two
+/// buttons with the keeping one focused. Returns [go ahead, keep].
+#[allow(clippy::too_many_arguments)]
+fn question_bar(r: &mut crate::render::Renderer, f: &mut Frame, l: &Layout, question: &str, detail: &str, go: &str, keep: &str, scale: f64) -> [[f32; 4]; 2] {
+    let s = scale as f32;
+    let bar_h = 40.0 * s;
+    let y = l.tabbar_h;
+    f.rect(0.0, y, l.w, bar_h, c(pal::CUR_LINE_BG));
+    f.rect(0.0, y + bar_h - (1.0 * s).max(1.0), l.w, (1.0 * s).max(1.0), c(LINE));
+    let bh = 28.0 * s;
+    let by = y + (bar_h - bh) / 2.0;
+    let keep_w = (r.ui_width(keep, UiWeight::Regular, scale) + 20.0 * s).ceil();
+    let go_w = (r.ui_width(go, UiWeight::Semibold, scale) + 20.0 * s).ceil();
+    let kx = l.w - 12.0 * s - keep_w;
+    let gx = kx - 8.0 * s - go_w;
+    let tx = 12.0 * s;
+    let used = r.ui_text(f, question, tx, y, bar_h, (gx - tx).max(0.0), c(pal::FG), UiWeight::Semibold, scale);
+    r.ui_text(f, detail, tx + used + 8.0 * s, y, bar_h, (gx - 12.0 * s - tx - used - 8.0 * s).max(0.0), c(pal::LABEL), UiWeight::Regular, scale);
+    let go = crate::settings_page::filled_button(r, f, go, gx, by, bh, scale, pal::GRADIENT_FROM, pal::ON_GRADIENT);
+    let keep = crate::settings_page::outline_button(r, f, keep, kx, by, bh, scale, pal::FG, pal::MUTED);
+    let o = 2.0 * s;
+    f.gradient_border(keep[0] - o, keep[1] - o, keep[2] + 2.0 * o, keep[3] + 2.0 * o, 5.0 * s, 2.0 * s, c(pal::FG), c(pal::FG));
+    [go, keep]
 }
 
 
@@ -118,16 +196,22 @@ fn elide(s: &str, max: usize) -> String {
 
 pub fn draw(app: &mut App, wid: &str) {
     let Some(wi) = app.win_index(wid) else { return };
-    let magic_items = app.windows[wi].palette.as_ref().map(|p| app.magic_items(&p.text)).unwrap_or_default();
-    // A right-⌘W question shows in its tab, the ⌘Q one in every window.
+    let items = app.windows[wi].palette.as_ref().map(|p| app.command_items(&p.text)).unwrap_or_default();
+    // A right-⌘W question shows in its tab, the ⌘Q one in every window, the
+    // one about several tabs in their window.
     let asking_tab = app.close_guard.tab.clone().filter(|t| app.windows[wi].tabs.iter().any(|x| x.id == *t));
     let quit_detail = app.close_guard.quit.then(|| {
         let (tabs, jobs) = app.running_jobs();
         crate::close_guard::quit_detail(tabs, &jobs)
     });
+    let tabs_question = app.tabs_question(wid);
     let page_snap = app.windows[wi].on_settings().then(|| app.settings_snap());
     let active_tab = app.windows[wi].active_tab_id();
     let notices: Vec<crate::notices::Notice> = app.notices.shown(&app.windows[wi].id, active_tab.as_deref()).cloned().collect();
+    // The window is sumi at this opacity over a blur of what is behind it
+    // (1: solid). The clear colour is that tint; everything else is drawn
+    // on it.
+    let tint = app.tint();
     let App { renderer, windows, sessions, panels, settings_ui, .. } = app;
     let win = &mut windows[wi];
     win.dirty = false;
@@ -138,104 +222,118 @@ pub fn draw(app: &mut App, wid: &str) {
     let scale = l.scale;
     let s = scale as f32;
     let (cw, ch) = (l.cell_w, l.cell_h);
-    let mut f = Frame::new(c(pal::BG));
+    let mut f = Frame::new(rgba(pal::BG, tint));
+    // The status bar and the side panel are a little denser than the terminal.
+    let chrome = (tint + 0.12).min(1.0);
     let mut hits = Hits::default();
     let mut animate = false;
 
     // ---- tab bar ------------------------------------------------------
-    // The whole top bar is the zencode gradient; traffic lights sit on it.
-    f.gradient_rect(0.0, 0.0, l.w, l.tabbar_h, 0.0, c(pal::GRADIENT_FROM), grad_to());
+    // The bar is the window's glass stained with the zencode gradient. The
+    // active tab is a gap in the stain, so it is one sheet with the
+    // terminal below it. Traffic lights sit on the bar.
     let start = (TRAFFIC_LIGHTS_PT as f32 * s).round();
     let tab_top = 7.0 * s;
     let tab_h = l.tabbar_h - tab_top;
-    // Header buttons on the right: new tab, @ black magic, settings. Always
+    // Header buttons on the right: new tab, commands, settings. Always
     // visible, so nothing is reachable only by a shortcut.
     let btn_h = 26.0 * s;
     let btn_pad = 10.0 * s;
     let btn_y = ((l.tabbar_h - btn_h) / 2.0).round();
-    let labels = [("new tab", UiWeight::Regular), ("@ black magic", UiWeight::Semibold), ("settings", UiWeight::Regular)];
-    let widths: Vec<f32> = labels.iter().map(|(t, w)| (renderer.ui_width(t, *w, scale) + 2.0 * btn_pad).ceil()).collect();
+    let labels = ["new tab", "commands", "settings"];
+    let widths: Vec<f32> = labels.iter().map(|t| (renderer.ui_width(t, UiWeight::Regular, scale) + 2.0 * btn_pad).ceil()).collect();
     let buttons_w: f32 = widths.iter().sum::<f32>() + 4.0 * s * (labels.len() - 1) as f32 + 8.0 * s;
-    let mut bx = l.w - buttons_w;
-    for (i, (label, weight)) in labels.iter().enumerate() {
-        let rect = [bx, btn_y, widths[i], btn_h];
-        f.round_rect(rect[0], rect[1], rect[2], rect[3], 4.0 * s, rgba(pal::ON_GRADIENT, 0.14));
-        renderer.ui_text(&mut f, label, bx + btn_pad, btn_y, btn_h, widths[i], c(pal::ON_GRADIENT), *weight, scale);
-        match i {
-            0 => hits.new_tab = (rect[0], rect[1], rect[2], rect[3]),
-            1 => hits.magic = rect,
-            _ => hits.settings = rect,
-        }
-        hits.tips.push((rect, ["new tab · ⌘T", "black magic · ⌘⇧P", "settings · ⌘,"][i].to_string()));
-        bx += widths[i] + 4.0 * s;
-    }
+    // The tabs share what is left of the bar, less the grip: a stretch
+    // before the buttons that never holds a tab, however many there are,
+    // so the window can always be dragged by it.
     let n = win.tabs.len().max(1);
-    let avail = l.w - start - buttons_w - 12.0 * s;
-    let tab_w = (avail / n as f32).clamp(64.0 * s, 230.0 * s);
+    let grip = (BAR_GRIP_PT as f32 * s).round();
+    let avail = (l.w - start - buttons_w - grip).max(0.0);
+    let tab_w = (avail / n as f32).min(230.0 * s);
     let r = 4.0 * s;
     let dragging = win.drag.as_ref().filter(|d| d.moved).map(|d| (d.tab_id.clone(), d.mouse_x - d.grab_dx, d.detached));
-    let mut active_x = None;
-    for (i, tab) in win.tabs.iter().enumerate() {
-        let mut x = start + i as f32 * tab_w;
-        let is_drag = dragging.as_ref().is_some_and(|(id, _, _)| *id == tab.id);
-        if let Some((_, dx, _)) = dragging.as_ref().filter(|_| is_drag) {
-            x = dx.clamp(start, l.w - tab_w);
+    // A dragged tab slides along the row of tabs, not into the grip.
+    let drag_max = start + (n - 1) as f32 * tab_w;
+    let tab_x = |i: usize, id: &str| match &dragging {
+        Some((d, dx, _)) if d == id => dx.clamp(start, drag_max),
+        _ => start + i as f32 * tab_w,
+    };
+    let active_x = win.tabs.get(win.active).map(|t| tab_x(win.active, &t.id));
+    bar(&mut f, l.w, l.tabbar_h, active_x.map(|x| (x, tab_top, tab_w, r)));
+    let mut bx = l.w - buttons_w;
+    for (i, label) in labels.iter().enumerate() {
+        let rect = [bx, btn_y, widths[i], btn_h];
+        // `commands` stays lit while its palette is open.
+        let lit = i == 1 && win.palette.is_some();
+        f.round_rect(rect[0], rect[1], rect[2], rect[3], 4.0 * s, rgba(WHITE, if lit { 0.2 } else { 0.1 }));
+        renderer.ui_text(&mut f, label, bx + btn_pad, btn_y, btn_h, widths[i], c(ON_BAR), UiWeight::Regular, scale);
+        match i {
+            0 => hits.new_tab = (rect[0], rect[1], rect[2], rect[3]),
+            1 => hits.commands = rect,
+            _ => hits.settings = rect,
         }
+        hits.tips.push((rect, ["new tab · ⌘T", "commands · ⌘⇧P", "settings · ⌘,"][i].to_string()));
+        bx += widths[i] + 4.0 * s;
+    }
+    let tabs_end = start + win.tabs.len() as f32 * tab_w;
+    hits.tips.push(([tabs_end, 0.0, (l.w - buttons_w - tabs_end).max(0.0), l.tabbar_h], "drag to move the window".into()));
+    for (i, tab) in win.tabs.iter().enumerate() {
+        let x = tab_x(i, &tab.id);
+        let is_drag = dragging.as_ref().is_some_and(|(id, _, _)| *id == tab.id);
         hits.tabs.push((tab.id.clone(), start + i as f32 * tab_w, tab_w));
         let active = i == win.active;
         let hovered = win.hover_tab.as_deref() == Some(tab.id.as_str());
         let sess = tab.session().and_then(|sid| sessions.get(sid));
-        if active {
-            active_x = Some(x);
-        } else {
+        if !active {
             if hovered {
-                f.round_rect(x + 3.0 * s, tab_top + 2.0 * s, tab_w - 6.0 * s, tab_h - 7.0 * s, 7.0 * s, rgba(Rgb(255, 255, 255), 0.22));
+                f.round_rect(x + 3.0 * s, tab_top + 2.0 * s, tab_w - 6.0 * s, tab_h - 7.0 * s, 4.0 * s, rgba(WHITE, 0.1));
             } else if i + 1 != win.active && i + 1 < win.tabs.len() {
-                f.rect(x + tab_w - 1.0 * s, tab_top + 9.0 * s, 1.0 * s, tab_h - 18.0 * s, rgba(pal::ON_GRADIENT, 0.3));
+                f.rect(x + tab_w - 1.0 * s, tab_top + 9.0 * s, 1.0 * s, tab_h - 18.0 * s, rgba(WHITE, 0.2));
             }
         }
         let title = tab_title(tab, sessions);
         let pw = sess.is_some_and(|ss| ss.pwd.active);
         let bell = sess.and_then(|ss| ss.bell).is_some_and(|b| b.elapsed().as_millis() < 1200);
-        let pad = 12.0 * s;
+        // Every tab shows its ×, not only on hover, while there is room for
+        // a title beside it. Tabs narrower than that keep the title: the
+        // active one still has its ×, the others close from their menu
+        // (right-click) or a middle click.
+        let roomy = active || tab_w >= NARROW_TAB_PT * s;
+        let pad = if roomy { 12.0 * s } else { 8.0 * s };
         let close_w = 18.0 * s;
         let mut tx = x + pad;
         let ty = tab_top + (tab_h - ch) / 2.0 - 1.0 * s;
         if active || is_drag {
             // Drawn after the loop so it sits on top.
         } else {
-            let fg = if hovered { c(pal::ON_GRADIENT) } else { rgba(pal::ON_GRADIENT, 0.78) };
+            let fg = if hovered { c(ON_BAR) } else { rgba(ON_BAR, 0.9) };
             if pw {
                 tx += cw * renderer.text(&mut f, "🔒", tx, ty, fg, Style::Regular, 2, None, scale) as f32 + cw * 0.5;
             } else if bell {
                 tx += cw * renderer.text(&mut f, "🔔", tx, ty, fg, Style::Regular, 2, None, scale) as f32 + cw * 0.5;
             }
-            let room = x + tab_w - pad - close_w - tx;
-            renderer.ui_text(&mut f, &title, tx, tab_top, tab_h, room, fg, UiWeight::Regular, scale);
+            let room = x + tab_w - pad - tx - if roomy { close_w } else { 0.0 };
+            if room >= 1.0 {
+                renderer.ui_text(&mut f, &title, tx, tab_top, tab_h, room, fg, UiWeight::Regular, scale);
+            }
         }
-        // Every tab shows its ×, not only on hover.
+        let tip = if i < 8 { format!("{title} · ⌘{}", i + 1) } else { title.clone() };
+        if !roomy {
+            hits.tips.push(([x, tab_top, tab_w, tab_h], format!("{tip} · right-click to close")));
+            continue;
+        }
         let cx = x + tab_w - pad - close_w * 0.6;
         hits.close.push((tab.id.clone(), cx - 4.0 * s, tab_top, close_w, tab_h));
         hits.tips.push(([cx - 4.0 * s, tab_top, close_w, tab_h], "close tab · ⌘W".into()));
-        hits.tips.push(([x, tab_top, (cx - 4.0 * s - x).max(0.0), tab_h], if i < 8 { format!("{title} · ⌘{}", i + 1) } else { title.clone() }));
+        hits.tips.push(([x, tab_top, (cx - 4.0 * s - x).max(0.0), tab_h], tip));
         if !(active || is_drag) {
-            let fg = if hovered { c(pal::ON_GRADIENT) } else { rgba(pal::ON_GRADIENT, 0.78) };
+            let fg = if hovered { c(ON_BAR) } else { rgba(ON_BAR, 0.9) };
             renderer.ui_text(&mut f, "×", cx, tab_top, tab_h, close_w, fg, UiWeight::Regular, scale);
         }
     }
-    // Active (or dragged) tab on top, Chrome style: same colour as the
-    // terminal, rounded top, gradient accent.
-    if let Some(i) = Some(win.active).filter(|&i| i < win.tabs.len()) {
-        let tab = &win.tabs[i];
-        let x = active_x.unwrap_or(start + i as f32 * tab_w);
-        f.round_rect(x, tab_top, tab_w, tab_h + r, r, c(pal::BG));
-        // Chrome's outward curves at the tab's feet. They paint only the
-        // curve itself, so the neighbours' titles and hover highlights
-        // underneath stay whole.
-        f.concave_corner(x - r, l.tabbar_h - r, r, false, c(pal::BG));
-        f.concave_corner(x + tab_w, l.tabbar_h - r, r, true, c(pal::BG));
-        // Cover the corner patches back with the tab colour at the bottom edge.
-        f.rect(x, l.tabbar_h - 1.0, tab_w, 1.0, c(pal::BG));
+    // The active (or dragged) tab, Chrome style: the gap `bar` left in the
+    // stain, so only its title and × are drawn here.
+    if let (Some(tab), Some(x)) = (win.tabs.get(win.active), active_x) {
         let sess = tab.session().and_then(|sid| sessions.get(sid));
         let title = tab_title(tab, sessions);
         let pad = 12.0 * s;
@@ -246,7 +344,9 @@ pub fn draw(app: &mut App, wid: &str) {
             tx += cw * renderer.text(&mut f, "🔒", tx, ty, c(pal::FG), Style::Regular, 2, None, scale) as f32 + cw * 0.5;
         }
         let room = x + tab_w - pad - close_w - tx;
-        renderer.ui_text(&mut f, &title, tx, tab_top, tab_h, room, c(pal::FG), UiWeight::Semibold, scale);
+        if room >= 1.0 {
+            renderer.ui_text(&mut f, &title, tx, tab_top, tab_h, room, c(pal::FG), UiWeight::Semibold, scale);
+        }
         let cx = x + tab_w - pad - close_w * 0.6;
         renderer.ui_text(&mut f, "×", cx, tab_top, tab_h, close_w, c(pal::LABEL), UiWeight::Regular, scale);
     }
@@ -310,8 +410,9 @@ pub fn draw(app: &mut App, wid: &str) {
             let t = sess.s.term.lock().unwrap();
             let bg_default = t.bg_override.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal::BG);
             let fg_default = t.fg_override.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal::FG);
+            // A background the program chose (OSC 11) is as see-through as ours.
             if bg_default != pal::BG {
-                f.rect(0.0, l.tabbar_h, l.panel_x, l.h - l.tabbar_h, c(bg_default));
+                f.rect(0.0, l.tabbar_h, l.panel_x, l.h - l.tabbar_h, rgba(bg_default, tint));
             }
             let sel = sess.selection.as_ref().map(|s| s.ordered());
             let reverse = t.modes.reverse_video;
@@ -540,7 +641,7 @@ pub fn draw(app: &mut App, wid: &str) {
     // the right (yyyy-mm-dd, 24-hour, with the zone).
     {
         let top = l.h - l.status_h;
-        f.rect(0.0, top, l.panel_x, l.status_h, c(pal::BAR_BG));
+        f.rect(0.0, top, l.panel_x, l.status_h, rgba(pal::BAR_BG, chrome));
         f.rect(0.0, top, l.panel_x, (1.0 * s).max(1.0), c(LINE));
         let ty = (top + (l.status_h - ch) / 2.0).round();
         let left = if win.on_settings() {
@@ -601,7 +702,7 @@ pub fn draw(app: &mut App, wid: &str) {
             let pw = l.panel_w;
             let top = l.tabbar_h;
             let pad = 10.0 * s;
-            f.rect(px, top, pw, l.h - top, c(pal::BAR_BG));
+            f.rect(px, top, pw, l.h - top, rgba(pal::BAR_BG, chrome));
             f.gradient_rect(px, top, 2.0 * s, l.h - top, 0.0, c(pal::GRADIENT_FROM), grad_to());
             let inner_x = px + pad;
             let inner_cells = ((pw - 2.0 * pad) / cw).max(8.0) as usize;
@@ -841,82 +942,76 @@ pub fn draw(app: &mut App, wid: &str) {
         }
     }
 
-    // ---- Black Magic (the @ command line, also ⌘⇧P) ---------------------
+    // ---- the command palette (⌘⇧P, the commands button) -----------------
+    // A panel under the tab bar, in the middle of the terminal: a field,
+    // then the commands that match, each with its shortcut.
     if let Some(ps) = &win.palette {
-        // Anchor: the cursor's row in the shell; the line above the bottom in
-        // full-screen programs (vim keeps its own last line).
-        let (row, col, alt) = win
-            .active_session()
-            .and_then(|sid| sessions.get(sid))
-            .map(|ss| {
-                let t = ss.s.term.lock().unwrap();
-                (t.cursor.y, t.cursor.x, t.alt_screen())
-            })
-            .unwrap_or((0, 0, false));
-        let row = if alt { l.rows.saturating_sub(2) } else { row.min(l.rows.saturating_sub(1)) };
-        let min_cells = 44usize.min(l.cols);
-        let col = if alt { 0 } else { col.min(l.cols.saturating_sub(min_cells)) };
-        let bx = l.term_x + col as f32 * cw - 4.0 * s;
-        let bw = l.term_x + l.cols as f32 * cw - bx + 4.0 * s;
-        let by = l.term_y + row as f32 * ch - 3.0 * s;
-        let bh = ch + 6.0 * s;
-        f.gradient_rect(bx, by, bw, bh, 7.0 * s, c(pal::GRADIENT_FROM), grad_to());
-        let ty = by + 3.0 * s;
-        let mut x = bx + 8.0 * s;
-        let chip = "black magic";
-        let chip_w = str_width(chip) as f32 * cw + 12.0 * s;
-        f.round_rect(x - 4.0 * s, by + 3.0 * s, chip_w, ch, 5.0 * s, rgba(pal::ON_GRADIENT, 0.88));
-        let g = Grad { x0: x, x1: x + chip_w, to: grad_to() };
-        renderer.text(&mut f, chip, x + 2.0 * s, ty, c(pal::GRADIENT_FROM), Style::Bold, str_width(chip), Some(g), scale);
-        x += chip_w + cw * 0.5;
-        x += renderer.text(&mut f, "@", x, ty, c(pal::ON_GRADIENT), Style::Bold, 1, None, scale) as f32 * cw;
-        let room = ((bx + bw - x) / cw).max(1.0) as usize;
-        let typed = format!("{}{}", ps.text, ps.preedit);
-        if typed.is_empty() {
-            renderer.text(&mut f, "command, or ask anything · @@ types @", x, ty, rgba(pal::ON_GRADIENT, 0.55), Style::Italic, room, None, scale);
-        }
-        let tw = renderer.text(&mut f, &ps.text, x, ty, c(pal::ON_GRADIENT), Style::Bold, room, None, scale) as f32 * cw;
-        let pw_ = renderer.text(&mut f, &ps.preedit, x + tw, ty, c(pal::ON_GRADIENT), Style::Regular, room, None, scale) as f32 * cw;
+        let line = (1.0 * s).max(1.0);
+        let pw = (520.0 * s).min(l.panel_x - 32.0 * s).max(160.0 * s);
+        let px = ((l.panel_x - pw) / 2.0).round();
+        let py = l.tabbar_h + 8.0 * s;
+        let field_h = 38.0 * s;
+        let row_h = 28.0 * s;
+        let pad = 4.0 * s;
+        let msg_h = 32.0 * s;
+        let under_field = field_h + if ps.message.is_some() { msg_h + pad } else { 0.0 };
+        let fit = ((l.h - l.status_h - 8.0 * s - py - under_field - 2.0 * pad) / row_h).floor().max(1.0) as usize;
+        let shown = items.len().min(8).min(fit);
+        let ph = under_field + if shown > 0 { shown as f32 * row_h + 2.0 * pad } else if ps.message.is_some() { pad } else { 0.0 };
+        f.round_rect(px, py, pw, ph, 2.0 * s, rgba(PANEL, 0.97));
+        f.gradient_border(px, py, pw, ph, 2.0 * s, line, rgba(WHITE, 0.14), rgba(WHITE, 0.14));
+        hits.palette = [px, py, pw, ph];
+        // The field: what's typed, the caret, and how to leave.
+        let tx = px + 12.0 * s;
+        let esc_w = renderer.ui_width("esc", UiWeight::Regular, scale).ceil();
+        renderer.ui_text(&mut f, "esc", px + pw - 12.0 * s - esc_w, py, field_h, esc_w + 1.0, c(DIM), UiWeight::Regular, scale);
+        let room = (pw - 36.0 * s - esc_w).max(0.0);
+        let typed_w = renderer.ui_width(&ps.text, UiWeight::Regular, scale).min(room);
+        renderer.ui_text(&mut f, &ps.text, tx, py, field_h, room, c(pal::FG), UiWeight::Regular, scale);
+        // IME composition (한글 / かな) after it, underlined.
+        let pre_w = renderer.ui_width(&ps.preedit, UiWeight::Regular, scale).min(room - typed_w);
         if !ps.preedit.is_empty() {
-            f.rect(x + tw, ty + ch - 2.0 * s, pw_.max(cw), 2.0 * s, c(pal::ON_GRADIENT));
+            renderer.ui_text(&mut f, &ps.preedit, tx + typed_w, py, field_h, room - typed_w, c(pal::FG), UiWeight::Regular, scale);
+            f.rect(tx + typed_w, py + field_h - 10.0 * s, pre_w.max(4.0 * s), line, c(pal::FG));
         }
-        f.rect(x + tw + pw_, ty, 2.0 * s, ch, c(pal::ON_GRADIENT));
-        hits_ime(&mut hits, x + tw, ty, cw, ch);
-        // What went wrong with the line, right under the bar.
-        let mut below = by + bh + 4.0 * s;
+        let caret_x = tx + typed_w + pre_w;
+        let caret_h = 16.0 * s;
+        f.rect(caret_x, py + ((field_h - caret_h) / 2.0).round(), 2.0 * s, caret_h, c(pal::CURSOR));
+        if ps.text.is_empty() && ps.preedit.is_empty() {
+            renderer.ui_text(&mut f, "type a command", caret_x + 8.0 * s, py, field_h, room - 8.0 * s, c(DIM), UiWeight::Regular, scale);
+        }
+        hits_ime(&mut hits, caret_x, py + (field_h - ch) / 2.0, cw, ch);
+        let mut y = py + field_h;
+        if shown > 0 || ps.message.is_some() {
+            f.rect(px + line, y - line, pw - 2.0 * line, line, rgba(WHITE, 0.09));
+        }
+        // What is wrong with the line, right under the field.
         if let Some(msg) = &ps.message {
-            let mh = 32.0 * s;
-            let my = if below + mh < l.h { below } else { by - mh - 4.0 * s };
-            f.round_rect(bx, my, bw, mh, 2.0 * s, c(pal::CUR_LINE_BG));
-            f.gradient_border(bx, my, bw, mh, 2.0 * s, (1.0 * s).max(1.0), c(LINE), c(LINE));
-            f.rect(bx, my, 3.0 * s, mh, c(pal::ERROR));
-            renderer.ui_text(&mut f, msg, bx + 12.0 * s, my, mh, bw - 20.0 * s, c(pal::FG), UiWeight::Regular, scale);
-            if my > by {
-                below = my + mh + 4.0 * s;
-            }
+            let (mx, mw) = (px + pad, pw - 2.0 * pad);
+            f.round_rect(mx, y + pad, mw, msg_h, 2.0 * s, c(pal::CUR_LINE_BG));
+            f.rect(mx, y + pad, 3.0 * s, msg_h, c(pal::ERROR));
+            renderer.ui_text(&mut f, msg, mx + 12.0 * s, y + pad, msg_h, mw - 20.0 * s, c(pal::FG), UiWeight::Regular, scale);
+            hits.tips.push(([mx, y + pad, mw, msg_h], msg.clone()));
+            y += msg_h + pad;
         }
-        // Suggestions under the bar (above it near the bottom).
-        let shown = magic_items.len().min(8);
+        // The commands: Enter runs the highlighted one, a click any of them.
         if shown > 0 {
-            let lh = shown as f32 * ch + 8.0 * s;
-            let ly = if below + lh < l.h { below } else { by - lh - 4.0 * s };
-            f.round_rect(bx, ly, bw, lh, 7.0 * s, c(Rgb(30, 26, 44)));
-            f.gradient_border(bx, ly, bw, lh, 7.0 * s, 1.5 * s, c(pal::GRADIENT_FROM), grad_to());
-            let sel = ps.selected.min(magic_items.len() - 1);
+            let sel = ps.selected.min(items.len() - 1);
             let first = sel.saturating_sub(shown - 1);
-            let name_w = magic_items.iter().map(|c| str_width(&c.name)).max().unwrap_or(8).min(24) + 2;
-            let cells = ((bw - 16.0 * s) / cw) as usize;
-            for (k, cmd) in magic_items.iter().skip(first).take(shown).enumerate() {
-                let iy = ly + 4.0 * s + k as f32 * ch;
+            for (k, cmd) in items.iter().skip(first).take(shown).enumerate() {
+                let row = [px + pad, y + pad + k as f32 * row_h, pw - 2.0 * pad, row_h];
                 let on = first + k == sel;
                 if on {
-                    let a = if ps.moved { 0.95 } else { 0.35 };
-                    f.gradient_rect(bx + 4.0 * s, iy, bw - 8.0 * s, ch, 5.0 * s, rgba(pal::GRADIENT_FROM, a), rgba(pal::GRADIENT_TO, a));
+                    f.round_rect(row[0], row[1], row[2], row[3], 2.0 * s, rgba(pal::SELECT_BG, 0.72));
                 }
-                let strong = on && ps.moved;
-                let fg = if strong { c(pal::ON_GRADIENT) } else { c(pal::FG) };
-                renderer.text(&mut f, &format!("@{}", cmd.name), bx + 10.0 * s, iy, if strong { fg } else { c(pal::ACCENT_MINT) }, Style::Bold, name_w, None, scale);
-                renderer.text(&mut f, &cmd.title, bx + 10.0 * s + (name_w + 1) as f32 * cw, iy, if strong { fg } else { c(pal::LABEL) }, Style::Regular, cells.saturating_sub(name_w + 1), None, scale);
+                let keys_w = if cmd.keys.is_empty() { 0.0 } else { renderer.ui_width(&cmd.keys, UiWeight::Regular, scale).ceil() };
+                if keys_w > 0.0 {
+                    renderer.ui_text(&mut f, &cmd.keys, row[0] + row[2] - 8.0 * s - keys_w, row[1], row_h, keys_w + 1.0, c(if on { pal::FG } else { pal::LABEL }), UiWeight::Regular, scale);
+                }
+                let title_w = row[2] - 16.0 * s - if keys_w > 0.0 { keys_w + 12.0 * s } else { 0.0 };
+                renderer.ui_text(&mut f, &cmd.title, row[0] + 8.0 * s, row[1], row_h, title_w.max(0.0), c(pal::FG), UiWeight::Regular, scale);
+                hits.palette_rows.push((first + k, row));
+                hits.tips.push((row, if cmd.keys.is_empty() { cmd.title.clone() } else { format!("{} · {}", cmd.title, cmd.keys) }));
             }
         }
     }
@@ -924,27 +1019,29 @@ pub fn draw(app: &mut App, wid: &str) {
     // ⌘Q: a bar under the tabs in every window. The terminal stays live
     // underneath; ⌘Q again quits, esc (or any other key) keeps it open.
     if let Some(detail) = &quit_detail {
-        let bar_h = 40.0 * s;
-        let y = l.tabbar_h;
-        f.rect(0.0, y, l.w, bar_h, c(pal::CUR_LINE_BG));
-        f.rect(0.0, y + bar_h - (1.0 * s).max(1.0), l.w, (1.0 * s).max(1.0), c(LINE));
-        let bh = 28.0 * s;
-        let by = y + (bar_h - bh) / 2.0;
-        let keep_w = (renderer.ui_width("keep open", UiWeight::Regular, scale) + 20.0 * s).ceil();
-        let quit_w = (renderer.ui_width("quit", UiWeight::Semibold, scale) + 20.0 * s).ceil();
-        let kx = l.w - 12.0 * s - keep_w;
-        let qx = kx - 8.0 * s - quit_w;
-        let tx = 12.0 * s;
-        let used = renderer.ui_text(&mut f, "quit zenteru?", tx, y, bar_h, (qx - tx).max(0.0), c(pal::FG), UiWeight::Semibold, scale);
-        renderer.ui_text(&mut f, detail, tx + used + 8.0 * s, y, bar_h, (qx - 12.0 * s - tx - used - 8.0 * s).max(0.0), c(pal::LABEL), UiWeight::Regular, scale);
-        let quit = crate::settings_page::filled_button(renderer, &mut f, "quit", qx, by, bh, scale, pal::GRADIENT_FROM, pal::ON_GRADIENT);
-        let keep = crate::settings_page::outline_button(renderer, &mut f, "keep open", kx, by, bh, scale, pal::FG, pal::MUTED);
-        let o = 2.0 * s;
-        f.gradient_border(keep[0] - o, keep[1] - o, keep[2] + 2.0 * o, keep[3] + 2.0 * o, 5.0 * s, 2.0 * s, c(pal::FG), c(pal::FG));
+        let [quit, keep] = question_bar(renderer, &mut f, &l, "quit zenteru?", detail, "quit", "keep open", scale);
         hits.confirm.push((Confirm::Quit, quit));
         hits.confirm.push((Confirm::KeepOpen, keep));
         hits.tips.push((quit, "quit zenteru and everything running in it · ⌘Q".into()));
         hits.tips.push((keep, "keep zenteru open · esc or any other key".into()));
+    } else if let Some((question, detail)) = &tabs_question {
+        // A tab's menu would close tabs that are running something: the
+        // same bar, in their window.
+        let [close, keep] = question_bar(renderer, &mut f, &l, question, detail, "close", "keep", scale);
+        hits.confirm.push((Confirm::CloseTabs, close));
+        hits.confirm.push((Confirm::KeepTabs, keep));
+        hits.tips.push((close, "close these tabs and what runs in them".into()));
+        hits.tips.push((keep, "keep the tabs · esc or any other key".into()));
+    }
+
+    // A see-through window has no other edge: a hairline of light.
+    if tint < 1.0 {
+        let t = (1.0 * s).max(1.0);
+        let edge = rgba(WHITE, 0.08);
+        f.rect(0.0, 0.0, l.w, t, edge);
+        f.rect(0.0, l.h - t, l.w, t, edge);
+        f.rect(0.0, t, t, l.h - 2.0 * t, edge);
+        f.rect(l.w - t, t, t, l.h - 2.0 * t, edge);
     }
 
     win.handle.set_tooltips(&hits.tips, scale);

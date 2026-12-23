@@ -1,6 +1,6 @@
-//! Modifier chords: left ⌘ + right ⌘ opens Black Magic, and so does ⌥ + ⌘
-//! (either side: for keyboards with one ⌘). Left ⌥ + right ⌥ opens the
-//! agentic helper, or Black Magic when there is none. Both keys pressed,
+//! Modifier chords: left ⌘ + right ⌘ opens the command palette, and so does
+//! ⌥ + ⌘ (either side: for keyboards with one ⌘). Left ⌥ + right ⌥ opens the
+//! agentic helper, or the palette when there is none. Both keys pressed,
 //! then released, with no other key, click or modifier in between. They
 //! fire on release, so ordinary shortcuts, which always involve another
 //! key, are neither affected nor delayed, and a double tap (one key at a

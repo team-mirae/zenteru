@@ -3,10 +3,10 @@
 //! is saved at once.
 //!
 //! Keys: `sino_display` (ja | ko | sg), `font_size` (9–32), `font` (Latin
-//! font name, empty: SF Mono), `splash` (bool), `command_to_black_magic`
-//! (bool), `option_chord` (agent | magic | nothing), `default_agent`
-//! (helper name, null: last used), `right_cmd_w` (ask | close),
-//! `panel_width`, `recent_agent`.
+//! font name, empty: SF Mono), `window` (solid | frosted | glass | clear),
+//! `splash` (bool), `command_chord` (bool), `option_chord` (agent |
+//! commands | nothing), `default_agent` (helper name, null: last used),
+//! `right_cmd_w` (ask | close), `panel_width`, `recent_agent`.
 
 use zenteru_term::json::Json;
 
@@ -48,20 +48,83 @@ pub fn font_size_text(v: f64) -> String {
     if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }
 }
 
+/// How see-through the window is (settings: `window`): sumi at `tint`
+/// over a blur of whatever is behind the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Glass {
+    /// Opaque sumi, nothing shows through.
+    Solid,
+    Frosted,
+    #[default]
+    Glass,
+    Clear,
+}
+
+impl Glass {
+    pub fn parse(s: &str) -> Option<Glass> {
+        match s.trim().to_lowercase().as_str() {
+            "solid" => Some(Glass::Solid),
+            "frosted" => Some(Glass::Frosted),
+            "glass" => Some(Glass::Glass),
+            "clear" => Some(Glass::Clear),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Glass::Solid => "solid",
+            Glass::Frosted => "frosted",
+            Glass::Glass => "glass",
+            Glass::Clear => "clear",
+        }
+    }
+
+    /// Opacity of the sumi tint (1: opaque).
+    pub fn tint(self) -> f32 {
+        match self {
+            Glass::Solid => 1.0,
+            Glass::Frosted => 0.82,
+            Glass::Glass => 0.66,
+            Glass::Clear => 0.52,
+        }
+    }
+
+    /// Radius of the blur behind the window (0: none).
+    pub fn blur(self) -> i32 {
+        match self {
+            Glass::Solid => 0,
+            Glass::Frosted => 30,
+            Glass::Glass => 40,
+            Glass::Clear => 50,
+        }
+    }
+
+    /// The saved choice, else `ZENTERU_GLASS`, else glass.
+    pub fn from_settings(s: &Json) -> Glass {
+        s.get("window")
+            .as_str()
+            .and_then(Glass::parse)
+            .or_else(|| std::env::var("ZENTERU_GLASS").ok().and_then(|v| Glass::parse(&v)))
+            .unwrap_or_default()
+    }
+}
+
 /// What left ⌥ + right ⌥ opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptChord {
-    /// The agentic helper; Black Magic when none is installed.
+    /// The agentic helper; the command palette when none is installed.
     Agent,
-    Magic,
+    Commands,
     Nothing,
 }
 
 impl OptChord {
+    /// `magic` is what `commands` was saved as before 0.1.37.
     pub fn parse(s: &str) -> Option<OptChord> {
         match s {
             "agent" => Some(OptChord::Agent),
-            "magic" => Some(OptChord::Magic),
+            "commands" | "magic" => Some(OptChord::Commands),
             "nothing" => Some(OptChord::Nothing),
             _ => None,
         }
@@ -70,27 +133,33 @@ impl OptChord {
     pub fn as_str(self) -> &'static str {
         match self {
             OptChord::Agent => "agent",
-            OptChord::Magic => "magic",
+            OptChord::Commands => "commands",
             OptChord::Nothing => "nothing",
         }
     }
 
     /// From the settings file, reading the older `option_to_agent` switch
-    /// when `option_chord` isn't there: off used to mean Black Magic (when
+    /// when `option_chord` isn't there: off used to mean the palette (when
     /// the ⌘ chords were on) and nothing otherwise.
     pub fn from_settings(s: &Json) -> OptChord {
         if let Some(v) = s.get("option_chord").as_str().and_then(OptChord::parse) {
             return v;
         }
         match s.get("option_to_agent").as_bool() {
-            Some(false) if s.get("command_to_black_magic").as_bool() == Some(false) => OptChord::Nothing,
-            Some(false) => OptChord::Magic,
+            Some(false) if !cmd_chord(s) => OptChord::Nothing,
+            Some(false) => OptChord::Commands,
             _ => OptChord::Agent,
         }
     }
 }
 
-/// `on` / `off` for the `@…` switches. Anything else is an error that
+/// ⌘ + ⌘ and ⌥ + ⌘ open the command palette: `command_chord`, or the
+/// name it was saved under before 0.1.37. On unless switched off.
+pub fn cmd_chord(s: &Json) -> bool {
+    s.get("command_chord").as_bool().or_else(|| s.get("command_to_black_magic").as_bool()).unwrap_or(true)
+}
+
+/// `on` / `off` for the palette's switches. Anything else is an error that
 /// names both.
 pub fn on_off(arg: &str) -> Option<bool> {
     match arg.trim().to_lowercase().as_str() {
@@ -123,12 +192,35 @@ mod tests {
         let j = |s: &str| Json::parse(s).unwrap();
         assert_eq!(OptChord::from_settings(&j("{}")), OptChord::Agent);
         assert_eq!(OptChord::from_settings(&j(r#"{"option_chord":"nothing"}"#)), OptChord::Nothing);
-        assert_eq!(OptChord::from_settings(&j(r#"{"option_chord":"bogus","option_to_agent":false}"#)), OptChord::Magic);
+        assert_eq!(OptChord::from_settings(&j(r#"{"option_chord":"bogus","option_to_agent":false}"#)), OptChord::Commands);
         assert_eq!(OptChord::from_settings(&j(r#"{"option_to_agent":false,"command_to_black_magic":false}"#)), OptChord::Nothing);
+        assert_eq!(OptChord::from_settings(&j(r#"{"option_to_agent":false,"command_chord":false}"#)), OptChord::Nothing);
         assert_eq!(OptChord::from_settings(&j(r#"{"option_to_agent":true}"#)), OptChord::Agent);
-        for v in [OptChord::Agent, OptChord::Magic, OptChord::Nothing] {
+        // What 0.1.36 and earlier saved.
+        assert_eq!(OptChord::from_settings(&j(r#"{"option_chord":"magic"}"#)), OptChord::Commands);
+        for v in [OptChord::Agent, OptChord::Commands, OptChord::Nothing] {
             assert_eq!(OptChord::parse(v.as_str()), Some(v));
         }
+    }
+
+    #[test]
+    fn cmd_chord_reads_the_old_key_too() {
+        let j = |s: &str| Json::parse(s).unwrap();
+        assert!(cmd_chord(&j("{}")));
+        assert!(!cmd_chord(&j(r#"{"command_to_black_magic":false}"#)));
+        assert!(!cmd_chord(&j(r#"{"command_chord":false}"#)));
+        assert!(cmd_chord(&j(r#"{"command_chord":true,"command_to_black_magic":false}"#)));
+    }
+
+    #[test]
+    fn glass_values() {
+        for v in [Glass::Solid, Glass::Frosted, Glass::Glass, Glass::Clear] {
+            assert_eq!(Glass::parse(v.as_str()), Some(v));
+            assert_eq!(v.tint() >= 1.0, v.blur() == 0, "{v:?}: opaque exactly when nothing is blurred");
+        }
+        assert_eq!(Glass::parse(" Clear "), Some(Glass::Clear));
+        assert_eq!(Glass::parse("see-through"), None);
+        assert_eq!(Glass::default(), Glass::Glass);
     }
 
     #[test]

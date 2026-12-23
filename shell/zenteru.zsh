@@ -74,14 +74,14 @@ _zenteru_preexec() {
 
 _zenteru_line_init() { _zt_osc "133;B"; }
 
-# @info / @version / @zenteru: zenteru writes the splash to the session dir
+# The info / version / zenteru commands: zenteru writes the splash to the session dir
 # and sends ESC[9236~; print it above the prompt and redraw the command line.
 _zenteru_info() {
   zle -I
   [[ -r "${ZENTERU_SESSION_DIR-}/info.ans" ]] && command cat -- "$ZENTERU_SESSION_DIR/info.ans"
 }
 
-# Black Magic `@trim` sends ESC[9237~: strip whitespace around the command
+# The `trim` command sends ESC[9237~: strip whitespace around the command
 # line, keeping the cursor on the same character.
 _zenteru_trim() {
   emulate -L zsh -o extendedglob

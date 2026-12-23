@@ -1,4 +1,4 @@
-//! Line references, so plugins (and agentic helpers handed `@why did -3
+//! Line references, so plugins (and agentic helpers handed `why did -3
 //! fail?`) can point at lines:
 //!
 //! * **Relative index**: the cursor's line is 0; lines above it are -1, -2,

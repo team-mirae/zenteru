@@ -22,21 +22,21 @@ Contents:
 
 | | What zenteru does | What your helper gets |
 |---|---|---|
-| **Black Magic line**: `@why did -3 fail?` | A line that matches no command goes to the registered helper with the highest `priority`. | `text` = the line, `source: "black_magic"` |
-| **Left ⌥ + right ⌥**: both Option keys held together, then released with nothing else pressed | Opens a helper: the one chosen in settings → helper (or with `@option-to-agent set-helper NAME`) if it's running, else the one used most recently, else the one with the highest `priority`. With no helper running it opens Black Magic; settings → ⌥ + ⌥ opens → `black magic` (`@option-to-agent off`) or `nothing` change what it does. With a side panel focused it returns focus to the terminal instead. | `text` = `""`, `source: "open"`: show your UI, ask nothing |
-| **Your own commands**: `@yourname …`, a keybinding, the Plugins menu | Whatever you register with `Command`. | a `CommandInvocation` |
+| **A line in the command palette** (⌘⇧P): `why did -3 fail?` | A line that matches no command goes to the registered helper with the highest `priority`. | `text` = the line, `source: "black_magic"` (the palette's name on the wire) |
+| **Left ⌥ + right ⌥**: both Option keys held together, then released with nothing else pressed | Opens a helper: the one chosen in settings → helper (or with `option-to-agent set-helper NAME` in the command palette) if it's running, else the one used most recently, else the one with the highest `priority`. With no helper running it opens the command palette; settings → ⌥ + ⌥ opens → `commands` (`option-to-agent off`) or `nothing` change what it does. With a side panel focused it returns focus to the terminal instead. | `text` = `""`, `source: "open"`: show your UI, ask nothing |
+| **Your own commands**: `yourname …` in the command palette, a keybinding, the Plugins menu | Whatever you register with `Command`. | a `CommandInvocation` |
 
 A helper's **name** is the name its connection says hello with. That's the
 plugin's directory name (or `ZENTERU_PLUGIN_NAME`), so a helper in
 `plugins/tinyhelper/` is `tinyhelper`, and users pick it in settings →
 helper (`last used | tinyhelper | …`) or with
-`@option-to-agent set-helper tinyhelper`. The helper's handler and `title`
-are accepted too.
+`option-to-agent set-helper tinyhelper` in the command palette. The
+helper's handler and `title` are accepted too.
 
-Settings → ⌥ + ⌥ opens chooses `agentic helper` (the default), `black
-magic` or `nothing`; `@option-to-agent on` and `off` pick the first two
+Settings → ⌥ + ⌥ opens chooses `agentic helper` (the default),
+`commands` or `nothing`; `option-to-agent on` and `off` pick the first two
 (it takes on or off, nothing else). `set-helper` with no name clears the
-default. Black Magic lines
+default. Palette lines that match no command
 always go by `priority`: with several helpers installed, the highest number
 takes them.
 
@@ -54,7 +54,7 @@ A helper is an ordinary [plugin](PYTHON_API.md#a-plugin): a directory with
 
 It has four parts:
 
-1. **An `AgentHelper` registration**, which takes Black Magic lines and
+1. **An `AgentHelper` registration**, which takes palette lines and
    "open" requests. Both are answered at once, and your code runs in the
    background.
 2. **A side panel per window**, the conversation: `Panel.async_create`,
@@ -107,7 +107,7 @@ class Helper:
     # ---- entry points ----------------------------------------------------
 
     async def on_line(self, line: str, req: zenteru.AgentRequest) -> None:
-        """A Black Magic line (`@…`) that matched no command."""
+        """A line typed in the command palette that matched no command."""
         await self.answer(req.window_id, req.session_id, line)
 
     async def on_open(self, req: zenteru.AgentRequest) -> None:
@@ -115,7 +115,7 @@ class Helper:
         await self.panel_for(req.window_id)
 
     async def on_command(self, inv: zenteru.CommandInvocation) -> None:
-        """`@tinyhelper [question]` or the Plugins menu."""
+        """`tinyhelper [question]` in the command palette, or the Plugins menu."""
         if inv.line:
             await self.answer(inv.window_id, inv.session_id, inv.line)
         else:
@@ -229,8 +229,8 @@ zenteru.run_forever(main)
 Drop the directory into `~/Library/Application Support/zenteru/plugins/`
 and restart zenteru (plugins start at launch). Then:
 
-* `@option-to-agent set-helper tinyhelper`, then left ⌥ + right ⌥: the panel opens.
-* Open vim, then `@tinyhelper get me out`: a proposal with **Run / Skip**.
+* ⌘⇧P, `option-to-agent set-helper tinyhelper`, then left ⌥ + right ⌥: the panel opens.
+* Open vim, then ⌘⇧P and `tinyhelper get me out`: a proposal with **Run / Skip**.
 * Switch the panel to `execute` and ask again: the keys are sent straight away.
 
 ## Reading the terminal
@@ -241,7 +241,7 @@ and restart zenteru (plugins start at launch). Then:
 | Scrollback | `await session.async_get_line_info()` (`first_visible_line`, `rows`), then `async_get_contents(first, n)` |
 | Is the shell at a prompt? | `await session.async_get_prompt()`: `state` is `EDITING`, `RUNNING`, `FINISHED` or `UNKNOWN` (no shell integration), plus `command`, `exit_status`, `cwd` |
 | Foreground program | `await session.async_get_variable("jobName")`, `session.alt_screen` (full-screen programs: vim, less, top…) |
-| A line the user cites | `@why did -3 fail?`: `session.resolve_line` with `0`, `-N` or a line UUID (`await session.async_resolve_line("-3")`). Each line also has `rel`, `id` and `landed_ms` (see [PROTOCOL.md](PROTOCOL.md#line-references)). |
+| A line the user cites | `why did -3 fail?`: `session.resolve_line` with `0`, `-N` or a line UUID (`await session.async_resolve_line("-3")`). Each line also has `rel`, `id` and `landed_ms` (see [PROTOCOL.md](PROTOCOL.md#line-references)). |
 | Watch output | `zenteru.ScreenStreamer(conn, sid)` or `PromptMonitor(conn, sid, modes=[...COMMAND_END])` to wait for a command to finish |
 | Password prompts | `session.password_mode`, `PasswordModeMonitor`, and `line.password` on screen lines |
 
@@ -326,7 +326,7 @@ in `ZENTERU_API_SOCKET`.
 ← {"id": 2, "result": {}}
 → {"id": 3, "method": "notify.subscribe", "params": {"kind": "panel"}}
 
-// a Black Magic line, then left ⌥ + right ⌥
+// a palette line that matched no command, then left ⌥ + right ⌥
 ← {"id": "srv7", "method": "rpc.invoke", "params": {"handler": "tinyhelper.agent", "args": {"text": "why did -3 fail?", "source": "black_magic", "session_id": "s1", "window_id": "w1", "tab_id": "t1"}}}
 → {"id": "srv7", "result": null}
 ← {"id": "srv8", "method": "rpc.invoke", "params": {"handler": "tinyhelper.agent", "args": {"text": "", "source": "open", "session_id": "s1", "window_id": "w1", "tab_id": "t1"}}}

@@ -136,6 +136,24 @@ impl WinHandle {
         r.render(&self.layer, f, size);
     }
 
+    /// Make the window see-through, with what is behind it blurred, or
+    /// solid again. Where the blur can't be had (see `blur_fns`) the
+    /// window stays solid: the terminal can't be read over a sharp
+    /// backdrop.
+    pub fn set_glass(&self, glass: crate::settings::Glass) {
+        let fns = blur_fns();
+        let clear = glass.blur() > 0 && fns.is_some();
+        self.window.setOpaque(!clear);
+        let bg = zenteru_text::palette::BG;
+        let colour = if clear { NSColor::clearColor() } else { NSColor::colorWithSRGBRed_green_blue_alpha(bg.0 as f64 / 255.0, bg.1 as f64 / 255.0, bg.2 as f64 / 255.0, 1.0) };
+        self.window.setBackgroundColor(Some(&colour));
+        self.layer.setOpaque(!clear);
+        if let Some((connection, set_blur)) = fns {
+            unsafe { set_blur(connection(), self.window.windowNumber() as u32, if clear { glass.blur() } else { 0 }) };
+        }
+        self.window.invalidateShadow();
+    }
+
     /// Register tooltips for these rects (pixels). Only when they changed:
     /// re-registering restarts AppKit's hover delay.
     pub fn set_tooltips(&self, tips: &[([f32; 4], String)], scale: f64) {
@@ -178,13 +196,47 @@ impl WinHandle {
     }
 }
 
-/// Height of the gradient top bar, in points (the traffic lights sit on it).
+// ---------------------------------------------------------------------
+// The blur behind a see-through window
+// ---------------------------------------------------------------------
+//
+// AppKit has no call for a blur of a chosen radius behind a whole window;
+// the window server's own does what Terminal's blur slider does. It is
+// looked up by name at run time, so a macOS without it leaves the windows
+// solid instead of failing to launch.
+
+type ConnectionFn = unsafe extern "C" fn() -> i32;
+type BlurFn = unsafe extern "C" fn(i32, u32, i32) -> i32;
+
+fn blur_fns() -> Option<(ConnectionFn, BlurFn)> {
+    use std::ffi::{c_char, c_void};
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    static FNS: std::sync::OnceLock<Option<(ConnectionFn, BlurFn)>> = std::sync::OnceLock::new();
+    *FNS.get_or_init(|| {
+        // RTLD_DEFAULT: every image the process has loaded.
+        let all = -2isize as *mut c_void;
+        let (connection, blur) = unsafe { (dlsym(all, c"CGSMainConnectionID".as_ptr()), dlsym(all, c"CGSSetWindowBackgroundBlurRadius".as_ptr())) };
+        if connection.is_null() || blur.is_null() {
+            return None;
+        }
+        Some(unsafe { (std::mem::transmute::<*mut c_void, ConnectionFn>(connection), std::mem::transmute::<*mut c_void, BlurFn>(blur)) })
+    })
+}
+
+/// Can windows be see-through here? (settings → window)
+pub fn blur_available() -> bool {
+    blur_fns().is_some()
+}
+
+/// Height of the top bar, in points (the traffic lights sit on it).
 const BAR_PT: f64 = crate::app::TAB_BAR_PT;
 
-pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObject<dyn objc2_metal::MTLDevice>, existing: usize) -> WinHandle {
+pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObject<dyn objc2_metal::MTLDevice>, existing: usize, glass: crate::settings::Glass) -> WinHandle {
     let mtm = mtm();
     // Borderless, so the corners are perfectly square; the standard traffic
-    // light buttons are placed on our own gradient bar instead.
+    // light buttons are placed on our own top bar instead.
     let style = NSWindowStyleMask::Borderless
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
@@ -264,7 +316,9 @@ pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObje
     if std::env::var_os("ZENTERU_DEBUG").is_some() {
         eprintln!("zenteru: window {id} number {}", window.windowNumber());
     }
-    WinHandle { window, view, layer, ring, _delegate: delegate }
+    let handle = WinHandle { window, view, layer, ring, _delegate: delegate };
+    handle.set_glass(glass);
+    handle
 }
 
 define_class!(
@@ -970,6 +1024,19 @@ impl TermView {
         let screen = NSEvent::mouseLocation();
         let view = self.retain();
         with_app(|a| mouse(a, &wid, x, y, btn, action, clicks, mods, (screen.x, screen.y), event, &view));
+        // A right-clicked tab's menu runs its own event loop, and its items
+        // need the app: it opens only now that the app is not borrowed.
+        let asked = with_app(|a| a.tab_menu.take().and_then(|tid| a.tab_place(&tid).map(|(index, count)| (tid, index, count)))).flatten();
+        if let Some((tid, index, count)) = asked {
+            if let Some(menu) = tab_menu(&tid, index, count) {
+                // Positioned by hand: a context menu on a view that takes
+                // text gets the system's own items (AutoFill) appended. It
+                // opens just below the pointer, so letting go of the button
+                // right away doesn't land on `close`.
+                let at = self.convertPoint_fromView(event.locationInWindow(), None);
+                menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(at.x + 2.0, at.y + 8.0), Some(self));
+            }
+        }
     }
 }
 
@@ -1073,13 +1140,20 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
 
     if y < l.tabbar_h && action == MouseAction::Press {
         let hits = a.windows[wi].hits.clone();
+        let on_tab = hits.tabs.iter().find(|(_, tx, tw)| x >= *tx && x < tx + tw);
+        // Right-click (or ⌃-click) a tab, its × included: the tab's menu.
+        // The view pops it up once this borrow of the app ends.
+        if let Some((tid, ..)) = on_tab.filter(|_| btn == MouseButton::Right || (btn == MouseButton::Left && mods.ctrl)) {
+            a.tab_menu = Some(tid.clone());
+            return;
+        }
         if let Some((tid, ..)) = hits.close.iter().find(|(_, cx, cy, cw, chh)| inside([*cx, *cy, *cw, *chh], x, y)) {
             if btn == MouseButton::Left {
                 a.close_tab(tid);
             }
             return;
         }
-        if let Some((tid, tx, _)) = hits.tabs.iter().find(|(_, tx, tw)| x >= *tx && x < tx + tw) {
+        if let Some((tid, tx, _)) = on_tab {
             if btn == MouseButton::Middle {
                 a.close_tab(tid);
                 return;
@@ -1101,8 +1175,8 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
             a.new_tab(wid, None, None, None);
             return;
         }
-        if inside(hits.magic, x, y) {
-            a.open_magic(wid);
+        if inside(hits.commands, x, y) {
+            a.toggle_commands(wid);
             return;
         }
         if inside(hits.settings, x, y) {
@@ -1121,6 +1195,21 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
         } else {
             begin_window_move(&a.windows[wi].handle.window);
             a.windows[wi].handle.window.performWindowDragWithEvent(event);
+        }
+        return;
+    }
+
+    // The command palette takes presses while it is open: a row runs, the
+    // rest of the panel does nothing, anywhere else closes it.
+    if a.windows[wi].palette.is_some() && action == MouseAction::Press {
+        let row = a.windows[wi].hits.palette_rows.iter().find(|(_, r)| inside(*r, x, y)).map(|(i, _)| *i);
+        match row {
+            Some(i) if btn == MouseButton::Left => a.commands_click(wid, i),
+            _ if inside(a.windows[wi].hits.palette, x, y) => {}
+            _ => {
+                a.windows[wi].palette = None;
+                a.windows[wi].dirty = true;
+            }
         }
         return;
     }
@@ -1472,6 +1561,18 @@ define_class!(
                 with_app(|a| a.invoke_command(&w, &handler));
             }
         }
+
+        // An item of a tab's menu: "<what to close> <tab id>" (see `tab_menu`).
+        #[unsafe(method(tabMenu:))]
+        fn tab_menu_item(&self, sender: &NSMenuItem) {
+            let what = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default();
+            if let Some((op, tid)) = what.split_once(' ') {
+                with_app_or_later({
+                    let (op, tid) = (op.to_string(), tid.to_string());
+                    move |a| a.tab_menu_action(&op, &tid)
+                });
+            }
+        }
     }
 );
 
@@ -1537,13 +1638,31 @@ fn item(title: &str, action: Option<Sel>, key: &str, mods: NSEventModifierFlags,
     let mtm = mtm();
     let it = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, &NSString::from_str(key)) };
     it.setKeyEquivalentModifierMask(mods);
-    if action.is_some_and(|a| a == sel!(builtin:) || a == sel!(pluginCommand:)) {
+    if action.is_some_and(|a| a == sel!(builtin:) || a == sel!(pluginCommand:) || a == sel!(tabMenu:)) {
         unsafe { it.setTarget(Some(target)) };
     }
     if let Some(r) = repr {
         unsafe { it.setRepresentedObject(Some(&NSString::from_str(r))) };
     }
     it
+}
+
+/// A tab's menu (right-click): close it, the tabs to its right or to its
+/// left, or all the others. What there is nothing to close for is greyed.
+fn tab_menu(tid: &str, index: usize, count: usize) -> Option<Retained<NSMenu>> {
+    let d = DELEGATE.with(|d| d.borrow().clone())?;
+    let mtm = mtm();
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    for (title, op, enabled) in crate::app::tab_menu_items(index, count) {
+        let it = item(title, Some(sel!(tabMenu:)), "", NSEventModifierFlags::empty(), &d, Some(&format!("{op} {tid}")));
+        it.setEnabled(enabled);
+        menu.addItem(&it);
+        if op == "close" {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+    }
+    Some(menu)
 }
 
 fn submenu(title: &str, items: Vec<Retained<NSMenuItem>>) -> (Retained<NSMenuItem>, Retained<NSMenu>) {
@@ -1632,7 +1751,7 @@ fn build_menu(d: &AppDelegate) {
     }
     let (window, wmenu) = submenu("window", win_items);
     main.addItem(&window);
-    let (plugins, pmenu) = submenu("plugins", vec![b("black magic…", "p", cs, "palette"), sep()]);
+    let (plugins, pmenu) = submenu("plugins", vec![b("commands…", "p", cs, "palette"), sep()]);
     main.addItem(&plugins);
     PLUGIN_MENU.with(|m| *m.borrow_mut() = Some(pmenu));
     let app = NSApplication::sharedApplication(mtm);

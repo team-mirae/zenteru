@@ -9,6 +9,9 @@
 //! - ⌘Q (either ⌘): a bar under the tabs in every window asks
 //!   `quit zenteru? … [quit] [keep open]`
 //! - both ⌘ held: closes / quits at once
+//! - a tab's menu (right-click) closing other tabs: when something runs
+//!   in any of them, a bar under the tabs asks
+//!   `close 3 tabs? … [close] [keep]`; idle shells close at once
 //!
 //! While asking, the same key again goes ahead; any other key keeps (and is
 //! spent on it), and so does a click anywhere but the buttons. Key repeat
@@ -77,12 +80,21 @@ pub enum Action {
     Ignore,
 }
 
+/// Tabs a tab's menu was asked to close, in one window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bulk {
+    pub window: String,
+    pub tabs: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Guard {
     /// The tab that asks `close <title>?`.
     pub tab: Option<String>,
     /// The quit bar is up in every window.
     pub quit: bool,
+    /// The bar that asks about several tabs is up in their window.
+    pub bulk: Option<Bulk>,
 }
 
 impl Guard {
@@ -107,6 +119,7 @@ impl Guard {
         }
         self.tab = None;
         self.quit = false;
+        self.bulk = None;
         match (kind, side) {
             (_, Side::Both) | (Kind::Tab, Side::Left) => Action::Now,
             (Kind::Tab, _) if right_w == RightW::Close || !busy || tab.is_none() => Action::Now,
@@ -127,11 +140,20 @@ impl Guard {
         let was = self.asking();
         self.tab = None;
         self.quit = false;
+        self.bulk = None;
         was
     }
 
     pub fn asking(&self) -> bool {
-        self.tab.is_some() || self.quit
+        self.tab.is_some() || self.quit || self.bulk.is_some()
+    }
+
+    /// A tab's menu would close `tabs` of `window`, and something runs in
+    /// one of them: ask (any other question is dropped).
+    pub fn ask_tabs(&mut self, window: &str, tabs: Vec<String>) {
+        self.tab = None;
+        self.quit = false;
+        self.bulk = (!tabs.is_empty()).then(|| Bulk { window: window.to_string(), tabs });
     }
 
     /// The tab went away (closed by other means).
@@ -139,7 +161,18 @@ impl Guard {
         if self.tab.as_deref() == Some(tid) {
             self.tab = None;
         }
+        if let Some(b) = &mut self.bulk {
+            b.tabs.retain(|t| t != tid);
+            if b.tabs.is_empty() {
+                self.bulk = None;
+            }
+        }
     }
+}
+
+/// "close 3 tabs?" (the bar a tab's menu puts up).
+pub fn tabs_question(n: usize) -> String {
+    if n == 1 { "close 1 tab?".to_string() } else { format!("close {n} tabs?") }
 }
 
 /// "claude and cargo are running", from the jobs of busy tabs (in tab
@@ -260,6 +293,32 @@ mod tests {
         assert!(g.asking());
         g.forget_tab("t1");
         assert!(!g.asking());
+    }
+
+    #[test]
+    fn several_tabs_ask_until_answered_or_gone() {
+        let mut g = Guard::default();
+        g.ask_tabs("w1", vec!["t2".into(), "t3".into()]);
+        assert!(g.asking());
+        assert_eq!(g.bulk.as_ref().map(|b| b.tabs.len()), Some(2));
+        // One of them closes by other means: the question shrinks, then goes.
+        g.forget_tab("t2");
+        assert_eq!(g.bulk.as_ref().map(|b| b.tabs.clone()), Some(vec!["t3".to_string()]));
+        g.forget_tab("t3");
+        assert!(!g.asking());
+        // Any key or click keeps; ⌘W / ⌘Q replace the question.
+        g.ask_tabs("w1", vec!["t2".into()]);
+        assert!(g.keep());
+        assert!(g.bulk.is_none());
+        g.ask_tabs("w1", vec!["t2".into()]);
+        assert_eq!(g.press(Kind::Quit, Side::Left, false, None, false, RightW::Ask), Action::Ask);
+        assert!(g.quit && g.bulk.is_none());
+        g.ask_tabs("w1", vec!["t2".into()]);
+        assert!(!g.quit && g.tab.is_none());
+        g.ask_tabs("w1", vec![]);
+        assert!(!g.asking());
+        assert_eq!(tabs_question(1), "close 1 tab?");
+        assert_eq!(tabs_question(4), "close 4 tabs?");
     }
 
     #[test]

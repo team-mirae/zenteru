@@ -15,12 +15,13 @@ use crate::app::{App, Layout, Tab, TabKind};
 use crate::close_guard::RightW;
 use crate::font::UiWeight;
 use crate::render::{Frame, Renderer, Rgba, rgba};
-use crate::settings::{self, OptChord};
+use crate::settings::{self, Glass, OptChord};
 
 /// The settings that are a choice between named values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     Theme,
+    Glass,
     Sino,
     Splash,
     CmdChord,
@@ -104,6 +105,9 @@ pub enum SudoAuth {
 /// Everything the page shows, read from the app.
 #[derive(Clone, Debug)]
 pub struct Snap {
+    pub glass: Glass,
+    /// The blur behind a see-through window can be had on this macOS.
+    pub glass_ok: bool,
     pub sino: SinoDisplay,
     pub font_size: f64,
     pub latin: String,
@@ -192,8 +196,26 @@ pub fn sections(s: &Snap) -> Vec<Section> {
     let (latin_ok, latin_rule) = if editing(Field::LatinFont).is_some() || !s.latin.is_empty() { latin_rule(&latin_text) } else { (true, "✓ SF Mono (the default)".into()) };
     let on_off = |tip_on: &str, tip_off: &str| vec![opt("on", "on", tip_on), opt("off", "off", tip_off)];
 
+    let mut window = seg(
+        "window",
+        Choice::Glass,
+        vec![
+            opt("solid", "solid", "opaque sumi: nothing shows through"),
+            opt("frosted", "frosted", "mostly sumi, with a hint of what is behind the window"),
+            opt("glass", "glass", "see-through sumi over a blur of what is behind the window, the default"),
+            opt("clear", "clear", "the most see-through: what is behind the window shows plainly, blurred"),
+        ],
+        if s.glass_ok { s.glass.as_str() } else { "solid" },
+    );
+    if !s.glass_ok {
+        if let RowKind::Seg { enabled, .. } = &mut window.kind {
+            *enabled = false;
+        }
+        window.note = Some("this macOS can't blur what is behind a window".into());
+    }
     let appearance = vec![
         seg("theme", Choice::Theme, vec![opt("sakura night", "sakura night", "the only theme for now")], "sakura night"),
+        window,
         seg(
             "sino characters",
             Choice::Sino,
@@ -252,13 +274,13 @@ pub fn sections(s: &Snap) -> Vec<Section> {
         helper.note = Some("none installed · see docs/AGENTIC_HELPERS.md".into());
     }
     let keys = vec![
-        seg("⌘ + ⌘, ⌥ + ⌘ open black magic", Choice::CmdChord, on_off("both ⌘ (or ⌥ + ⌘) held and let go open black magic", "these chords do nothing"), if s.cmd_chord { "on" } else { "off" }),
+        seg("⌘ + ⌘, ⌥ + ⌘ open commands", Choice::CmdChord, on_off("both ⌘ (or ⌥ + ⌘) held and let go open the command palette", "these chords do nothing"), if s.cmd_chord { "on" } else { "off" }),
         seg(
             "⌥ + ⌥ opens",
             Choice::OptChord,
             vec![
-                opt("agent", "agentic helper", "your agentic helper; black magic when none is installed"),
-                opt("magic", "black magic", "black magic, like ⌘ + ⌘"),
+                opt("agent", "agentic helper", "your agentic helper; the command palette when none is installed"),
+                opt("commands", "commands", "the command palette, like ⌘ + ⌘"),
                 opt("nothing", "nothing", "left ⌥ + right ⌥ does nothing"),
             ],
             s.opt_chord.as_str(),
@@ -614,6 +636,8 @@ impl App {
             }
         });
         Snap {
+            glass: self.glass,
+            glass_ok: crate::view::blur_available(),
             sino: SinoDisplay::current(),
             font_size: self.renderer.font_size,
             latin: self.renderer.latin_font.clone().unwrap_or_default(),
@@ -679,6 +703,11 @@ impl App {
     pub fn choose(&mut self, wid: &str, choice: Choice, value: &str) {
         match choice {
             Choice::Theme => {}
+            Choice::Glass => {
+                if let Some(g) = Glass::parse(value) {
+                    self.set_glass(g);
+                }
+            }
             Choice::Sino => {
                 let v = SinoDisplay::parse(value);
                 SinoDisplay::set(v);
@@ -691,7 +720,7 @@ impl App {
             }
             Choice::CmdChord => {
                 self.cmd_chord_on = value == "on";
-                self.save_setting("command_to_black_magic", self.cmd_chord_on);
+                self.save_setting("command_chord", self.cmd_chord_on);
             }
             Choice::OptChord => {
                 if let Some(v) = OptChord::parse(value) {
@@ -946,6 +975,8 @@ mod tests {
 
     fn snap() -> Snap {
         Snap {
+            glass: Glass::Glass,
+            glass_ok: true,
             sino: SinoDisplay::Ja,
             font_size: 13.0,
             latin: String::new(),
@@ -984,7 +1015,9 @@ mod tests {
     #[test]
     fn every_option_is_named() {
         let secs = sections(&snap());
-        assert_eq!(seg_of(row(&secs, "⌥ + ⌥ opens")), (vec!["agentic helper".into(), "black magic".into(), "nothing".into()], Some(0), true));
+        assert_eq!(seg_of(row(&secs, "⌥ + ⌥ opens")), (vec!["agentic helper".into(), "commands".into(), "nothing".into()], Some(0), true));
+        assert_eq!(seg_of(row(&secs, "⌘ + ⌘, ⌥ + ⌘ open commands")), (vec!["on".into(), "off".into()], Some(0), true));
+        assert_eq!(seg_of(row(&secs, "window")), (vec!["solid".into(), "frosted".into(), "glass".into(), "clear".into()], Some(2), true));
         assert_eq!(seg_of(row(&secs, "helper")).0, ["last used", "claude", "codex"]);
         assert_eq!(seg_of(row(&secs, "helper")).1, Some(0));
         assert_eq!(seg_of(row(&secs, "right ⌘W")).0, ["ask in the tab", "close now"]);
@@ -1013,6 +1046,32 @@ mod tests {
         let mut s = snap();
         s.default_agent = Some("Claude".into());
         assert_eq!(seg_of(row(&sections(&s), "helper")).1, Some(1));
+    }
+
+    #[test]
+    fn window_is_solid_where_nothing_can_be_blurred() {
+        let mut s = snap();
+        s.glass = Glass::Clear;
+        assert_eq!(seg_of(row(&sections(&s), "window")).1, Some(3));
+        s.glass_ok = false;
+        let secs = sections(&s);
+        assert_eq!(seg_of(row(&secs, "window")), (vec!["solid".into(), "frosted".into(), "glass".into(), "clear".into()], Some(0), false));
+        assert!(row(&secs, "window").note.is_some());
+    }
+
+    #[test]
+    fn no_setting_names_black_magic() {
+        for sec in sections(&snap()) {
+            for r in &sec.rows {
+                let mut text = r.label.clone();
+                if let RowKind::Seg { opts, .. } = &r.kind {
+                    for o in opts {
+                        text.push_str(&format!(" {} {}", o.label, o.tip));
+                    }
+                }
+                assert!(!text.to_lowercase().contains("magic") && !text.contains('@'), "{text}");
+            }
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const FADE: Duration = Duration::from_secs(4);
 /// A button on a notice besides ×.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoticeAction {
-    /// Run the music command line again (`@music next` → "next").
+    /// Run the music command line again (`music next` → "next").
     RetryMusic(String),
     /// Open the settings tab.
     OpenSettings,
@@ -30,7 +30,7 @@ impl NoticeAction {
 
     pub fn tooltip(&self) -> String {
         match self {
-            NoticeAction::RetryMusic(line) => format!("run @music {} again", line.trim()).trim_end().to_string(),
+            NoticeAction::RetryMusic(line) => format!("run music {} again", line.trim()).trim_end().to_string(),
             NoticeAction::OpenSettings => "open the settings tab · ⌘,".to_string(),
         }
     }
@@ -216,6 +216,6 @@ mod tests {
     #[test]
     fn action_labels() {
         assert_eq!(NoticeAction::RetryMusic("next".into()).label(), "retry");
-        assert_eq!(NoticeAction::RetryMusic("next".into()).tooltip(), "run @music next again");
+        assert_eq!(NoticeAction::RetryMusic("next".into()).tooltip(), "run music next again");
     }
 }

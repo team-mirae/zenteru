@@ -25,18 +25,27 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   glyphs centred in exactly two cells. Settings → font size and latin
   font change them live; `ZENTERU_FONT`, `ZENTERU_FONT_SIZE` (used until
   you save one) and `ZENTERU_CJK_FONT` set them from the environment.
+- **See-through windows.** The window is sumi over a blur of whatever is
+  behind it, like Terminal's translucent profiles, and the status bar,
+  side panel and top bar are the same glass, a little denser. Settings →
+  window → `solid | frosted | glass | clear` chooses how much shows
+  through (`glass` is the default; `solid` is opaque sumi, with no blur
+  for the window server to do). `ZENTERU_GLASS` sets it until you save
+  one.
 - **Settings on one page.** ⌘, (or the header's `settings` button, or
-  `@settings`) opens a settings tab: every setting is on screen with all
-  its values named, changes apply to every window at once, and they are
+  `settings` in the command palette) opens a settings tab: every setting
+  is on screen with all its values named, changes apply to every window
+  at once, and they are
   saved as you make them (`saved 14:05` at the top) to
   `~/Library/Application Support/zenteru/settings.json`. It's a normal
   tab: drag it, move it to another window, close it. There is one at most.
-- **Feedback next to its cause.** Messages (an `@music` that found nothing
-  playing, a file that wouldn't open) appear as a row just above the
+- **Feedback next to its cause.** Messages (a `music` command that found
+  nothing playing, a file that wouldn't open) appear as a row just above the
   status bar of the tab they're about, with a button to retry where that
   makes sense. They stay until you click × or, in a shell with zenteru's
-  integration, until the prompt after your next command. A mistyped
-  Black Magic line is explained right under the bar, which stays open.
+  integration, until the prompt after your next command. A command that
+  needs fixing (`command-chord` without `on` or `off`) is explained right
+  in the command palette, which stays open.
 - **Natural text editing.**
   - ⌥←/⌥→/⌥⌫/⌥⌦ move and delete by zencode **letterblocks**:
     한국어를 is 한국어 | 를, and あなたのギター is あなたの | ギター.
@@ -53,7 +62,18 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   - A single session still shows a tab.
   - Drag a tab to reorder it, drag it out to make a new window, or drop it
     on another window's tab bar to merge.
-  - Dragging the only tab moves the window.
+  - Dragging the only tab moves the window. So does the stretch of the
+    bar between the last tab and the header buttons: no tab ever sits
+    there, however many are open, so there is always somewhere to drag
+    the window by (double-click it to zoom).
+  - Right-click (or ⌃-click) a tab for its menu: `close`, `close all to
+    the right`, `close all to the left`, `close all others`. Idle shells
+    close at once; when something is running in any of the other tabs, a
+    bar under the tabs asks first, `close 3 tabs? claude is running
+    [close] [keep]`.
+  - With so many tabs that a title and a × no longer fit side by side,
+    the tabs keep their titles: the active tab still has its ×, and the
+    others close from their menu or with a middle click.
   - ⌘[ / ⌘] (or ⌘⇧[ / ⌘⇧], ⌃⇧⇥ / ⌃⇥) and a mouse's back / forward side
     buttons switch to the previous / next tab.
   - Closing is guarded by which ⌘ you hold. Left ⌘W closes the tab at
@@ -67,41 +87,46 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
     Both ⌘ held closes or quits at once.
   - Every header button, tab ×, status-bar item and setting has a tooltip
     with its shortcut.
-  - The whole top bar uses the zencode gradient, and the window corners are
-    square.
-- **Black Magic.** Type `@` at an empty prompt (local or over ssh), or in
-  vim's normal mode, or press ⌘⇧P. Known commands run (`@new-tab`,
-  `@info`, plugin commands), and anything else goes to an agentic
-  helper if you have one installed: `@why did -3 fail?` (-3 is the
-  third line above the cursor). `@@` types a
-  literal `@`. `@trim` (⌘⇧P while typing) strips the
-  spaces around the command you're typing. Holding left ⌘ and right ⌘
-  together, then letting go with no other key in between, opens or closes
-  Black Magic anywhere (not a double tap: both keys have to be down at
-  once). ⌥ + ⌘ held and released the same way does it too, for keyboards
-  with one ⌘. These chords are on by default; settings → ⌘ + ⌘, ⌥ + ⌘
-  open black magic → `on | off`, or `@command-to-black-magic on` / `off`.
+  - The top bar is the window's glass stained with the zencode gradient;
+    the active tab is a gap in the stain, one sheet with the terminal
+    under it. The window corners are square.
+- **Command palette.** ⌘⇧P or the header's `commands` button opens it
+  under the tab bar: a field, and the commands that match what you type,
+  each with its shortcut. Enter (or a click) runs the highlighted one;
+  ↑/↓ move the highlight; Esc, or a click anywhere else, closes it. A few
+  commands take arguments after their name: `volume 40`, `command-chord
+  off` (⇥ puts the highlighted command's name in the field). `trim` strips
+  the spaces around the command you're typing in the shell. Holding left
+  ⌘ and right ⌘ together, then letting go with no other key in between,
+  opens or closes the palette anywhere (not a double tap: both keys have
+  to be down at once). ⌥ + ⌘ held and released the same way does it too,
+  for keyboards with one ⌘. These chords are on by default; settings →
+  ⌘ + ⌘, ⌥ + ⌘ open commands → `on | off`, or `command-chord on` / `off`.
+  Nothing typed in the terminal opens it: `@` is an ordinary character.
 - **Agentic helpers.** Left ⌥ + right ⌥ (held together, then released)
   opens your agentic helper: the one chosen in settings → helper (or with
-  `@option-to-agent set-helper NAME`), else the one you used last, else
-  the one with the highest priority. Pressed with a side panel focused, it
-  goes back to the terminal. With no helper installed it opens Black
-  Magic. Settings → ⌥ + ⌥ opens → `agentic helper | black magic |
-  nothing` changes that; `@option-to-agent on` / `off` picks the first
-  two. zenteru doesn't bundle a helper: build your own with
+  `option-to-agent set-helper NAME` in the command palette), else the one
+  you used last, else the one with the highest priority. Pressed with a
+  side panel focused, it goes back to the terminal. With no helper
+  installed it opens the command palette. Settings → ⌥ + ⌥ opens →
+  `agentic helper | commands | nothing` changes that; `option-to-agent
+  on` / `off` picks the first two. A line typed in the palette that
+  matches no command goes to the helper, if one is installed: `why did -3
+  fail?` (-3 is the third line above the cursor). zenteru doesn't bundle
+  a helper: build your own with
   [docs/AGENTIC_HELPERS.md](docs/AGENTIC_HELPERS.md).
-- **ゼ splash.** At launch, and on `@info`, `@version` or `@zenteru`,
-  zenteru prints ゼ in the gradient as half-block art, with its version and
+- **ゼ splash.** At launch, and on the `info`, `version` or `zenteru`
+  commands, zenteru prints ゼ in the gradient as half-block art, with its version and
   a few system facts beside it (fastfetch style). The shell integration
   prints it above your prompt without touching your history. `zenteru info`
   prints it from any terminal. Settings → launch splash → `off` (or
   `ZENTERU_SPLASH=0`) leaves it out at launch.
-- **Music from the command line.** `@music` (or `@music-focus`) brings
+- **Music from the command palette.** `music` (or `music-focus`) brings
   whatever is playing audio to the front, such as a YouTube Music PWA or a
   Spotify window. Music players outrank games and other noise, and it fails
-  when nothing is playing. `@play`, `@pause`, `@mute`, `@unmute` and
-  `@volume up|down|min|max|0–100|0.00–1.00` work on their own or as
-  subcommands of `@music`, along with `@music next` and `@music prev`.
+  when nothing is playing. `play`, `pause`, `mute`, `unmute` and
+  `volume up|down|min|max|0–100|0.00–1.00` work on their own or as
+  subcommands of `music`, along with `music next` and `music prev`.
 - **Local files by name.** In a zenteru shell, `deploy.sh` runs
   `./deploy.sh` when no command of that name exists, any other file
   (`Screenshot.png`) opens with `open`, each with a dim note saying so,
@@ -171,7 +196,7 @@ Bundled plugins:
 |---|---|
 | **fileholder** | Holds dropped or pasted screenshots and files in a per-launch 0700 directory that is removed when zenteru quits, and types their paths. Claude Code can use a screenshot without it ever being saved. |
 | **setenvvar** | Session environment variables that apply to every command you type, but never to the prompt's own environment, your shell history, or commands sent by plugins. |
-| **holdmytext** | A scratchpad on the right (`@holdmytext` opens it, its × hides it): plaintext on top, secrets (shown as ●, never copied) below, each with *append all to terminal* and *append selection to terminal*. Text is kept in memory only, shared by all windows, and gone when zenteru quits. |
+| **holdmytext** | A scratchpad on the right (`hold my text` in the command palette opens it, its × hides it): plaintext on top, secrets (shown as ●, never copied) below, each with *append all to terminal* and *append selection to terminal*. Text is kept in memory only, shared by all windows, and gone when zenteru quits. |
 | **complete** | Tab completion. Off by default: Tab goes to your shell as usual. Settings → tab completion → `shell's own | menu | menu + jis ime` turns on a ranked menu, and the JIS Korean IME integration, which merges IME readings with shell candidates. See [docs/IME_CONTRACT.md](docs/IME_CONTRACT.md). |
 
 Side panels can show images (any format macOS decodes), styled text, code,

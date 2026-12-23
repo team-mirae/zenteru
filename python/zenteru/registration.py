@@ -121,7 +121,8 @@ class _Registration:
         self.title = title
         self.keybinding = keybinding
         self.timeout_ms = timeout_ms
-        #: What users type after ``@`` in Black Magic, e.g. ``"deploy"``.
+        #: A short name that finds the command in the palette too, and that
+        #: its arguments follow there: ``"deploy"`` (``deploy staging``).
         self.name = name
         self.extra = dict(extra or {})
         self.connection: Optional["Connection"] = None
@@ -218,7 +219,7 @@ class CommandInvocation:
 
     @property
     def line(self) -> str:
-        """Text after the command name when run from Black Magic (``@name …``)."""
+        """Text after the command name when run from the command palette (``name …``)."""
         return str(self.args.get("line") or "")
 
     @property
@@ -226,8 +227,14 @@ class CommandInvocation:
         return [str(a) for a in self.args.get("argv") or []]
 
     @property
-    def from_black_magic(self) -> bool:
+    def from_palette(self) -> bool:
+        """Run from the command palette (``black_magic`` on the wire)."""
         return self.args.get("source") == "black_magic"
+
+    @property
+    def from_black_magic(self) -> bool:
+        """The older name of :attr:`from_palette`."""
+        return self.from_palette
 
     async def async_get_session(self) -> Optional["Session"]:
         """The session the command was invoked in (live App object)."""
@@ -289,14 +296,15 @@ class Command(_Registration):
 
 
 # ----------------------------------------------------------------------
-# agentic helpers (Black Magic fallback)
+# agentic helpers (what the command palette falls back to)
 
 
 @dataclass
 class AgentRequest:
     """Context for an agentic helper call: the line plus where it was typed.
 
-    ``source`` is ``"black_magic"`` for a line typed after ``@``, or
+    ``source`` is ``"black_magic"`` (the command palette's name on the
+    wire) for a line typed there that matched no command, or
     ``"open"`` when the user asked for the helper itself (left ⌥ + right ⌥),
     with an empty ``text``.
     """
@@ -317,7 +325,7 @@ AgentHandler = Callable[..., Awaitable[Any]]
 class AgentHelper(_Registration):
     """Marks this plugin as an agentic helper.
 
-    A line typed in Black Magic (``@…``) that is not a known command is
+    A line typed in the command palette that matches no command is
     handed to the helper with the highest ``priority``::
 
         async def ask(line: str) -> None: ...

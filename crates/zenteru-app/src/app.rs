@@ -25,6 +25,10 @@ pub const PAD_PT: f64 = 6.0;
 pub const PANEL_PT: f64 = 400.0;
 pub const PANEL_MIN_PT: f64 = 240.0;
 pub const TRAFFIC_LIGHTS_PT: f64 = 78.0;
+/// The stretch of the tab bar between the last tab and the header buttons
+/// that never holds a tab, however many there are: the window is dragged
+/// by it.
+pub const BAR_GRIP_PT: f64 = 64.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -95,8 +99,12 @@ pub struct Hits {
     pub tabs: Vec<(String, f32, f32)>,
     pub close: Vec<(String, f32, f32, f32, f32)>,
     pub new_tab: (f32, f32, f32, f32),
-    /// Header buttons: `@ black magic` and `settings`.
-    pub magic: [f32; 4],
+    /// Header buttons: `commands` and `settings`.
+    pub commands: [f32; 4],
+    /// The command palette while it is open: its panel, and its rows
+    /// (index into the matching commands, rect).
+    pub palette: [f32; 4],
+    pub palette_rows: Vec<(usize, [f32; 4])>,
     pub settings: [f32; 4],
     /// Panel buttons: (panel id, message id, action id, rect).
     pub actions: Vec<(String, u64, String, [f32; 4])>,
@@ -133,6 +141,9 @@ pub struct Hits {
 pub enum Confirm {
     CloseTab(String),
     KeepTab,
+    /// The tabs a tab's menu was asked to close.
+    CloseTabs,
+    KeepTabs,
     Quit,
     KeepOpen,
 }
@@ -148,13 +159,12 @@ pub struct PadHit {
     pub rows: usize,
 }
 
-/// The Black Magic bar (see magic.rs); ⌘⇧P opens the same thing.
+/// The command palette (see commands.rs): ⌘⇧P or the `commands` button.
 #[derive(Default)]
 pub struct Palette {
     pub text: String,
+    /// The highlighted row: Enter runs it.
     pub selected: usize,
-    /// The user picked a suggestion with ↑/↓ (Enter runs that one).
-    pub moved: bool,
     pub message: Option<String>,
     pub preedit: String,
 }
@@ -401,13 +411,13 @@ pub struct App {
     pub resources: PathBuf,
     pub key_window: Option<String>,
     pending_alerts: Vec<(ConnId, Json, String, String, Vec<String>)>,
-    /// Left ⌘ + right ⌘ opens Black Magic (`@command-to-black-magic`).
+    /// Left ⌘ + right ⌘ opens the command palette (`command-chord`).
     pub cmd_chord: crate::chord::Chord,
     pub cmd_chord_on: bool,
     /// ⌥ + ⌘ does too, under the same switch: for keyboards with one ⌘.
     pub alt_chord: crate::chord::Chord,
-    /// Left ⌥ + right ⌥ opens the agentic helper (`@option-to-agent`), or
-    /// Black Magic when there is none.
+    /// Left ⌥ + right ⌥ opens the agentic helper (`option-to-agent`), or
+    /// the command palette when there is none.
     pub opt_chord: crate::chord::Chord,
     /// What left ⌥ + right ⌥ opens (settings).
     pub opt_chord_to: crate::settings::OptChord,
@@ -423,10 +433,15 @@ pub struct App {
     pub splash_on: bool,
     /// Quit at the next chance outside the app borrow (the view does it).
     pub quit_requested: bool,
-    /// `@option-to-agent set-helper NAME`: the helper it prefers.
+    /// `option-to-agent set-helper NAME`: the helper it prefers.
     pub default_agent: Option<String>,
-    /// The helper last opened or handed a Black Magic line.
+    /// The helper last opened or handed a line from the palette.
     pub recent_agent: Option<String>,
+    /// How see-through the windows are (settings: `window`).
+    pub glass: crate::settings::Glass,
+    /// A tab was right-clicked: the view pops its menu up once the app is
+    /// no longer borrowed (the menu runs its own event loop).
+    pub tab_menu: Option<String>,
     /// Show the ゼ splash in the first session at launch.
     splash_pending: bool,
     /// Side-panel width in points (dragging its edge changes it; saved).
@@ -518,7 +533,9 @@ impl App {
             opt_chord_to: crate::settings::OptChord::from_settings(&saved),
             default_agent: saved.get("default_agent").as_str().map(String::from),
             recent_agent: saved.get("recent_agent").as_str().map(String::from),
-            cmd_chord_on: saved.get("command_to_black_magic").as_bool().unwrap_or(true),
+            cmd_chord_on: crate::settings::cmd_chord(&saved),
+            glass: crate::settings::Glass::from_settings(&saved),
+            tab_menu: None,
             jobs_tx: jobs.0,
             jobs_rx: jobs.1,
             panel_width_pt: saved.get("panel_width").as_f64().unwrap_or(PANEL_PT).max(PANEL_MIN_PT),
@@ -566,7 +583,7 @@ impl App {
     /// (for tabs dragged out of another window).
     pub fn new_window(&mut self, command: Option<&str>, cwd: Option<&str>, frame_origin: Option<(f64, f64)>) -> (String, String, String) {
         let wid = self.id('w');
-        let handle = crate::view::create_window(&wid, frame_origin, self.renderer.device(), self.windows.len());
+        let handle = crate::view::create_window(&wid, frame_origin, self.renderer.device(), self.windows.len(), self.glass);
         let win = Win {
             id: wid.clone(),
             handle,
@@ -771,7 +788,7 @@ impl App {
                     return;
                 }
                 let wid = self.id('w');
-                let handle = crate::view::create_window(&wid, origin, self.renderer.device(), self.windows.len());
+                let handle = crate::view::create_window(&wid, origin, self.renderer.device(), self.windows.len(), self.glass);
                 self.windows.push(Win {
                     id: wid.clone(),
                     handle,
@@ -1156,7 +1173,7 @@ impl App {
                 // Composing (한글 / かな) inside the bar: the IME owns the keys.
                 return false;
             }
-            return self.magic_key(wid, &key, mods);
+            return self.commands_key(wid, &key, mods);
         }
         if let Some(handler) = self.keybinding_handler(&key, mods) {
             self.invoke_command(wid, &handler);
@@ -1365,13 +1382,89 @@ impl App {
 
     /// A button of a close / quit question.
     pub fn confirm(&mut self, c: Confirm) {
+        let bulk = self.close_guard.bulk.take();
         self.close_guard.keep();
         self.windows.iter_mut().for_each(|w| w.dirty = true);
         match c {
             Confirm::CloseTab(t) => self.close_tab(&t),
+            Confirm::CloseTabs => {
+                for t in bulk.map(|b| b.tabs).unwrap_or_default() {
+                    self.close_tab(&t);
+                }
+            }
             Confirm::Quit => self.quit_requested = true,
-            Confirm::KeepTab | Confirm::KeepOpen => {}
+            Confirm::KeepTab | Confirm::KeepTabs | Confirm::KeepOpen => {}
         }
+    }
+
+    /// Opacity of the windows' sumi (1: solid): the chosen glass, or solid
+    /// where the blur behind a window can't be had.
+    pub fn tint(&self) -> f32 {
+        if crate::view::blur_available() { self.glass.tint() } else { 1.0 }
+    }
+
+    /// Where a tab sits, for its menu: (its index, the tabs in its window).
+    pub fn tab_place(&self, tid: &str) -> Option<(usize, usize)> {
+        self.find_tab(tid).map(|(wi, ti)| (ti, self.windows[wi].tabs.len()))
+    }
+
+    /// A tab's menu (right-click): `close` it, or close the tabs to its
+    /// `right`, to its `left`, or all the `others`. The tab itself closes
+    /// at once, like its ×. Other tabs do too when they are idle shells;
+    /// when something runs in any of them, a bar under the tabs asks first.
+    pub fn tab_menu_action(&mut self, op: &str, tid: &str) {
+        self.close_cancel();
+        let Some((wi, ti)) = self.find_tab(tid) else { return };
+        let wid = self.windows[wi].id.clone();
+        let ids: Vec<String> = self.windows[wi]
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| match op {
+                "close" => *i == ti,
+                "right" => *i > ti,
+                "left" => *i < ti,
+                "others" => *i != ti,
+                _ => false,
+            })
+            .map(|(_, t)| t.id.clone())
+            .collect();
+        let busy = |id: &String| self.find_tab(id).and_then(|(wi, ti)| self.windows[wi].tabs[ti].session()).and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.busy());
+        if op != "close" && ids.iter().any(busy) {
+            self.close_guard.ask_tabs(&wid, ids);
+            self.windows.iter_mut().for_each(|w| w.dirty = true);
+            return;
+        }
+        for id in ids {
+            self.close_tab(&id);
+        }
+    }
+
+    /// The bar that asks about the tabs a menu would close, in window
+    /// `wid`: ("close 3 tabs?", "claude and cargo are running").
+    pub fn tabs_question(&self, wid: &str) -> Option<(String, String)> {
+        let b = self.close_guard.bulk.as_ref().filter(|b| b.window == wid)?;
+        let jobs: Vec<String> = b
+            .tabs
+            .iter()
+            .filter_map(|id| self.find_tab(id))
+            .filter_map(|(wi, ti)| self.windows[wi].tabs[ti].session())
+            .filter_map(|sid| self.sessions.get(sid))
+            .filter(|s| s.busy())
+            .map(|s| s.job_label())
+            .collect();
+        Some((crate::close_guard::tabs_question(b.tabs.len()), crate::close_guard::running_summary(&jobs)))
+    }
+
+    /// How see-through the windows are (settings: `window`): every window
+    /// changes at once, and the choice is saved.
+    pub fn set_glass(&mut self, glass: crate::settings::Glass) {
+        self.glass = glass;
+        for w in &mut self.windows {
+            w.handle.set_glass(glass);
+            w.dirty = true;
+        }
+        self.save_setting("window", glass.as_str());
     }
 
     /// A press in window `wid` at (x, y) pixels: a question's button acts;
@@ -1451,39 +1544,31 @@ impl App {
     }
 
     /// Left ⌥ + right ⌥, per the setting: the agentic helper (with a side
-    /// panel focused: back to the terminal; with no helper: Black Magic),
-    /// Black Magic, or nothing.
+    /// panel focused: back to the terminal; with no helper: the command
+    /// palette), the command palette, or nothing.
     fn opt_chord_fire(&mut self, wid: &str) {
         use crate::settings::OptChord;
-        let Some((magic_open, panel)) = self.win(wid).map(|w| (w.palette.is_some(), w.focus == Focus::Panel)) else { return };
+        let Some((palette_open, panel)) = self.win(wid).map(|w| (w.palette.is_some(), w.focus == Focus::Panel)) else { return };
         match self.opt_chord_to {
             OptChord::Nothing => {}
-            OptChord::Agent if !magic_open && (panel || self.pick_agent().is_some()) => self.open_agent(wid),
-            OptChord::Agent | OptChord::Magic => self.cmd_chord_fire(wid),
+            OptChord::Agent if !palette_open && (panel || self.pick_agent().is_some()) => self.open_agent(wid),
+            OptChord::Agent | OptChord::Commands => self.cmd_chord_fire(wid),
         }
     }
 
     fn cmd_chord_fire(&mut self, wid: &str) {
-        let sid = self.win(wid).and_then(|w| w.active_session()).map(String::from);
-        let password = sid.and_then(|sid| self.sessions.get(&sid)).is_some_and(|s| s.pwd.active);
-        let Some(w) = self.win(wid) else { return };
-        if w.palette.is_some() {
-            w.palette = None;
-            w.dirty = true;
-        } else if !password {
-            self.open_magic(wid);
-        }
+        self.toggle_commands(wid);
     }
 
-    /// `@command-to-black-magic on | off`: ⌘ + ⌘ and ⌥ + ⌘. Err: what to
-    /// type instead (shown under the Black Magic bar).
+    /// `command-chord on | off`: ⌘ + ⌘ and ⌥ + ⌘. Err: what to type
+    /// instead (shown in the palette).
     pub fn set_cmd_chord(&mut self, wid: &str, arg: &str) -> Result<(), String> {
         let Some(on) = crate::settings::on_off(arg) else {
             return Err(cmd_chord_usage(arg));
         };
         self.cmd_chord_on = on;
-        self.save_setting("command_to_black_magic", on);
-        let msg = if on { "⌘ + ⌘ and ⌥ + ⌘ now open black magic" } else { "⌘ + ⌘ and ⌥ + ⌘ now do nothing" };
+        self.save_setting("command_chord", on);
+        let msg = if on { "⌘ + ⌘ and ⌥ + ⌘ now open commands" } else { "⌘ + ⌘ and ⌥ + ⌘ now do nothing" };
         self.notice(wid, msg, false, None);
         Ok(())
     }
@@ -1532,7 +1617,7 @@ impl App {
     }
 
     /// The registered helper with the highest `priority`: the one that
-    /// gets Black Magic lines matching no command.
+    /// gets a palette line matching no command.
     pub fn top_agent(&self) -> Option<zenteru_term::api::Registration> {
         let regs = self.api.as_ref()?.registrations("agent");
         regs.into_iter().max_by_key(|r| r.params.get("priority").as_i64().unwrap_or(0))
@@ -1582,9 +1667,10 @@ impl App {
         self.call_handler(&reg, args);
     }
 
-    /// `@option-to-agent on | off | set-helper [NAME]`: `on`, left ⌥ +
-    /// right ⌥ opens the agentic helper; `off`, Black Magic (the settings
-    /// page also offers nothing). `set-helper` alone clears the default.
+    /// `option-to-agent on | off | set-helper [NAME]`: `on`, left ⌥ +
+    /// right ⌥ opens the agentic helper; `off`, the command palette (the
+    /// settings page also offers nothing). `set-helper` alone clears the
+    /// default.
     pub fn set_opt_chord(&mut self, wid: &str, arg: &str) -> Result<(), String> {
         use crate::settings::OptChord;
         let arg = arg.trim();
@@ -1612,14 +1698,14 @@ impl App {
             }
             _ => return Err(opt_chord_usage(arg)),
         };
-        self.opt_chord_to = if on { OptChord::Agent } else { OptChord::Magic };
+        self.opt_chord_to = if on { OptChord::Agent } else { OptChord::Commands };
         self.save_setting("option_chord", self.opt_chord_to.as_str());
-        let msg = if on { "left ⌥ + right ⌥ now opens the agentic helper (black magic when there is none)" } else { "left ⌥ + right ⌥ now opens black magic" };
+        let msg = if on { "left ⌥ + right ⌥ now opens the agentic helper (commands when there is none)" } else { "left ⌥ + right ⌥ now opens commands" };
         self.notice(wid, msg, false, None);
         Ok(())
     }
 
-    /// `@trim`: strip whitespace around the command line being typed. zsh
+    /// `trim`: strip whitespace around the command line being typed. zsh
     /// with zenteru's integration trims its real buffer (shell/zenteru.zsh);
     /// elsewhere (bash, ssh) editing keys work from what's on screen.
     pub fn trim_line(&mut self, sid: &str) {
@@ -1642,7 +1728,7 @@ impl App {
         }
     }
 
-    /// `@info` / `@version` / `@zenteru`: print the splash above the prompt.
+    /// `info` / `version` / `zenteru`: print the splash above the prompt.
     pub fn show_splash(&mut self, wid: &str) {
         let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
         let art = crate::splash::render(&self.splash_info(Some(&sid)));
@@ -1676,7 +1762,7 @@ impl App {
         }
     }
 
-    /// `@music [sub…]`, `@play`, `@volume 40`, …: run off the main thread
+    /// `music [sub…]`, `play`, `volume 40`, …: run off the main thread
     /// (AppleScript and permission prompts can take a moment).
     pub fn music(&mut self, wid: &str, name: &str, rest: &str) {
         let line = match name {
@@ -1704,17 +1790,12 @@ impl App {
         let Some(wi) = self.win_index(wid) else { return };
         self.windows[wi].dirty = true;
         if self.windows[wi].palette.is_some() {
-            self.magic_text(wid, text);
+            self.commands_text(wid, text);
             return;
         }
         if self.windows[wi].on_settings() && self.windows[wi].focus == Focus::Terminal {
             self.settings_text(wid, text);
             return;
-        }
-        if let Some(sid) = self.windows[wi].active_session().map(String::from) {
-            if self.windows[wi].focus == Focus::Terminal && self.magic_at(wid, &sid, text) {
-                return;
-            }
         }
         if self.windows[wi].focus == Focus::Panel {
             if let Some(p) = self.windows[wi].panel.clone().and_then(|id| self.panels.get_mut(&id)) {
@@ -1771,7 +1852,7 @@ impl App {
             s.typed_line = Some(s.s.term.lock().unwrap().cursor_abs().0);
         }
         // What's on the line, roughly: printable input counts up, ⌫ down,
-        // Enter / ⌃C / ⌃U reset (for the `@` trigger without integration).
+        // Enter / ⌃C / ⌃U reset.
         let mut len = s.line_len;
         let mut i = 0;
         while i < bytes.len() {
@@ -2031,7 +2112,7 @@ impl App {
     }
 
     /// Run a palette command; `line` is the text after the command name
-    /// when it came from Black Magic (`@name args…`).
+    /// when it was typed in the palette (`name args…`).
     pub fn invoke_command_with(&mut self, wid: &str, handler: &str, line: Option<&str>) {
         if let Some(b) = handler.strip_prefix("zenteru.") {
             self.builtin(wid, b);
@@ -2047,6 +2128,7 @@ impl App {
             let argv: Vec<Json> = line.split_whitespace().map(Json::from).collect();
             args.set("line", line);
             args.set("argv", Json::Arr(argv));
+            // The palette's name on the wire (docs/PROTOCOL.md).
             args.set("source", "black_magic");
         }
         let id = api.call(reg.conn, handler, args);
@@ -2117,7 +2199,7 @@ impl App {
                     self.mark_session_dirty(&sid);
                 }
             }
-            "command_to_black_magic" => self.notice(wid, &cmd_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
+            "command_chord" => self.notice(wid, &cmd_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
             "option_to_agent" => self.notice(wid, &opt_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
             "settings" => self.open_settings(wid),
             "trim" => {
@@ -2145,10 +2227,7 @@ impl App {
             "info" | "version" | "zenteru" => self.show_splash(wid),
             "music" | "music_focus" | "play" | "pause" | "mute" | "unmute" | "volume" => self.music(wid, name, ""),
             "palette" => {
-                if let Some(w) = self.win(wid) {
-                    w.palette = Some(Palette::default());
-                    w.dirty = true;
-                }
+                self.open_commands(wid);
             }
             "focus_panel" => {
                 if let Some(w) = self.win(wid) {
@@ -3524,9 +3603,11 @@ impl App {
                                 .unwrap_or_default(),
                         ),
                     )
-                    .with("magic_open", pal.is_some())
-                    .with("magic_text", pal.map(|p| p.text.clone()))
-                    .with("magic_message", pal.and_then(|p| p.message.clone())))
+                    .with("tabs_asking", self.close_guard.bulk.as_ref().map(|b| b.tabs.len()))
+                    .with("glass", self.glass.as_str())
+                    .with("commands_open", pal.is_some())
+                    .with("commands_text", pal.map(|p| p.text.clone()))
+                    .with("commands_message", pal.and_then(|p| p.message.clone())))
             }
             "ui.notify" => {
                 platform::notify(p.get("title").as_str().unwrap_or(""), p.get("body").as_str().unwrap_or(""));
@@ -3586,45 +3667,57 @@ impl App {
     }
 }
 
-/// (handler, title, Black Magic name)
-pub const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
-    ("zenteru.new_tab", "new tab", "new-tab"),
-    ("zenteru.new_window", "new window", "new-window"),
-    ("zenteru.close_tab", "close tab", "close-tab"),
-    ("zenteru.next_tab", "next tab", "next-tab"),
-    ("zenteru.prev_tab", "previous tab", "prev-tab"),
-    ("zenteru.clear", "clear scrollback", "clear"),
-    ("zenteru.trim", "trim spaces around the typed command", "trim"),
-    ("zenteru.settings", "settings", "settings"),
-    ("zenteru.command_to_black_magic", "⌘ + ⌘ and ⌥ + ⌘ open black magic: on | off", "command-to-black-magic"),
-    ("zenteru.option_to_agent", "left ⌥ + right ⌥ opens the agentic helper (on) or black magic (off): on | off | set-helper NAME", "option-to-agent"),
-    ("zenteru.bigger", "bigger text", "bigger"),
-    ("zenteru.smaller", "smaller text", "smaller"),
-    ("zenteru.reset_font", "reset text size", "reset-font"),
-    ("zenteru.focus_panel", "focus side panel", "panel"),
-    ("zenteru.sudo_auth", "set up touch id / yubikey for sudo…", "sudo-auth"),
-    ("zenteru.info", "zenteru: info (ゼ splash)", "info"),
-    ("zenteru.version", "zenteru: version", "version"),
-    ("zenteru.zenteru", "zenteru", "zenteru"),
-    ("zenteru.music", "music: focus what's playing (play, pause, mute, unmute, volume, next, prev)", "music"),
-    ("zenteru.music_focus", "music: focus the window that's playing audio", "music-focus"),
-    ("zenteru.play", "music: play", "play"),
-    ("zenteru.pause", "music: pause", "pause"),
-    ("zenteru.mute", "music: mute", "mute"),
-    ("zenteru.unmute", "music: unmute", "unmute"),
-    ("zenteru.volume", "music: volume up | down | min | max | 0–100 | 0.00–1.00", "volume"),
+/// (handler, title, name, shortcut). The name finds the command too, and
+/// is what arguments follow (`volume 40`); the shortcut is shown beside it.
+pub const BUILTIN_COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("zenteru.new_tab", "new tab", "new-tab", "⌘T"),
+    ("zenteru.new_window", "new window", "new-window", "⌘N"),
+    ("zenteru.close_tab", "close tab", "close-tab", "⌘W"),
+    ("zenteru.next_tab", "next tab", "next-tab", "⌘]"),
+    ("zenteru.prev_tab", "previous tab", "prev-tab", "⌘["),
+    ("zenteru.clear", "clear scrollback", "clear", "⌘K"),
+    ("zenteru.trim", "trim spaces around the typed command", "trim", ""),
+    ("zenteru.settings", "settings", "settings", "⌘,"),
+    ("zenteru.command_chord", "⌘ + ⌘ and ⌥ + ⌘ open commands: on | off", "command-chord", ""),
+    ("zenteru.option_to_agent", "left ⌥ + right ⌥ opens the agentic helper (on) or commands (off): on | off | set-helper NAME", "option-to-agent", ""),
+    ("zenteru.bigger", "bigger text", "bigger", "⌘+"),
+    ("zenteru.smaller", "smaller text", "smaller", "⌘-"),
+    ("zenteru.reset_font", "reset text size", "reset-font", "⌘0"),
+    ("zenteru.focus_panel", "focus side panel", "panel", "⌃`"),
+    ("zenteru.sudo_auth", "set up touch id / yubikey for sudo…", "sudo-auth", ""),
+    ("zenteru.info", "zenteru: info (ゼ splash)", "info", ""),
+    ("zenteru.version", "zenteru: version", "version", ""),
+    ("zenteru.zenteru", "zenteru", "zenteru", ""),
+    ("zenteru.music", "music: focus what's playing (play, pause, mute, unmute, volume, next, prev)", "music", ""),
+    ("zenteru.music_focus", "music: focus the window that's playing audio", "music-focus", ""),
+    ("zenteru.play", "music: play", "play", ""),
+    ("zenteru.pause", "music: pause", "pause", ""),
+    ("zenteru.mute", "music: mute", "mute", ""),
+    ("zenteru.unmute", "music: unmute", "unmute", ""),
+    ("zenteru.volume", "music: volume up | down | min | max | 0–100 | 0.00–1.00", "volume", ""),
 ];
 
-/// What `@command-to-black-magic` wants instead of `arg`.
-pub fn cmd_chord_usage(arg: &str) -> String {
-    let got = if arg.trim().is_empty() { "nothing".to_string() } else { format!("\"{}\"", arg.trim()) };
-    format!("@command-to-black-magic needs on or off, not {got}: type @command-to-black-magic on, or off")
+/// The items of a tab's menu, for the tab at `index` of `count`: (title,
+/// what `tab_menu_action` takes, whether there is anything to close).
+pub fn tab_menu_items(index: usize, count: usize) -> [(&'static str, &'static str, bool); 4] {
+    [
+        ("close", "close", true),
+        ("close all to the right", "right", index + 1 < count),
+        ("close all to the left", "left", index > 0),
+        ("close all others", "others", count > 1),
+    ]
 }
 
-/// What `@option-to-agent` wants instead of `arg`.
+/// What `command-chord` wants instead of `arg`.
+pub fn cmd_chord_usage(arg: &str) -> String {
+    let got = if arg.trim().is_empty() { "nothing".to_string() } else { format!("\"{}\"", arg.trim()) };
+    format!("command-chord needs on or off, not {got}: type command-chord on, or off")
+}
+
+/// What `option-to-agent` wants instead of `arg`.
 pub fn opt_chord_usage(arg: &str) -> String {
     let got = if arg.trim().is_empty() { "nothing".to_string() } else { format!("\"{}\"", arg.trim()) };
-    format!("@option-to-agent needs on or off (or set-helper NAME), not {got}")
+    format!("option-to-agent needs on or off (or set-helper NAME), not {got}")
 }
 
 fn inside(r: [f32; 4], x: f32, y: f32) -> bool {

@@ -310,6 +310,18 @@ impl Sess {
         !self.s.is_shell_foreground()
     }
 
+    /// These bytes are about to go to the pty. A line break in them, while
+    /// the shell itself waits at its prompt (the kernel says who has the
+    /// tty), is a command being entered: the terminal reports the next
+    /// command start as one to remember. Prompt marks alone can't be
+    /// trusted with that: they are output, and any program, file or remote
+    /// host can print them around a command line of its choosing.
+    pub fn sending(&self, bytes: &[u8]) {
+        if bytes.iter().any(|&b| b == b'\r' || b == b'\n') && self.s.is_shell_foreground() {
+            self.s.term.lock().unwrap().line_entered();
+        }
+    }
+
     /// The foreground program's short name: `cargo`, `claude`.
     pub fn job_label(&self) -> String {
         let job = self.s.job_name().unwrap_or_default();
@@ -1079,16 +1091,6 @@ impl App {
                         if self.notices.on_prompt(&s.tab_id, p) {
                             notices_changed.push(s.window_id.clone());
                         }
-                        if p == PromptPhase::Running {
-                            if let Some(c) = &cmd {
-                                if !c.is_empty() {
-                                    s.s.history.push(c.clone());
-                                    if s.s.history.len() > 200 {
-                                        s.s.history.remove(0);
-                                    }
-                                }
-                            }
-                        }
                         if let Some(api) = &self.api {
                             let state = phase_name(p);
                             api.emit(
@@ -1101,6 +1103,15 @@ impl App {
                                     .with("exit_status", status.map(|v| v as i64))
                                     .with("cwd", cwd.clone()),
                             );
+                        }
+                    }
+                    // History is what the user entered at this tab's shell
+                    // (see `Sess::sending`), not every command line that
+                    // some output wrapped in prompt marks.
+                    Event::Ran(c) => {
+                        s.s.history.push(c);
+                        if s.s.history.len() > 200 {
+                            s.s.history.remove(0);
                         }
                     }
                     Event::Completions(payload) => {
@@ -1883,6 +1894,7 @@ impl App {
         }
         s.line_len = len;
         s.line_typed = len > 0;
+        s.sending(bytes);
         s.s.term.lock().unwrap().scroll_to_bottom();
         if let Some(api) = &self.api {
             if !s.pwd.active && api.has_subscribers("keystroke") {
@@ -1936,7 +1948,10 @@ impl App {
             let (l, c) = t.edit_line();
             (l, c, t.prompt.cwd.clone())
         };
-        let history: Vec<Json> = s.s.history.iter().rev().take(50).rev().map(|h| Json::from(h.as_str())).collect();
+        // (A line with a control character in it is not offered: picked
+        // from the menu, its line break would run it half way.)
+        let plain: Vec<&String> = s.s.history.iter().filter(|h| !h.chars().any(char::is_control)).collect();
+        let history: Vec<Json> = plain[plain.len().saturating_sub(50)..].iter().map(|h| Json::from(h.as_str())).collect();
         let args = Json::obj()
             .with("session_id", sid)
             .with("shift", shift)
@@ -3164,6 +3179,7 @@ impl App {
                 if sess.pwd.active && !as_user {
                     return Some(Err(("unsupported", "session is in password mode".into())));
                 }
+                sess.sending(text.as_bytes());
                 if as_user {
                     sess.s.write(text.as_bytes());
                 } else {

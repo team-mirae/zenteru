@@ -324,7 +324,9 @@ CompletionRequest (rpc.invoke args) = {
   preedit,          # IME marked text not yet committed ("" if none)
   input_source_id,  # current TIS input source, e.g. me.sjun.inputmethod.JISKorean.2Set
   cwd|null, shell|null,
-  history: [str]    # up to 50 recent commands of this session, newest last
+  history: [str]    # up to 50 recent commands entered at this session's own shell, newest last
+                    # (not what a program, a file or a remote host wrapped in prompt marks;
+                    #  lines with control characters are left out)
 }
 
 CompletionResponse =

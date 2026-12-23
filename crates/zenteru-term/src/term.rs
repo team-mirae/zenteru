@@ -245,6 +245,9 @@ const MAX_COMMAND: usize = 16 * 1024;
 /// Events held for the app between two reads of the queue.
 const MAX_EVENTS: usize = 1024;
 
+/// Of which prompt-phase events: a shell goes through three per command.
+const MAX_PROMPT_EVENTS: usize = 16;
+
 /// Longest working directory (bytes) taken from OSC 7 or CurrentDir.
 const MAX_CWD: usize = 4096;
 
@@ -1140,6 +1143,14 @@ impl Terminal {
             Event::Clipboard(_) => self.events.retain(|x| !matches!(x, Event::Clipboard(_))),
             // The first answers whoever waits for it; a later one has nobody.
             Event::Completions(_) if self.events.iter().any(|x| matches!(x, Event::Completions(_))) => return,
+            // The app passes each phase change on to plugins together with
+            // the command line, so ten bytes of mark become kilobytes of
+            // event. A flood of marks keeps only its last few changes.
+            Event::Prompt(_) if self.events.iter().filter(|x| matches!(x, Event::Prompt(_))).count() >= MAX_PROMPT_EVENTS => {
+                if let Some(first) = self.events.iter().position(|x| matches!(x, Event::Prompt(_))) {
+                    self.events.remove(first);
+                }
+            }
             _ => {}
         }
         if self.events.len() < MAX_EVENTS {
@@ -2641,6 +2652,15 @@ mod tests {
         // A run of bells is one bell.
         t.feed(&[7u8; 10_000]);
         assert_eq!(t.take_events(), [Event::Bell]);
+        // Of a flood of prompt marks the last few phase changes are kept,
+        // ending with the phase the terminal is left in.
+        for _ in 0..5000 {
+            t.feed(b"\x1b]133;B\x07\x1b]133;C\x07");
+        }
+        t.feed(b"\x1b]133;D;3\x07");
+        let phases: Vec<PromptPhase> = t.take_events().into_iter().filter_map(|e| if let Event::Prompt(p) = e { Some(p) } else { None }).collect();
+        assert_eq!(phases.len(), MAX_PROMPT_EVENTS);
+        assert_eq!(phases.last(), Some(&PromptPhase::Finished));
         // A title is plain text, and a working directory has a path's length.
         t.feed(b"\x1b]2;a\tb\rc\x1b\\");
         assert_eq!(t.take_events(), [Event::Title("abc".into())]);

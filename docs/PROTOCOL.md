@@ -16,6 +16,10 @@ iTerm2's Python API so iTerm2 scripts port with minimal changes (see
   inside zenteru get `ZENTERU_API_SOCKET` and `ZENTERU_SESSION_ID` but NOT
   the cookie; a script run by hand from a zenteru shell can still connect
   by reading the cookie file `$TMPDIR/zenteru-$UID/cookie` (mode 0600).
+* zenteru never waits for a client to read. What it sends is queued and
+  written in order by a thread of the connection's own, so a client may
+  take its time over a message; one that stops reading altogether is
+  disconnected once 256 MiB is waiting for it.
 
 ## Message kinds
 
@@ -145,7 +149,7 @@ zenteru touches `$ZENTERU_SESSION_DIR/skip-env-once`; the hook consumes it.
 | `prompt` | `{session_id, state, command|null, exit_status|null, cwd|null}` |
 | `keystroke` | `{session_id, characters, modifiers: [..], key_code}` (never delivered while `password_mode` is on) |
 | `focus` | `{window_id?, tab_id?, session_id?, active: bool}` |
-| `layout` | `{}` (any window/tab change) |
+| `layout` | `{}` (any window/tab change, a session's title included; several changes at once may arrive as one event) |
 | `variable` | `{session_id, name, value}` |
 | `password_mode` | `{session_id, active: bool}` |
 

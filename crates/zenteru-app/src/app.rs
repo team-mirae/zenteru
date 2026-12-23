@@ -2500,12 +2500,11 @@ impl App {
         s.open_click = true;
         s.selection = None;
         s.sel_origin = None;
+        let name = |p: &std::path::Path| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
         match target {
-            Target::Url(url) => self.open_externally(wid, url.clone(), url),
-            Target::File(p) => {
-                let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-                self.open_externally(wid, p.to_string_lossy().into_owned(), name);
-            }
+            Target::Url(url) => self.open_externally(wid, url.clone(), url, false),
+            Target::File(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), false),
+            Target::Reveal(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), true),
             Target::Dir(p) => {
                 self.new_tab(wid, None, Some(&p.to_string_lossy()), None);
             }
@@ -2515,13 +2514,19 @@ impl App {
     }
 
     /// `open` a URL or file in its default app, off the main thread; a
-    /// notice says how it went.
-    fn open_externally(&mut self, wid: &str, what: String, label: String) {
+    /// notice says how it went. `reveal`: show the file in Finder instead
+    /// (one that would launch something else if opened).
+    fn open_externally(&mut self, wid: &str, what: String, label: String, reveal: bool) {
         let tx = self.jobs_tx.clone();
         let tab = self.win(wid).and_then(|w| w.active_tab_id());
         let wid = wid.to_string();
         std::thread::spawn(move || {
-            let r = match std::process::Command::new("/usr/bin/open").arg(&what).output() {
+            let mut open = std::process::Command::new("/usr/bin/open");
+            if reveal {
+                open.arg("-R");
+            }
+            let r = match open.arg(&what).output() {
+                Ok(o) if o.status.success() && reveal => Ok(format!("showed {label} in finder: opening it here would launch what it names")),
                 Ok(o) if o.status.success() => Ok(format!("opened {label}")),
                 Ok(o) => Err(format!("couldn't open {label}: {} · check that an app can open it (finder → get info → open with)", String::from_utf8_lossy(&o.stderr).trim())),
                 Err(e) => Err(format!("couldn't open {label}: {e}")),

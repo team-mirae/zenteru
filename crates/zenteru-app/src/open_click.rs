@@ -1,6 +1,8 @@
 //! ⌘-click / ⌃-click on terminal text. A link opens in the default browser,
 //! a folder in a new tab, a script in a new tab after a countdown you can
-//! cancel, and any other file in its default app.
+//! cancel, and any other file in its default app. A file that would launch
+//! something else when opened (a .terminal, .inetloc, .webloc, .jar, an
+//! alias) is shown in Finder instead.
 //!
 //! What's under the pointer: an OSC 8 hyperlink if the cell has one, else
 //! the word there (soft-wrapped rows joined), with surrounding quotes and
@@ -20,6 +22,9 @@ pub enum Target {
     Dir(PathBuf),
     Script(PathBuf),
     File(PathBuf),
+    /// A file that launches something of its own choosing when opened
+    /// (`LAUNCHERS`): it is shown in Finder instead.
+    Reveal(PathBuf),
 }
 
 /// The target under absolute line `abs`, column `col`.
@@ -196,7 +201,25 @@ fn path_target(p: &Path) -> Option<Target> {
         let bundle = matches!(ext.as_deref(), Some("app" | "bundle" | "pages" | "numbers" | "key" | "rtfd" | "xcodeproj" | "xcworkspace" | "playground"));
         return Some(if bundle { Target::File(p) } else { Target::Dir(p) });
     }
+    if launches(&p, ext.as_deref()) {
+        return Some(Target::Reveal(p));
+    }
     Some(if is_script(&p, &meta, ext.as_deref()) { Target::Script(p) } else { Target::File(p) })
+}
+
+/// Files that, opened, start something of their own choosing rather than
+/// show themselves: Terminal settings (they hold a command line), internet
+/// and file locations (a URL of any scheme, any file), Java archives.
+const LAUNCHERS: &[&str] = &["terminal", "inetloc", "fileloc", "webloc", "url", "jar", "jnlp"];
+
+/// One of `LAUNCHERS`, or a Finder alias (which opens what it points at).
+fn launches(p: &Path, ext: Option<&str>) -> bool {
+    if ext.is_some_and(|e| LAUNCHERS.contains(&e)) {
+        return true;
+    }
+    let mut head = [0u8; 12];
+    let n = std::fs::File::open(p).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    n == 12 && &head[..4] == b"book" && &head[8..] == b"mark"
 }
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "fish", "csh", "tcsh"];
@@ -358,6 +381,21 @@ mod tests {
         for scheme in ["file", "FILE", "File"] {
             assert_eq!(classify(&format!("{scheme}://{}/run.command", d.display()), None), Some(Target::Script(d.join("run.command"))), "{scheme}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn files_that_launch_something_are_shown_not_opened() {
+        let d = scratch("launch");
+        for name in ["x.terminal", "y.inetloc", "z.webloc", "w.jar", "u.URL", "v.fileloc"] {
+            std::fs::write(d.join(name), "x").unwrap();
+            assert_eq!(classify(name, Some(&d)), Some(Target::Reveal(d.join(name))), "{name}");
+        }
+        // A Finder alias opens whatever it points at.
+        std::fs::write(d.join("notes"), b"book\0\0\0\0mark\0\0\0\0rest").unwrap();
+        assert_eq!(classify("notes", Some(&d)), Some(Target::Reveal(d.join("notes"))));
+        std::fs::write(d.join("plain.txt"), "book").unwrap();
+        assert_eq!(classify("plain.txt", Some(&d)), Some(Target::File(d.join("plain.txt"))));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

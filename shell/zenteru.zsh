@@ -21,6 +21,24 @@ typeset -ga _zt_applied
 
 _zt_osc() { builtin printf '\e]%s\a' "$1" >/dev/tty 2>/dev/null; }
 
+# The folder and the command line go out inside OSC sequences, and neither
+# is the shell's to choose: a folder can be called anything, a command line
+# can hold a pasted control character. A BEL or ESC sent as it is would end
+# the sequence there, and the terminal would read the rest of the name as
+# escape sequences of its own. So control characters never go out raw: as
+# %XX in the folder (with % and space), as \xXX in the command line (with
+# ; and \\ for a backslash).
+_zt_osc_cwd() {
+  emulate -L zsh -o extendedglob
+  local MATCH MBEGIN MEND
+  _zt_osc "7;file://${HOST//[^[:alnum:].-]/}${PWD//(#m)[$'\x01'-$'\x20'$'\x7f'%]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
+}
+_zt_osc_command() {
+  emulate -L zsh -o extendedglob
+  local MATCH MBEGIN MEND cmd=${1//\\/\\\\}
+  _zt_osc "633;E;${cmd//(#m)[$'\x01'-$'\x1f'$'\x7f;']/\\x${(l:2::0:)$(( [##16] #MATCH ))}}"
+}
+
 _zenteru_env_apply() {
   local d="${ZENTERU_SESSION_DIR-}" n
   _zt_applied=()
@@ -58,15 +76,12 @@ _zenteru_precmd() {
     _zt_running=""
   fi
   _zenteru_env_restore
-  _zt_osc "7;file://${HOST}${PWD// /%20}"
+  _zt_osc_cwd
   _zt_osc "133;A"
 }
 
 _zenteru_preexec() {
-  local cmd="${1//\\/\\\\}"
-  cmd="${cmd//;/\\x3b}"
-  cmd="${cmd//$'\n'/\\x0a}"
-  _zt_osc "633;E;${cmd}"
+  _zt_osc_command "$1"
   _zt_osc "133;C"
   _zt_running=1
   _zenteru_env_apply

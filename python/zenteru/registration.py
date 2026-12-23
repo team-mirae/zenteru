@@ -207,6 +207,13 @@ def RPC(func: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
 # palette commands
 
 
+def _source(args: dict) -> str:
+    """Where a call came from. zenteru 0.1.38 and before call the command
+    palette ``black_magic``."""
+    source = str(args.get("source") or "")
+    return "commands" if source == "black_magic" else source
+
+
 @dataclass
 class CommandInvocation:
     """What a palette command handler receives."""
@@ -228,8 +235,8 @@ class CommandInvocation:
 
     @property
     def from_palette(self) -> bool:
-        """Run from the command palette (``black_magic`` on the wire)."""
-        return self.args.get("source") == "black_magic"
+        """Run from the command palette (``source: "commands"``)."""
+        return _source(self.args) == "commands"
 
     @property
     def from_black_magic(self) -> bool:
@@ -303,10 +310,9 @@ class Command(_Registration):
 class AgentRequest:
     """Context for an agentic helper call: the line plus where it was typed.
 
-    ``source`` is ``"black_magic"`` (the command palette's name on the
-    wire) for a line typed there that matched no command, or
-    ``"open"`` when the user asked for the helper itself (left ⌥ + right ⌥),
-    with an empty ``text``.
+    ``source`` is ``"commands"`` for a line typed in the command palette
+    that matched no command, or ``"open"`` when the user asked for the
+    helper itself (left ⌥ + right ⌥), with an empty ``text``.
     """
 
     connection: "Connection"
@@ -314,7 +320,7 @@ class AgentRequest:
     session_id: Optional[str]
     window_id: Optional[str]
     tab_id: Optional[str]
-    source: str = "black_magic"
+    source: str = "commands"
 
 
 #: An agentic helper is a Consumer<String>: a coroutine taking the line.
@@ -360,7 +366,7 @@ class AgentHelper(_Registration):
             args.get("session_id"),
             args.get("window_id"),
             args.get("tab_id"),
-            str(args.get("source") or "black_magic"),
+            _source(args) or "commands",
         )
         if req.source == "open":
             if self.on_open is not None:

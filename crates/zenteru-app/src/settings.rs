@@ -73,8 +73,8 @@ pub fn font_size_text(v: f64) -> String {
     if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }
 }
 
-/// How see-through the window is (settings: `window`): sumi at `tint`
-/// over a blur of whatever is behind the window.
+/// How see-through the window is (settings: `window`): sumi over a blur of
+/// whatever is behind the window, as much of it as that takes (glass.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Glass {
     /// Opaque sumi, nothing shows through.
@@ -105,7 +105,8 @@ impl Glass {
         }
     }
 
-    /// Opacity of the sumi tint (1: opaque).
+    /// Opacity of the sumi (1: opaque) over a middling backdrop, and over
+    /// any where it isn't known how bright it is behind the window.
     pub fn tint(self) -> f32 {
         match self {
             Glass::Solid => 1.0,
@@ -113,6 +114,22 @@ impl Glass {
             Glass::Glass => 0.66,
             Glass::Clear => 0.52,
         }
+    }
+
+    /// The same over a backdrop this bright (0 black, 1 white): what lets
+    /// as much light through as `tint` does over a middling one. Over
+    /// something dark hardly any light comes through whatever the sumi,
+    /// so there it stops thinning at some point and stays a tint.
+    pub fn tint_over(self, brightness: f32) -> f32 {
+        const MIDDLING: f32 = 0.5;
+        let least = match self {
+            Glass::Solid => 1.0,
+            Glass::Frosted => 0.76,
+            Glass::Glass => 0.56,
+            Glass::Clear => 0.42,
+        };
+        let light = (1.0 - self.tint()) * MIDDLING;
+        (1.0 - light / brightness.max(light)).max(least)
     }
 
     /// Radius of the blur behind the window (0: none).

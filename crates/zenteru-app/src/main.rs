@@ -9,6 +9,7 @@ mod clock;
 mod close_guard;
 mod commands;
 mod font;
+mod glass;
 mod blocks;
 mod settings;
 mod settings_page;
@@ -16,6 +17,7 @@ mod splash;
 mod music;
 mod notices;
 mod open_click;
+mod password;
 #[cfg(test)]
 mod perf;
 mod platform;

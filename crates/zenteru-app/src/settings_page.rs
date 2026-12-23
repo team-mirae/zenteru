@@ -102,6 +102,9 @@ pub enum SudoAuth {
     Both,
 }
 
+/// The tooltip of what starts `zenteru sudo-auth`.
+pub const SUDO_AUTH_TIP: &str = "runs zenteru sudo-auth in a new tab; it shows the change and asks first";
+
 /// Everything the page shows, read from the app.
 #[derive(Clone, Debug)]
 pub struct Snap {
@@ -201,9 +204,9 @@ pub fn sections(s: &Snap) -> Vec<Section> {
         Choice::Glass,
         vec![
             opt("solid", "solid", "opaque sumi: nothing shows through"),
-            opt("frosted", "frosted", "mostly sumi, with a hint of what is behind the window"),
-            opt("glass", "glass", "see-through sumi over a blur of what is behind the window, the default"),
-            opt("clear", "clear", "the most see-through: what is behind the window shows plainly, blurred"),
+            opt("frosted", "frosted", "mostly sumi, with a hint of what is behind the window; thicker over something bright"),
+            opt("glass", "glass", "see-through sumi over a blur of what is behind the window, thicker over something bright; the default"),
+            opt("clear", "clear", "the most see-through: what is behind the window shows plainly, blurred; thicker over something bright"),
         ],
         if s.glass_ok { s.glass.as_str() } else { "solid" },
     );
@@ -322,7 +325,7 @@ pub fn sections(s: &Snap) -> Vec<Section> {
             label: "touch id for sudo".into(),
             kind: RowKind::Status {
                 text: sudo_text.into(),
-                buttons: vec![(SetAction::Button(Btn::TouchId), sudo_btn.into(), "runs zenteru sudo-auth in a new tab; it shows the change and asks first".into())],
+                buttons: vec![(SetAction::Button(Btn::TouchId), sudo_btn.into(), SUDO_AUTH_TIP.into())],
             },
             note: None,
         },
@@ -590,7 +593,7 @@ pub fn draw(r: &mut Renderer, f: &mut Frame, l: &Layout, snap: &Snap, ui: &mut S
 
 // ---- behaviour --------------------------------------------------------
 
-fn sudo_auth_state() -> SudoAuth {
+pub fn sudo_auth_state() -> SudoAuth {
     let text = std::fs::read_to_string("/etc/pam.d/sudo_local").unwrap_or_default();
     let on = |m: &str| text.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(m));
     match (on("pam_tid"), on("pam_u2f")) {
@@ -779,14 +782,15 @@ impl App {
             }
             Btn::ShowPlugins => open(&crate::platform::support_dir().join("plugins")),
             Btn::OpenLogs => open(&crate::platform::log_dir()),
-            Btn::TouchId => {
-                let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "zenteru".into());
-                let line = format!("{} sudo-auth\r", zenteru_term::input::shell_quote(&exe));
-                if let Some((_, sid)) = self.new_tab(wid, None, None, None) {
-                    // The pty holds it until the shell reads its first line.
-                    self.send_user(&sid, line.as_bytes());
-                }
-            }
+            Btn::TouchId => self.set_up_touch_id(wid),
+        }
+    }
+
+    /// `zenteru sudo-auth` in a new tab.
+    pub fn set_up_touch_id(&mut self, wid: &str) {
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "zenteru".into());
+        if let Some((_, sid)) = self.new_tab(wid, None, None, None) {
+            self.enter_first(&sid, format!("{} sudo-auth", zenteru_term::input::shell_quote(&exe)));
         }
     }
 

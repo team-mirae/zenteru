@@ -175,11 +175,11 @@ Kinds:
   its handler instead. Handlers may not start with `zenteru.`
   (`rpc.register` answers `bad_request`). `keybinding` like `"cmd+shift+e"` optionally binds it. Invoked
   with `args: {session_id, window_id, tab_id}` plus, from the palette,
-  `{line, argv, source: "black_magic"}` (the text after the name;
-  `black_magic` is the palette's name on the wire). Return value ignored.
+  `{line, argv, source: "commands"}` (the text after the name; up to
+  0.1.38 `source` is `"black_magic"`). Return value ignored.
 * `agent` — an **agentic helper** (Consumer<String>): palette lines that
   match no command go to the registered helper with the highest `priority`,
-  as `args: {text, session_id, window_id, tab_id, source: "black_magic"}`.
+  as `args: {text, session_id, window_id, tab_id, source: "commands"}`.
   Left ⌥ + right ⌥ calls one helper (the default from settings → helper
   or `option-to-agent set-helper NAME`, else the most recently used, else
   the one with the highest `priority`) with `text: ""` and
@@ -294,7 +294,7 @@ screen). `debug.state {perf_reset: true}` starts the `*_max_ns` over.
 * **Password fields** (tty echo off + canonical mode: sudo, ssh, `read -s`,
   getpass; or echo off in raw mode with a prompt asking for a secret, as
   gh, npm and inquirer-style TUIs do — until the cursor leaves that line)
-  are drawn as a zencode-gradient frame with one ● per key typed.
+  are drawn as a row of slots, one filled per character typed.
   Keystroke events are not delivered and `session.send_text` from plugins
   is refused while it is active.
 * What you type there is remembered only as salted 64-bit fingerprints, in
@@ -302,7 +302,8 @@ screen). `debug.state {perf_reset: true}` starts the `*_max_ns` over.
   shows a red banner and holds back Enter (Enter again sends it anyway,
   Esc clears the line).
 * A prompt that asks for a secret ("password:", "비밀번호:", "パスワード：")
-  while the tty still echoes gets a gold warning: what you type will show.
+  while the tty still echoes is underlined in gold, with the warning that
+  what you type shows.
 
 ### ui / misc
 | method | params | result |

@@ -15,8 +15,10 @@ use zenteru_term::session::{Session, SessionConfig};
 use zenteru_term::term::{Event, MouseMode, PromptPhase};
 use zenteru_text::secret::{SecretMemory, prompt_asks_for_secret};
 
+use crate::glass::Shade;
 use crate::platform;
 use crate::render::Renderer;
+use crate::settings::Glass;
 use crate::view::WinHandle;
 
 pub const TAB_BAR_PT: f64 = 38.0;
@@ -49,6 +51,9 @@ const TICK_MIN: Duration = Duration::from_micros(8333);
 
 /// How often output that nobody can see is looked at.
 const UNSEEN_POLL: Duration = Duration::from_millis(33);
+/// How long a new shell may take to its first prompt before the line its tab
+/// was opened for is sent anyway.
+const FIRST_PROMPT_MAX: Duration = Duration::from_secs(2);
 
 /// What the main loop (view.rs) is to do about `App::tick`.
 pub enum Due {
@@ -157,26 +162,25 @@ pub struct Hits {
     pub ime: [f32; 4],
     /// The settings page (settings_page.rs).
     pub page: crate::settings_page::PageHits,
-    /// Buttons of the close / quit questions (close_guard.rs).
+    /// Buttons of the question that is up (close_guard.rs).
     pub confirm: Vec<(Confirm, [f32; 4])>,
     /// Notice buttons: (notice id, its action? else ×, rect).
     pub notices: Vec<(u64, bool, [f32; 4])>,
     /// The password banner's buttons: (send anyway?, rect).
     pub secret: Vec<(bool, [f32; 4])>,
+    /// The offer beside sudo's password field to set Touch ID up for it.
+    pub touch_id: [f32; 4],
     /// Tooltips: (rect in pixels, text). Shown natively (view.rs).
     pub tips: Vec<([f32; 4], String)>,
 }
 
-/// A button of an in-place question.
+/// A button of the question that is up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
-    CloseTab(String),
-    KeepTab,
-    /// The tabs a tab's menu was asked to close.
-    CloseTabs,
-    KeepTabs,
-    Quit,
-    KeepOpen,
+    /// Go ahead with this one.
+    Go(crate::close_guard::Question),
+    /// Leave things as they are: the rest of the question's bar too.
+    Keep,
 }
 
 /// Where a scratchpad pad was drawn: its box, laid-out lines, the first
@@ -229,6 +233,8 @@ pub struct Win {
     pub panel_resize: Option<(f32, f64)>,
     /// The pointer is over the panel's edge (resize cursor shown).
     pub edge_hover: bool,
+    /// How opaque its sumi is, by what is behind it.
+    pub shade: Shade,
 }
 
 impl Win {
@@ -291,26 +297,6 @@ pub struct CompletionMenu {
     pub selected: usize,
 }
 
-/// Password-field state for a session.
-#[derive(Default)]
-pub struct PasswordUi {
-    pub active: bool,
-    pub count: usize,
-    /// Typed secret, kept only until Enter to fingerprint it, then wiped.
-    buf: String,
-}
-
-impl PasswordUi {
-    fn wipe(&mut self) {
-        // Overwrite before dropping.
-        let n = self.buf.len();
-        unsafe { self.buf.as_bytes_mut().iter_mut().for_each(|b| *b = 0) };
-        self.buf.clear();
-        let _ = n;
-        self.count = 0;
-    }
-}
-
 pub struct Sess {
     pub s: Session,
     /// When the oldest output `poll_sessions` hasn't looked at yet
@@ -322,9 +308,10 @@ pub struct Sess {
     pub window_id: String,
     pub tab_id: String,
     pub title: String,
-    pub pwd: PasswordUi,
-    /// The prompt asks for a secret but the tty echoes: warn.
-    pub echo_warning: bool,
+    pub pwd: crate::password::Field,
+    /// The prompt asks for a secret but the tty echoes: warn. Where the
+    /// cursor was (line, column) before anything was typed.
+    pub echoed: Option<(u64, usize)>,
     /// A raw-mode secret prompt (gh, inquirer, npm…): echo off without
     /// canonical mode, detected from the prompt text; sticky until Enter.
     pub raw_pw: bool,
@@ -354,8 +341,9 @@ pub struct Sess {
     pub sel_origin: Option<(Pos, Pos, u8)>,
     /// A ⌘/⌃-click opened something: its drag and release are spent too.
     pub open_click: bool,
-    /// A clicked script waiting to run in this (new) tab.
-    pub countdown: Option<crate::open_click::Countdown>,
+    /// The line a new tab was opened for, until its shell takes it or, at
+    /// the latest, this time (`enter_first`).
+    pub first_line: Option<(String, Instant)>,
     /// Paces the notifications its output asks for (OSC 9 / 777).
     pub notify_gate: platform::NotifyGate,
 }
@@ -495,7 +483,7 @@ pub struct App {
     pub opt_chord: crate::chord::Chord,
     /// What left ⌥ + right ⌥ opens (settings).
     pub opt_chord_to: crate::settings::OptChord,
-    /// ⌘W / ⌘Q questions (src/close_guard.rs).
+    /// Asks before closing, quitting or running a script (close_guard.rs).
     pub close_guard: crate::close_guard::Guard,
     /// What right ⌘W does (settings).
     pub right_w: crate::close_guard::RightW,
@@ -512,7 +500,7 @@ pub struct App {
     /// The helper last opened or handed a line from the palette.
     pub recent_agent: Option<String>,
     /// How see-through the windows are (settings: `window`).
-    pub glass: crate::settings::Glass,
+    pub glass: Glass,
     /// A tab was right-clicked: the view pops its menu up once the app is
     /// no longer borrowed (the menu runs its own event loop).
     pub tab_menu: Option<String>,
@@ -520,7 +508,7 @@ pub struct App {
     splash_pending: bool,
     /// Side-panel width in points (dragging its edge changes it; saved).
     pub panel_width_pt: f64,
-    /// Results of background jobs (music, open): they become notices.
+    /// Results of background jobs (music, open): said, or a notice.
     jobs_tx: std::sync::mpsc::Sender<JobDone>,
     jobs_rx: std::sync::mpsc::Receiver<JobDone>,
     last_screen_emit: Instant,
@@ -536,6 +524,15 @@ pub struct App {
     stirred: bool,
     /// Since when things are settling, and the `SETTLE` tick that is next.
     settle: (Instant, usize),
+    /// The keyboard is in a password field (`sync_input_source`).
+    latin: Option<LatinOnly>,
+}
+
+/// Only Latin letters can be typed in the window: the input source that was
+/// selected before, if AppKit had to select another, and that one's id.
+struct LatinOnly {
+    wid: String,
+    before: Option<(platform::InputSource, String)>,
 }
 
 /// A background job finished: where it was started, what came of it, and
@@ -545,8 +542,6 @@ pub struct JobDone {
     pub tab: Option<String>,
     pub result: Result<String, String>,
     pub retry: Option<crate::notices::NoticeAction>,
-    /// On success, the notice fades out on its own (see `notices::FADE`).
-    pub fade: bool,
 }
 
 fn rand_u64() -> u64 {
@@ -632,7 +627,7 @@ impl App {
             default_agent: saved.get("default_agent").as_str().map(String::from),
             recent_agent: saved.get("recent_agent").as_str().map(String::from),
             cmd_chord_on: crate::settings::cmd_chord(&saved),
-            glass: crate::settings::Glass::from_settings(&saved),
+            glass: Glass::from_settings(&saved),
             tab_menu: None,
             jobs_tx: jobs.0,
             jobs_rx: jobs.1,
@@ -645,6 +640,7 @@ impl App {
             minute_at: Instant::now(),
             stirred: true,
             settle: (Instant::now(), 0),
+            latin: None,
         }
     }
 
@@ -687,6 +683,7 @@ impl App {
     pub fn new_window(&mut self, command: Option<&str>, cwd: Option<&str>, frame_origin: Option<(f64, f64)>) -> (String, String, String) {
         let wid = self.id('w');
         let handle = crate::view::create_window(&wid, frame_origin, self.renderer.device(), self.windows.len(), self.glass);
+        let shade = self.new_shade();
         let win = Win {
             id: wid.clone(),
             handle,
@@ -707,6 +704,7 @@ impl App {
             panel_drag: false,
             panel_resize: None,
             edge_hover: false,
+            shade,
         };
         self.windows.push(win);
         self.relayout(&wid);
@@ -768,8 +766,8 @@ impl App {
                 window_id: wid.to_string(),
                 tab_id: tid.clone(),
                 title: String::new(),
-                pwd: PasswordUi::default(),
-                echo_warning: false,
+                pwd: Default::default(),
+                echoed: None,
                 raw_pw: false,
                 raw_pw_line: 0,
                 typed_line: None,
@@ -788,7 +786,7 @@ impl App {
                 last_phase: PromptPhase::Unknown,
                 sel_origin: None,
                 open_click: false,
-                countdown: None,
+                first_line: None,
                 notify_gate: platform::NotifyGate::new(Instant::now()),
             },
         );
@@ -828,8 +826,7 @@ impl App {
                 }
             };
             if let (Some(sid), Some(line)) = (sid, line) {
-                // The pty holds it until the shell reads its first line.
-                self.send_user(&sid, format!("{line}\r").as_bytes());
+                self.enter_first(&sid, line);
             }
         }
         if let Some(w) = wid.as_deref().and_then(|w| self.win(w)) {
@@ -858,6 +855,7 @@ impl App {
         if w.tabs.is_empty() {
             let w = self.windows.remove(wi);
             self.notices.forget_window(&w.id);
+            self.close_guard.forget_window(&w.id);
             w.handle.close();
         } else {
             if w.active >= ti && w.active > 0 {
@@ -866,6 +864,17 @@ impl App {
             w.dirty = true;
         }
         self.emit("layout", None, Json::obj());
+    }
+
+    /// The window's red button: closes it at once while only idle shells are
+    /// in it, else a bar under its tabs asks.
+    pub fn close_window_or_ask(&mut self, wid: &str) {
+        let Some(wi) = self.win_index(wid) else { return };
+        if self.windows[wi].tabs.iter().any(|t| self.tab_busy(&t.id)) {
+            self.ask(crate::close_guard::Question::Window(wid.to_string()));
+        } else {
+            self.close_window(wid);
+        }
     }
 
     pub fn close_window(&mut self, wid: &str) {
@@ -910,6 +919,7 @@ impl App {
                 }
                 let wid = self.id('w');
                 let handle = crate::view::create_window(&wid, origin, self.renderer.device(), self.windows.len(), self.glass);
+                let shade = self.new_shade();
                 self.windows.push(Win {
                     id: wid.clone(),
                     handle,
@@ -928,8 +938,9 @@ impl App {
                     drawn: Instant::now(),
                     spare: false,
                     panel_drag: false,
-                            panel_resize: None,
+                    panel_resize: None,
                     edge_hover: false,
+                    shade,
                 });
                 wid
             }
@@ -939,6 +950,7 @@ impl App {
         let sid = tab.session().map(String::from).unwrap_or_default();
         if self.windows[wi].tabs.is_empty() {
             let w = self.windows.remove(wi);
+            self.close_guard.forget_window(&w.id);
             w.handle.close();
         } else {
             let w = &mut self.windows[wi];
@@ -1049,10 +1061,10 @@ impl App {
     //   settings, panels, API handlers;
     // - a dirty session (`Session::dirty`): the reader thread wakes the
     //   loop when it sets it, the main thread sets it for its own changes
-    //   (scrolling, the selection, a countdown's line);
+    //   (scrolling, the selection);
     // - a request or a finished job (`service`, woken by their threads);
     // - time: `next_deadline` names the next of the clock's minute, a
-    //   fading notice, a call's timeout, a countdown's second, a bell
+    //   step of the glass on its way to another tint, a confirmation, a call's timeout, a new tab's first line, a bell
     //   wearing off, held-back screen_update events and the `SETTLE` ticks;
     // - a frame that asks for another (the bell's flash) leaves its window
     //   dirty.
@@ -1067,18 +1079,18 @@ impl App {
     }
 
     /// What doesn't wait for a tick: API requests are answered as they
-    /// arrive, and a finished background job becomes its notice.
+    /// arrive, and a finished background job says how it went.
     pub fn service(&mut self) {
         self.poll_api();
-        // Background job results → notices next to where they started.
         while let Ok(j) = self.jobs_rx.try_recv() {
             match j.result {
-                Ok(m) if j.fade => self.notices.push_fading(&j.window, j.tab.as_deref(), &m),
-                Ok(m) => self.notices.push(&j.window, j.tab.as_deref(), &m, false, None),
-                Err(e) => self.notices.push(&j.window, j.tab.as_deref(), &e, true, j.retry),
-            };
-            if let Some(w) = self.win(&j.window) {
-                w.dirty = true;
+                Ok(m) => self.say(&j.window, &m),
+                Err(e) => {
+                    self.notices.push(&j.window, j.tab.as_deref(), &e, j.retry);
+                    if let Some(w) = self.win(&j.window) {
+                        w.dirty = true;
+                    }
+                }
             }
         }
     }
@@ -1145,9 +1157,8 @@ impl App {
             by(t);
         }
         for s in self.sessions.values() {
-            // A clicked script's countdown shows the seconds left.
-            if let Some(c) = &s.countdown {
-                by(c.started + Duration::from_secs(c.started.elapsed().as_secs() + 1));
+            if let Some(l) = &s.first_line {
+                by(l.1);
             }
             if let Some(b) = s.bell {
                 by(b + BELL_SHOWN);
@@ -1156,6 +1167,8 @@ impl App {
         if !self.screen_emit_due.is_empty() {
             by(self.last_screen_emit + Duration::from_millis(34));
         }
+        // The glass shifting, or looking at what is behind it once more.
+        self.windows.iter().filter_map(|w| w.shade.next().filter(|_| w.handle.is_visible())).for_each(&mut by);
         if let Some(d) = SETTLE.get(self.settle.1) {
             by(self.settle.0 + *d);
         }
@@ -1166,7 +1179,7 @@ impl App {
         self.service();
         self.poll_sessions();
         self.expire_waits();
-        self.run_countdowns();
+        self.run_first_lines(now);
         // The status bar clock: redraw when the minute turns.
         let (_, minute) = crate::clock::now();
         if minute != self.last_minute || now >= self.minute_at {
@@ -1177,6 +1190,16 @@ impl App {
             // A moment into the next minute, so that it has surely begun.
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
             self.minute_at = now + Duration::from_secs_f64(60.0 - secs % 60.0 + 0.02);
+        }
+        self.sync_input_source();
+        for w in &mut self.windows {
+            if w.shade.next().is_some_and(|t| t <= now) && w.handle.is_visible() {
+                let step = w.shade.step(now);
+                w.dirty |= step.draw;
+                if step.look {
+                    w.handle.look_behind();
+                }
+            }
         }
         let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
         for id in ids {
@@ -1220,7 +1243,10 @@ impl App {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let pw = s.s.password_mode() || s.raw_pw;
         if pw != s.pwd.active {
-            if !pw {
+            if pw {
+                use crate::settings_page::{SudoAuth, sudo_auth_state};
+                s.pwd.offer_touch_id = s.s.job_name().as_deref() == Some("sudo") && sudo_auth_state() == SudoAuth::None;
+            } else {
                 s.pwd.wipe();
             }
             s.pwd.active = pw;
@@ -1231,6 +1257,51 @@ impl App {
             if let Some(win) = self.windows.iter_mut().find(|x| x.id == w) {
                 win.dirty = true;
             }
+        }
+    }
+
+    /// The keys pressed in the window go to a password field.
+    fn password_shown(&self, wi: usize) -> bool {
+        let w = &self.windows[wi];
+        w.palette.is_none() && w.focus == Focus::Terminal && w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.pwd.active)
+    }
+
+    /// A password field takes Latin letters only, as macOS's own do: with
+    /// 한글 or かな still on from the line before, nobody could see why the
+    /// password is wrong. Afterwards the input source is what it was.
+    fn sync_input_source(&mut self) {
+        let key = self.windows.iter().position(|w| w.handle.is_key());
+        let on = key.filter(|wi| self.password_shown(*wi));
+        if on.map(|wi| &self.windows[wi].id) == self.latin.as_ref().map(|l| &l.wid) {
+            return;
+        }
+        // Another app has the keyboard: nothing changes under its hands.
+        if key.is_none() && !self.windows.is_empty() {
+            return;
+        }
+        self.end_latin_only();
+        let Some(wi) = on else { return };
+        let w = &self.windows[wi];
+        // What was being composed belongs to no password.
+        w.handle.discard_marked_text();
+        let before = platform::InputSource::current();
+        w.handle.set_latin_only(true);
+        let now = platform::input_source_id();
+        let wid = w.id.clone();
+        if let Some(s) = w.active_session().map(String::from).and_then(|sid| self.sessions.get_mut(&sid)) {
+            s.preedit.clear();
+        }
+        self.latin = Some(LatinOnly { wid, before: before.filter(|b| b.id() != now).map(|b| (b, now)) });
+    }
+
+    fn end_latin_only(&mut self) {
+        let Some(l) = self.latin.take() else { return };
+        if let Some(w) = self.win(&l.wid) {
+            w.handle.set_latin_only(false);
+        }
+        // Back to what it was, unless another was chosen since.
+        if let Some((before, _)) = l.before.filter(|b| platform::input_source_id() == b.1) {
+            before.select();
         }
     }
 
@@ -1275,11 +1346,12 @@ impl App {
                 // Warnings depend on what's on screen. The command line is
                 // read only to look for a remembered password in it.
                 let look = !pw && !self.secrets.is_empty();
-                let (line_before_cursor, edit, alt, cur_line, editing) = {
+                let (line_before_cursor, edit, alt, cursor, editing) = {
                     let t = s.s.term.lock().unwrap();
                     let (line, edit) = screen_texts(&t, look);
-                    (line, edit, t.alt_screen(), t.cursor_abs().0, t.prompt.phase == PromptPhase::Editing)
+                    (line, edit, t.alt_screen(), t.cursor_abs(), t.prompt.phase == PromptPhase::Editing)
                 };
+                let cur_line = cursor.0;
                 let echo = s.s.echo_on();
                 if echo || alt || (s.raw_pw && (cur_line != s.raw_pw_line || (editing && s.last_phase != PromptPhase::Editing))) {
                     s.raw_pw = false;
@@ -1296,7 +1368,13 @@ impl App {
                     s.raw_pw = true;
                     s.s.dirty.store(true, Ordering::Release);
                 }
-                s.echo_warning = !pw && prompt_asks_for_secret(&line_before_cursor) && echo;
+                s.echoed = if pw || !echo {
+                    None
+                } else if s.typed_line != Some(cur_line) {
+                    prompt_asks_for_secret(&line_before_cursor).then_some(cursor)
+                } else {
+                    s.echoed.filter(|from| from.0 == cur_line && from.1 <= cursor.1)
+                };
                 let matched = look && self.secrets.matches(&edit);
                 if !matched {
                     s.confirm_enter = false;
@@ -1399,7 +1477,7 @@ impl App {
         // tab. In any other tab it changes the picture only through what
         // the tab bar says about it: its title (the job running in it,
         // when the program set none), and a question bar's list of jobs.
-        let asking = self.close_guard.asking();
+        let asking = self.close_guard.asking().is_some();
         for w in &mut self.windows {
             let showing = |tid: &str| w.tabs.get(w.active).is_some_and(|t| t.id == tid);
             let retitled = |tid: &str| w.tabs.iter().find(|t| t.id == tid).is_some_and(|t| !w.hits.titles.iter().any(|(id, title)| id == tid && *title == crate::ui::tab_title(t, &self.sessions)));
@@ -1445,8 +1523,7 @@ impl App {
         self.chord_input();
         let Some(wi) = self.win_index(wid) else { return true };
         self.windows[wi].dirty = true;
-        // Any key answers a close / quit question with keep (and is spent
-        // on it).
+        // Any key answers a question with keep (and is spent on it).
         if self.close_cancel() {
             return true;
         }
@@ -1473,12 +1550,7 @@ impl App {
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return true };
         self.sync_password_mode(&sid);
-
-        // Any key cancels a clicked script's countdown (and is spent on it).
-        if let Some(c) = self.sessions.get_mut(&sid).and_then(|s| s.countdown.take()) {
-            self.with_term(&sid, |t| crate::open_click::rewrite_notice(t, c.row, crate::open_click::CANCELLED));
-            return true;
-        }
+        self.sync_input_source();
 
         // Completion menu navigation.
         if self.sessions.get(&sid).is_some_and(|s| s.menu.is_some()) && !has_marked {
@@ -1573,25 +1645,6 @@ impl App {
         let special = !matches!(key, Key::Text(_));
         if special || mods.ctrl {
             let bytes = input::encode_key(&key, mods, &modes);
-            if let Some(s) = self.sessions.get_mut(&sid) {
-                if s.pwd.active {
-                    match key {
-                        Key::Backspace => {
-                            s.pwd.buf.pop();
-                            s.pwd.count = s.pwd.count.saturating_sub(1);
-                        }
-                        Key::Enter => {
-                            let secret = std::mem::take(&mut s.pwd.buf);
-                            self.secrets.remember(&secret);
-                            let s = self.sessions.get_mut(&sid).unwrap();
-                            s.pwd.wipe();
-                            s.raw_pw = false;
-                        }
-                        Key::Text(ref t) if mods.ctrl && (t == "u" || t == "c") => s.pwd.wipe(),
-                        _ => {}
-                    }
-                }
-            }
             self.send_user(&sid, &bytes);
             return true;
         }
@@ -1643,7 +1696,7 @@ impl App {
 
     /// Plain ⌘W / ⌘Q pressed in window `wid` (raw modifierFlags).
     pub fn close_key(&mut self, wid: &str, kind: crate::close_guard::Kind, flags: u64, repeat: bool) {
-        use crate::close_guard::{Action, Kind, Side};
+        use crate::close_guard::{Action, Side};
         self.chord_input();
         let tab = self.win(wid).and_then(|w| w.active_tab_id());
         let busy = self.win_index(wid).and_then(|i| self.windows[i].active_session()).and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.busy());
@@ -1653,39 +1706,78 @@ impl App {
             eprintln!("zenteru: close_key {kind:?} flags={flags:#x} side={:?} repeat={repeat} -> {action:?} (tabs {tabs})", Side::of(flags));
         }
         self.windows.iter_mut().for_each(|w| w.dirty = true);
-        if action == Action::Now {
-            match kind {
-                Kind::Tab => {
-                    if let Some(t) = tab {
-                        self.close_tab(&t);
-                    }
-                }
-                Kind::Quit => self.quit_requested = true,
-            }
+        match action {
+            Action::Close(t) => self.close_tab(&t),
+            Action::Quit => self.quit_requested = true,
+            Action::Ask | Action::Ignore => {}
         }
     }
 
-    /// A button of a close / quit question.
-    pub fn confirm(&mut self, c: Confirm) {
-        let bulk = self.close_guard.bulk.take();
-        self.close_guard.keep();
+    /// Put a question up.
+    fn ask(&mut self, q: crate::close_guard::Question) {
+        self.close_guard.ask(q);
         self.windows.iter_mut().for_each(|w| w.dirty = true);
-        match c {
-            Confirm::CloseTab(t) => self.close_tab(&t),
-            Confirm::CloseTabs => {
-                for t in bulk.map(|b| b.tabs).unwrap_or_default() {
-                    self.close_tab(&t);
-                }
-            }
-            Confirm::Quit => self.quit_requested = true,
-            Confirm::KeepTab | Confirm::KeepTabs | Confirm::KeepOpen => {}
+    }
+
+    /// A button of the question that is up.
+    fn confirm(&mut self, c: Confirm) {
+        use crate::close_guard::Question;
+        let asked = self.close_guard.take();
+        self.windows.iter_mut().for_each(|w| w.dirty = true);
+        let Confirm::Go(drawn) = c else { return };
+        match asked.filter(|q| drawn.same(q)) {
+            Some(Question::Tab(t)) => self.close_tab(&t),
+            Some(Question::Tabs { tabs, .. }) => tabs.iter().for_each(|t| self.close_tab(t)),
+            Some(Question::Window(w)) => self.close_window(&w),
+            Some(Question::Quit) => self.quit_requested = true,
+            Some(Question::Script { window, plan, .. }) => self.run_script(&window, plan),
+            None => {}
         }
     }
 
-    /// Opacity of the windows' sumi (1: solid): the chosen glass, or solid
-    /// where the blur behind a window can't be had.
-    pub fn tint(&self) -> f32 {
-        if crate::view::blur_available() { self.glass.tint() } else { 1.0 }
+    /// Something other than an idle shell runs in the tab.
+    fn tab_busy(&self, tid: &str) -> bool {
+        self.find_tab(tid).and_then(|(wi, ti)| self.windows[wi].tabs[ti].session()).and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.busy())
+    }
+
+    /// Close a tab by its ×, a middle click or its menu: at once while only
+    /// an idle shell is in it, else the tab asks.
+    pub fn close_tab_or_ask(&mut self, tid: &str) {
+        if self.tab_busy(tid) {
+            self.ask(crate::close_guard::Question::Tab(tid.to_string()));
+        } else {
+            self.close_tab(tid);
+        }
+    }
+
+    /// The chosen glass, or solid where the blur behind a window can't be
+    /// had.
+    fn glass_here(&self) -> Glass {
+        if crate::view::blur_available() { self.glass } else { Glass::Solid }
+    }
+
+    /// A new window's sumi: it starts as the window in front has it.
+    fn new_shade(&self) -> Shade {
+        let shade = Shade::new(self.glass_here(), Instant::now());
+        match self.windows.iter().find(|w| w.handle.is_key()).or(self.windows.last()) {
+            Some(w) => shade.starting_from(&w.shade),
+            None => shade,
+        }
+    }
+
+    /// The window server's word on how bright it is behind a piece of a
+    /// window (glass.rs).
+    pub fn backdrop_told(&mut self, wid: &str, piece: usize, brightness: f32) {
+        if let Some(w) = self.win(wid) {
+            w.shade.told(piece, brightness, Instant::now());
+        }
+    }
+
+    /// A window moved, or came back into view.
+    pub fn backdrop_stirred(&mut self, wid: &str) {
+        if let Some(w) = self.win(wid) {
+            w.shade.stir(Instant::now());
+        }
     }
 
     /// Where a tab sits, for its menu: (its index, the tabs in its window).
@@ -1694,9 +1786,9 @@ impl App {
     }
 
     /// A tab's menu (right-click): `close` it, or close the tabs to its
-    /// `right`, to its `left`, or all the `others`. The tab itself closes
-    /// at once, like its ×. Other tabs do too when they are idle shells;
-    /// when something runs in any of them, a bar under the tabs asks first.
+    /// `right`, to its `left`, or all the `others`. Idle shells close at
+    /// once; when something runs in any of the tabs, it is asked first (in
+    /// the tab for `close`, in a bar under the tabs for several).
     pub fn tab_menu_action(&mut self, op: &str, tid: &str) {
         self.close_cancel();
         let Some((wi, ti)) = self.find_tab(tid) else { return };
@@ -1706,7 +1798,6 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(i, _)| match op {
-                "close" => *i == ti,
                 "right" => *i > ti,
                 "left" => *i < ti,
                 "others" => *i != ti,
@@ -1714,66 +1805,118 @@ impl App {
             })
             .map(|(_, t)| t.id.clone())
             .collect();
-        let busy = |id: &String| self.find_tab(id).and_then(|(wi, ti)| self.windows[wi].tabs[ti].session()).and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.busy());
-        if op != "close" && ids.iter().any(busy) {
-            self.close_guard.ask_tabs(&wid, ids);
-            self.windows.iter_mut().for_each(|w| w.dirty = true);
-            return;
+        if op == "close" {
+            return self.close_tab_or_ask(tid);
+        }
+        if ids.iter().any(|id| self.tab_busy(id)) {
+            return self.ask(crate::close_guard::Question::Tabs { window: wid, tabs: ids });
         }
         for id in ids {
             self.close_tab(&id);
         }
     }
 
-    /// The bar that asks about the tabs a menu would close, in window
-    /// `wid`: ("close 3 tabs?", "claude and cargo are running").
-    pub fn tabs_question(&self, wid: &str) -> Option<(String, String)> {
-        let b = self.close_guard.bulk.as_ref().filter(|b| b.window == wid)?;
-        let jobs: Vec<String> = b
-            .tabs
-            .iter()
-            .filter_map(|id| self.find_tab(id))
-            .filter_map(|(wi, ti)| self.windows[wi].tabs[ti].session())
-            .filter_map(|sid| self.sessions.get(sid))
-            .filter(|s| s.busy())
-            .map(|s| s.job_label())
-            .collect();
-        Some((crate::close_guard::tabs_question(b.tabs.len()), crate::close_guard::running_summary(&jobs)))
+    /// What the bar under the tabs of window `wid` asks, and the words for
+    /// it. (A question about one tab is asked in that tab.)
+    pub fn question(&self, wid: &str) -> Option<(crate::close_guard::Question, crate::close_guard::Words)> {
+        use crate::close_guard::{Question, Words, plain, quit_detail, running_summary, tabs_question};
+        let q = self.close_guard.asking()?;
+        let words = match q {
+            Question::Tab(_) => return None,
+            Question::Quit => {
+                let (tabs, jobs) = self.running_jobs(None);
+                Words {
+                    question: "quit zenteru?".into(),
+                    detail: quit_detail(tabs, &jobs),
+                    go: "quit",
+                    go_tip: "quit zenteru and everything running in it · ⌘Q".into(),
+                    keep: "keep open",
+                    keep_tip: "keep zenteru open · esc or any other key",
+                }
+            }
+            Question::Window(window) if window == wid => {
+                let (tabs, jobs) = self.running_jobs(Some(wid));
+                Words {
+                    question: "close this window?".into(),
+                    detail: quit_detail(tabs, &jobs),
+                    go: "close",
+                    go_tip: "close the window and everything running in it".into(),
+                    keep: "keep",
+                    keep_tip: "keep the window · esc or any other key",
+                }
+            }
+            Question::Tabs { window, tabs } if window == wid => {
+                let jobs: Vec<String> = tabs
+                    .iter()
+                    .filter_map(|id| self.find_tab(id))
+                    .filter_map(|(wi, ti)| self.windows[wi].tabs[ti].session())
+                    .filter_map(|sid| self.sessions.get(sid))
+                    .filter(|s| s.busy())
+                    .map(|s| s.job_label())
+                    .collect();
+                Words {
+                    question: tabs_question(tabs.len()),
+                    detail: running_summary(&jobs),
+                    go: "close",
+                    go_tip: "close these tabs and what runs in them".into(),
+                    keep: "keep",
+                    keep_tip: "keep the tabs · esc or any other key",
+                }
+            }
+            Question::Script { window, name, plan } if window == wid => {
+                let line = plain(plan.line.as_deref().unwrap_or_default());
+                Words {
+                    question: format!("run {}?", plain(name)),
+                    go: "run",
+                    go_tip: format!("run it in a new tab: {line}"),
+                    detail: line,
+                    keep: "don't run",
+                    keep_tip: "don't run it · esc or any other key",
+                }
+            }
+            _ => return None,
+        };
+        Some((q.clone(), words))
     }
 
     /// How see-through the windows are (settings: `window`): every window
     /// changes at once, and the choice is saved.
-    pub fn set_glass(&mut self, glass: crate::settings::Glass) {
+    pub fn set_glass(&mut self, glass: Glass) {
         self.glass = glass;
+        let here = self.glass_here();
         for w in &mut self.windows {
             w.handle.set_glass(glass);
+            w.shade.set(here, Instant::now());
             w.dirty = true;
         }
         self.save_setting("window", glass.as_str());
     }
 
-    /// A press in window `wid` at (x, y) pixels: a question's button acts;
-    /// anywhere else answers keep (and the click goes on as usual). True
-    /// when a button took it.
-    pub fn confirm_click(&mut self, wid: &str, x: f32, y: f32) -> bool {
-        let hit = self.win(wid).and_then(|w| w.hits.confirm.iter().find(|(_, r)| inside(*r, x, y)).map(|(c, _)| c.clone()));
-        match hit {
-            Some(c) => {
-                self.confirm(c);
-                true
-            }
-            None => {
-                self.close_cancel();
-                false
-            }
+    /// A press in window `wid` at (x, y) pixels while something is asked: a
+    /// button of the question takes a left click, the rest of the question
+    /// and anywhere else keep things as they are. True when the press was
+    /// on the question, and goes no further.
+    pub fn confirm_click(&mut self, wid: &str, x: f32, y: f32, left: bool, clicks: isize) -> bool {
+        if self.close_guard.asking().is_none() {
+            return false;
         }
+        // The second half of a double click on a tab's × isn't an answer
+        // to what the first half asked.
+        if clicks > 1 {
+            return true;
+        }
+        let hit = self.win(wid).and_then(|w| w.hits.confirm.iter().find(|(_, r)| inside(*r, x, y)).map(|(c, _)| c.clone()));
+        let on_it = hit.is_some();
+        self.confirm(hit.filter(|_| left).unwrap_or(Confirm::Keep));
+        on_it
     }
 
-    /// Jobs running in busy tabs (for the quit bar), in window and tab order.
-    pub fn running_jobs(&self) -> (usize, Vec<String>) {
+    /// How many tabs a window has, or all of them together, and the jobs
+    /// running in them, in window and tab order.
+    pub fn running_jobs(&self, window: Option<&str>) -> (usize, Vec<String>) {
         let mut tabs = 0;
         let mut jobs = Vec::new();
-        for w in &self.windows {
+        for w in self.windows.iter().filter(|w| window.is_none_or(|id| w.id == id)) {
             for t in &w.tabs {
                 tabs += 1;
                 if let Some(s) = t.session().and_then(|sid| self.sessions.get(sid)).filter(|s| s.busy()) {
@@ -1799,10 +1942,10 @@ impl App {
         self.mark_session_dirty(sid);
     }
 
-    /// Any other key or click: keep, if a close / quit question is up. True
+    /// Any other key: keep things as they are, if a question is up. True
     /// when one was (the key is then spent on it).
     pub fn close_cancel(&mut self) -> bool {
-        let cancelled = self.close_guard.keep();
+        let cancelled = self.close_guard.take().is_some();
         if cancelled {
             self.windows.iter_mut().for_each(|w| w.dirty = true);
         }
@@ -1820,6 +1963,10 @@ impl App {
     pub fn modifier_flags(&mut self, wid: &str, flags: u64) {
         let cmd = self.cmd_chord.flags(flags) | self.alt_chord.flags(flags);
         let opt = self.opt_chord.flags(flags);
+        // Caps lock: a password field says so.
+        if let Some(wi) = self.win_index(wid) {
+            self.windows[wi].dirty |= self.password_shown(wi);
+        }
         if cmd && self.cmd_chord_on {
             self.cmd_chord_fire(wid);
         }
@@ -1853,17 +2000,24 @@ impl App {
         };
         self.cmd_chord_on = on;
         self.save_setting("command_chord", on);
-        let msg = if on { "⌘ + ⌘ and ⌥ + ⌘ now open commands" } else { "⌘ + ⌘ and ⌥ + ⌘ now do nothing" };
-        self.notice(wid, msg, false, None);
+        self.say(wid, if on { "⌘ + ⌘ and ⌥ + ⌘ now open commands" } else { "⌘ + ⌘ and ⌥ + ⌘ now do nothing" });
         Ok(())
     }
 
-    /// A notice in window `wid`, on its active tab.
-    pub fn notice(&mut self, wid: &str, text: &str, error: bool, action: Option<crate::notices::NoticeAction>) {
+    /// What went wrong: a notice in window `wid`, on its active tab.
+    pub fn notice(&mut self, wid: &str, text: &str, action: Option<crate::notices::NoticeAction>) {
         let tab = self.win(wid).and_then(|w| w.active_tab_id());
-        self.notices.push(wid, tab.as_deref(), text, error, action);
+        self.notices.push(wid, tab.as_deref(), text, action);
         if let Some(w) = self.win(wid) {
             w.dirty = true;
+        }
+    }
+
+    /// What went as asked: a word in the status bar of window `wid`.
+    pub fn say(&mut self, wid: &str, text: &str) {
+        if let Some(w) = self.win(wid) {
+            w.dirty = true;
+            self.notices.say(wid, text, Instant::now());
         }
     }
 
@@ -1980,15 +2134,14 @@ impl App {
                         None => format!("default agentic helper: {name} (not running now)"),
                     }
                 };
-                self.notice(wid, &msg, false, None);
+                self.say(wid, &msg);
                 return Ok(());
             }
             _ => return Err(opt_chord_usage(arg)),
         };
         self.opt_chord_to = if on { OptChord::Agent } else { OptChord::Commands };
         self.save_setting("option_chord", self.opt_chord_to.as_str());
-        let msg = if on { "left ⌥ + right ⌥ now opens the agentic helper (commands when there is none)" } else { "left ⌥ + right ⌥ now opens commands" };
-        self.notice(wid, msg, false, None);
+        self.say(wid, if on { "left ⌥ + right ⌥ now opens the agentic helper" } else { "left ⌥ + right ⌥ now opens commands" });
         Ok(())
     }
 
@@ -2065,7 +2218,7 @@ impl App {
         std::thread::spawn(move || {
             let result = crate::music::run(&line);
             let retry = result.as_ref().err().filter(|e| !crate::music::is_usage(e)).map(|_| crate::notices::NoticeAction::RetryMusic(line.trim().to_string()));
-            let _ = tx.send(JobDone { window: wid, tab, result, retry, fade: false });
+            let _ = tx.send(JobDone { window: wid, tab, result, retry });
             crate::view::wake_service();
         });
     }
@@ -2102,10 +2255,6 @@ impl App {
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.preedit.clear();
             s.menu = None;
-            if s.pwd.active {
-                s.pwd.buf.push_str(text);
-                s.pwd.count += zenteru_text::text::grapheme_count(text);
-            }
         }
         self.send_user(&sid, text.as_bytes());
     }
@@ -2134,6 +2283,8 @@ impl App {
     /// behind a pending completion.
     pub fn send_user(&mut self, sid: &str, bytes: &[u8]) {
         self.stirred = true;
+        // The line the tab was opened for comes before anything typed there.
+        self.enter_first_line(sid);
         self.sync_password_mode(sid);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.comp_pending.is_some() {
@@ -2141,8 +2292,19 @@ impl App {
             return;
         }
         s.selection = None;
+        let cursor = s.s.term.lock().unwrap().cursor_abs();
         if bytes.iter().any(|&b| b >= 0x20 && b != 0x7f) {
-            s.typed_line = Some(s.s.term.lock().unwrap().cursor_abs().0);
+            s.typed_line = Some(cursor.0);
+        }
+        if s.pwd.active {
+            if let Some(mut secret) = s.pwd.sent(bytes, cursor) {
+                self.secrets.remember(&secret);
+                crate::password::overwrite(&mut secret);
+                s.raw_pw = false;
+            }
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == s.window_id) {
+                w.dirty = true;
+            }
         }
         // What's on the line, roughly: printable input counts up, ⌫ down,
         // Enter / ⌃C / ⌃U reset.
@@ -2433,8 +2595,7 @@ impl App {
             let argv: Vec<Json> = line.split_whitespace().map(Json::from).collect();
             args.set("line", line);
             args.set("argv", Json::Arr(argv));
-            // The palette's name on the wire (docs/PROTOCOL.md).
-            args.set("source", "black_magic");
+            args.set("source", "commands");
         }
         let id = api.call(reg.conn, handler, args);
         self.calls.insert(id, CallWait { kind: PendingCall::Command, deadline: Instant::now() + Duration::from_secs(5) });
@@ -2504,8 +2665,8 @@ impl App {
                     self.mark_session_dirty(&sid);
                 }
             }
-            "command_chord" => self.notice(wid, &cmd_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
-            "option_to_agent" => self.notice(wid, &opt_chord_usage(""), true, Some(crate::notices::NoticeAction::OpenSettings)),
+            "command_chord" => self.notice(wid, &cmd_chord_usage(""), Some(crate::notices::NoticeAction::OpenSettings)),
+            "option_to_agent" => self.notice(wid, &opt_chord_usage(""), Some(crate::notices::NoticeAction::OpenSettings)),
             "settings" => self.open_settings(wid),
             "trim" => {
                 if let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) {
@@ -2731,6 +2892,10 @@ impl App {
                 self.notice_click(wid, id, act);
                 return;
             }
+            if inside(hits.touch_id, x, y) {
+                self.set_up_touch_id(wid);
+                return;
+            }
             if let Some((send, _)) = hits.secret.iter().find(|(_, r)| inside(*r, x, y)).cloned() {
                 if let Some(sid) = self.windows[wi].active_session().map(String::from) {
                     self.secret_choice(&sid, send);
@@ -2838,10 +3003,10 @@ impl App {
             Target::Url(url) => self.open_externally(wid, url.clone(), url, false),
             Target::File(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), false),
             Target::Reveal(p) => self.open_externally(wid, p.to_string_lossy().into_owned(), name(&p), true),
-            Target::Unnamed(p) => self.notice(wid, &format!("not opened: this link leads to {}, which its text doesn't name", p.display()), true, None),
+            Target::Unnamed(p) => self.notice(wid, &format!("not opened: this link leads to {}, which its text doesn't name", p.display()), None),
             Target::Mislabeled { says, leads } => {
                 let text = format!("this link's text says {says}, but it leads to {leads}");
-                self.notice(wid, &text, true, Some(crate::notices::NoticeAction::Open(leads)));
+                self.notice(wid, &text, Some(crate::notices::NoticeAction::Open(leads)));
             }
             Target::Dir(p) => {
                 self.new_tab(wid, None, Some(&p.to_string_lossy()), None);
@@ -2851,8 +3016,8 @@ impl App {
         true
     }
 
-    /// `open` a URL or file in its default app, off the main thread; a
-    /// notice says how it went. `reveal`: show the file in Finder instead
+    /// `open` a URL or file in its default app, off the main thread, and
+    /// say how it went. `reveal`: show the file in Finder instead
     /// (one that would launch something else if opened).
     fn open_externally(&mut self, wid: &str, what: String, label: String, reveal: bool) {
         let tx = self.jobs_tx.clone();
@@ -2864,53 +3029,54 @@ impl App {
                 open.arg("-R");
             }
             let r = match open.arg(&what).output() {
-                Ok(o) if o.status.success() && reveal => Ok(format!("showed {label} in finder: opening it here would launch what it names")),
+                Ok(o) if o.status.success() && reveal => Ok(format!("shown in finder, as opening it would launch something: {label}")),
                 Ok(o) if o.status.success() => Ok(format!("opened {label}")),
                 Ok(o) => Err(format!("couldn't open {label}: {} · check that an app can open it (finder → get info → open with)", String::from_utf8_lossy(&o.stderr).trim())),
                 Err(e) => Err(format!("couldn't open {label}: {e}")),
             };
-            let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None, fade: true });
+            let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None });
             crate::view::wake_service();
         });
     }
 
-    /// A clicked script: a new tab in its folder announces it, then runs it
-    /// after `COUNTDOWN` unless a key is pressed there first.
+    /// A clicked script: ask, showing what would be typed to run it.
     fn open_script(&mut self, wid: &str, path: &std::path::Path) {
-        use crate::open_click;
-        let Some(OpenPlan { cwd, line: Some(line) }) = open_plan(path) else {
-            self.notice(wid, &format!("couldn't open {}: it is neither a script, a file nor a folder", path.display()), true, None);
+        let Some(plan) = open_plan(path).filter(|p| p.line.is_some()) else {
+            self.notice(wid, &format!("couldn't open {}: it is neither a script, a file nor a folder", path.display()), None);
             return;
         };
-        let Some((_, sid)) = self.new_tab(wid, None, Some(&cwd.to_string_lossy()), None) else { return };
-        let mut row = 0;
-        self.with_term(&sid, |t| row = open_click::print_notice(t, &line));
-        if let Some(s) = self.sessions.get_mut(&sid) {
-            s.countdown = Some(open_click::Countdown { row, line, started: Instant::now(), shown: open_click::COUNTDOWN.as_secs() });
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        self.ask(crate::close_guard::Question::Script { window: wid.to_string(), name, plan });
+    }
+
+    /// A shell in the script's folder, in a new tab, that runs it.
+    fn run_script(&mut self, wid: &str, plan: OpenPlan) {
+        let Some((_, sid)) = self.new_tab(wid, None, Some(&plan.cwd.to_string_lossy()), None) else { return };
+        self.enter_first(&sid, plan.line.unwrap_or_default());
+    }
+
+    /// Enter `line` in a new session. zsh and bash mark their prompts: it
+    /// waits for the first one, or the tty would echo it above the prompt as
+    /// well. For another shell, or one that takes long to start, the tty
+    /// holds it.
+    pub fn enter_first(&mut self, sid: &str, line: String) {
+        if let Some(s) = self.sessions.get_mut(sid) {
+            let marks = matches!(s.s.shell.as_str(), "zsh" | "bash");
+            s.first_line = Some((line, Instant::now() + if marks { FIRST_PROMPT_MAX } else { Duration::ZERO }));
         }
     }
 
-    /// Tick the script countdowns: rewrite the seconds left, and type the
-    /// script's line once time is up (the pty holds it until the shell reads).
-    fn run_countdowns(&mut self) {
-        use crate::open_click::{self, COUNTDOWN};
-        let sids: Vec<String> = self.sessions.iter().filter(|(_, s)| s.countdown.is_some()).map(|(k, _)| k.clone()).collect();
-        for sid in sids {
-            let Some(s) = self.sessions.get_mut(&sid) else { continue };
-            let Some(c) = s.countdown.as_mut() else { continue };
-            let elapsed = c.started.elapsed();
-            if elapsed >= COUNTDOWN {
-                let c = s.countdown.take().unwrap();
-                self.with_term(&sid, |t| open_click::rewrite_notice(t, c.row, open_click::EXECUTING));
-                self.send_user(&sid, format!("{}\r", c.line).as_bytes());
-                continue;
-            }
-            let left = (COUNTDOWN - elapsed).as_secs_f64().ceil() as u64;
-            if left != c.shown {
-                c.shown = left;
-                let row = c.row;
-                self.with_term(&sid, |t| open_click::rewrite_notice(t, row, &open_click::countdown_text(left)));
-            }
+    /// Enter the first lines whose shells are ready.
+    fn run_first_lines(&mut self, now: Instant) {
+        let ready: Vec<String> = self.sessions.iter().filter(|(_, s)| s.first_line.as_ref().is_some_and(|l| l.1 <= now || s.s.at_prompt())).map(|(sid, _)| sid.clone()).collect();
+        for sid in ready {
+            self.enter_first_line(&sid);
+        }
+    }
+
+    fn enter_first_line(&mut self, sid: &str) {
+        if let Some((line, _)) = self.sessions.get_mut(sid).and_then(|s| s.first_line.take()) {
+            self.send_user(sid, format!("{line}\r").as_bytes());
         }
     }
 
@@ -3182,7 +3348,7 @@ impl App {
         let text = p.pad_text(pad, all).unwrap_or_default().replace("\r\n", "\n");
         if text.is_empty() {
             let msg = if all { format!("{what} is empty: type or paste into it first") } else { format!("nothing is selected in {what}: select some text in it first") };
-            self.notice(wid, &msg, true, None);
+            self.notice(wid, &msg, None);
             return;
         }
         let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
@@ -3191,8 +3357,6 @@ impl App {
         if s.pwd.active {
             // A password field: type it (one line) into the hidden field.
             let line = text.split('\n').next().unwrap_or("").to_string();
-            s.pwd.buf.push_str(&line);
-            s.pwd.count += zenteru_text::text::grapheme_count(&line);
             s.preedit.clear();
             s.menu = None;
             self.send_user(&sid, line.as_bytes());
@@ -3209,7 +3373,7 @@ impl App {
         }
         let n = zenteru_text::text::grapheme_count(&text);
         let msg = if secret { format!("appended a secret ({n} characters)") } else { format!("appended {n} characters") };
-        self.notice(wid, &msg, false, None);
+        self.say(wid, &msg);
     }
 
     /// A panel's event, for the connection that made the panel and no
@@ -3318,6 +3482,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.end_latin_only();
         for (_, c) in &mut self.plugins {
             let _ = c.kill();
             let _ = c.wait();
@@ -3953,12 +4118,22 @@ impl App {
                     .with(
                         "notices",
                         Json::Arr(
-                            w.map(|w| self.notices.shown(&w.id, w.tabs.get(w.active).map(|t| t.id.as_str())).map(|n| Json::from(format!("{}{}", if n.error { "ERROR " } else { "" }, n.text))).collect())
-                                .unwrap_or_default(),
+                            w.map(|w| self.notices.shown(&w.id, w.tabs.get(w.active).map(|t| t.id.as_str())).map(|n| Json::from(n.text.as_str())).collect()).unwrap_or_default(),
                         ),
                     )
-                    .with("close_asking", self.close_guard.tab.clone())
-                    .with("quit_asking", self.close_guard.quit)
+                    .with("said", self.notices.said(&wid))
+                    .with("close_asking", self.close_guard.tab())
+                    .with("quit_asking", self.close_guard.asking() == Some(&crate::close_guard::Question::Quit))
+                    .with("window_asking", matches!(self.close_guard.asking(), Some(crate::close_guard::Question::Window(_))))
+                    .with(
+                        "script_asking",
+                        match self.close_guard.asking() {
+                            Some(crate::close_guard::Question::Script { plan, .. }) => plan.line.clone(),
+                            _ => None,
+                        },
+                    )
+                    // The question's button that goes ahead: where to click.
+                    .with("asking_go", w.and_then(|w| w.hits.confirm.first()).map(|(_, r)| Json::Arr(r.iter().map(|v| Json::from(*v as f64)).collect())))
                     .with("settings_open", w.is_some_and(|w| w.on_settings()))
                     .with("panel_input", panel.map(|p| p.input.clone()))
                     .with("panel_selection", panel.and_then(|p| p.selected_text()))
@@ -4011,8 +4186,16 @@ impl App {
                             .with("glass_ns", crate::render::ON_GLASS[1].load(Ordering::Relaxed))
                             .with("glass_max_ns", crate::render::ON_GLASS[2].load(Ordering::Relaxed))
                     })
-                    .with("tabs_asking", self.close_guard.bulk.as_ref().map(|b| b.tabs.len()))
+                    .with(
+                        "tabs_asking",
+                        match self.close_guard.asking() {
+                            Some(crate::close_guard::Question::Tabs { tabs, .. }) => Some(tabs.len()),
+                            _ => None,
+                        },
+                    )
                     .with("glass", self.glass.as_str())
+                    .with("tint", w.map(|w| w.shade.tint() as f64))
+                    .with("behind", Json::Arr(w.map(|w| w.shade.behind().map(|b| b.map_or(Json::Null, |b| Json::from(b as f64))).collect()).unwrap_or_default()))
                     .with("commands_open", pal.is_some())
                     .with("commands_text", pal.map(|p| p.text.clone()))
                     .with("commands_message", pal.and_then(|p| p.message.clone())))
@@ -4319,7 +4502,7 @@ pub fn extend_selection(origin: (Pos, Pos), cur: (Pos, Pos), unit: u8) -> Option
 }
 
 /// What opening a path does: start a shell in `cwd` and type `line`.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenPlan {
     pub cwd: PathBuf,
     pub line: Option<String>,
@@ -4346,7 +4529,9 @@ pub fn open_plan(path: &std::path::Path) -> Option<OpenPlan> {
     // (a lone CR would run the line half way).
     let first: String = String::from_utf8_lossy(&head[..n]).lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
     let interp = match first.strip_prefix("#!").map(str::trim).filter(|i| !i.is_empty()) {
-        Some(i) => i.to_string(),
+        // Word by word, as the kernel takes it: nothing in it is for the
+        // shell it is typed into.
+        Some(i) => i.split_whitespace().map(input::shell_quote).collect::<Vec<_>>().join(" "),
         None => match path.extension().and_then(|e| e.to_str()) {
             Some(e @ ("zsh" | "bash" | "ksh" | "dash" | "fish" | "csh" | "tcsh")) => e.into(),
             _ => "sh".into(),
@@ -4388,6 +4573,8 @@ mod open_tests {
         assert_eq!(plan(&x).cwd, d);
         let s = w("a.sh", "#!/bin/bash -e\necho\n", 0o644);
         assert_eq!(plan(&s).line.unwrap(), format!("/bin/bash -e {ds}/a.sh"));
+        let s = w("e.sh", "#!/usr/bin/env -S sh; echo $(id) > /tmp/x\necho\n", 0o644);
+        assert_eq!(plan(&s).line.unwrap(), format!("/usr/bin/env -S 'sh;' echo '$(id)' '>' /tmp/x {ds}/e.sh"));
         let z = w("b.zsh", "echo\n", 0o644);
         assert_eq!(plan(&z).line.unwrap(), format!("zsh {ds}/b.zsh"));
         let c = w("c.command", "echo\n", 0o644);

@@ -28,6 +28,7 @@ use zenteru_term::input::{Key, Mods, MouseAction, MouseButton};
 use zenteru_term::json::Json;
 
 use crate::app::{App, Due, Focus, TabDrag};
+use crate::glass::Backdrop;
 use crate::render::{Frame, Renderer};
 
 thread_local! {
@@ -89,6 +90,8 @@ pub struct WinHandle {
     /// The invisible band around the window that catches presses just
     /// outside its edges (see `create_ring`).
     ring: Retained<NSWindow>,
+    /// Measures how bright it is behind the window, where macOS can.
+    backdrop: Option<Backdrop>,
     _delegate: Retained<WinDelegate>,
 }
 
@@ -102,6 +105,9 @@ impl WinHandle {
     pub fn set_drawable_size(&self, w: f32, h: f32, scale: f64) {
         self.layer.setContentsScale(scale);
         self.layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+        if let Some(b) = &self.backdrop {
+            b.layout();
+        }
     }
 
     pub fn show(&self) {
@@ -167,7 +173,17 @@ impl WinHandle {
         if let Some((connection, set_blur)) = fns {
             unsafe { set_blur(connection(), self.window.windowNumber() as u32, if clear { glass.blur() } else { 0 }) };
         }
+        if let Some(b) = &self.backdrop {
+            b.watch(clear);
+        }
         self.window.invalidateShadow();
+    }
+
+    /// Have what is behind the window measured again.
+    pub fn look_behind(&self) {
+        if let Some(b) = &self.backdrop {
+            b.look();
+        }
     }
 
     /// Register tooltips for these rects (pixels). Only when they changed:
@@ -193,6 +209,18 @@ impl WinHandle {
         *self.view.ivars().tips.borrow_mut() = rects;
     }
 
+    /// Only Latin letters can be typed (a password field), or whatever the
+    /// input source types again. AppKit switches to a Latin input source
+    /// meanwhile, if another is selected.
+    pub fn set_latin_only(&self, on: bool) {
+        unsafe extern "C" {
+            static NSAllRomanInputSourcesLocaleIdentifier: &'static NSString;
+        }
+        let Some(ctx) = self.view.inputContext() else { return };
+        let latin = on.then(|| NSArray::from_slice(&[unsafe { NSAllRomanInputSourcesLocaleIdentifier }]));
+        ctx.setAllowedInputSourceLocales(latin.as_deref());
+    }
+
     pub fn discard_marked_text(&self) {
         self.view.ivars().marked.borrow_mut().clear();
         if let Some(ctx) = self.view.inputContext() {
@@ -210,6 +238,11 @@ impl WinHandle {
             self.view.ivars().redelivering.set(false);
         }
     }
+}
+
+/// Is caps lock on?
+pub fn caps_lock() -> bool {
+    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock)
 }
 
 // ---------------------------------------------------------------------
@@ -288,9 +321,14 @@ pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObje
         }
     }
 
-    // Container: the Metal view fills it; traffic lights float above.
+    // Container: the Metal view fills it, over the layers that measure what
+    // is behind the window; traffic lights float above.
     let container = NSView::initWithFrame(NSView::alloc(mtm), rect);
     container.setWantsLayer(true);
+    let backdrop = Backdrop::new(mtm, id, container.bounds());
+    if let Some(b) = &backdrop {
+        container.addSubview(&b.view);
+    }
     let view = TermView::new(mtm, id);
     view.setFrame(container.bounds());
     view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
@@ -332,7 +370,7 @@ pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObje
     if std::env::var_os("ZENTERU_DEBUG").is_some() {
         eprintln!("zenteru: window {id} number {}", window.windowNumber());
     }
-    let handle = WinHandle { window, view, layer, ring, _delegate: delegate };
+    let handle = WinHandle { window, view, layer, ring, backdrop, _delegate: delegate };
     handle.set_glass(glass);
     handle
 }
@@ -714,6 +752,8 @@ pub struct ViewIvars {
     /// insertText / setMarkedText happened during the current keyDown.
     ime_acted: Cell<bool>,
     redelivering: Cell<bool>,
+    /// The last press was on a question (close_guard.rs), and spent on it.
+    taken: Cell<bool>,
     /// Tooltip rects (points) and texts, as last registered with AppKit.
     tips: RefCell<Vec<(NSRect, String)>>,
 }
@@ -980,6 +1020,7 @@ impl TermView {
             marked: RefCell::new(String::new()),
             last_event: RefCell::new(None),
             ime_acted: Cell::new(false),
+            taken: Cell::new(false),
             redelivering: Cell::new(false),
             tips: RefCell::new(Vec::new()),
         });
@@ -1021,21 +1062,20 @@ impl TermView {
         let mods = mods_of(event.modifierFlags());
         let clicks = if action == MouseAction::Press { event.clickCount() } else { 0 };
         if action == MouseAction::Press {
-            // A close / quit question's buttons take the click; anywhere
-            // else it answers keep and goes on as usual.
+            // A question that is up takes the click if it is on it; one
+            // anywhere else answers it with keep and goes on as usual.
             let taken = with_app(|a| {
                 a.chord_input();
-                if btn == MouseButton::Left {
-                    a.confirm_click(&wid, x, y)
-                } else {
-                    a.close_cancel();
-                    false
-                }
+                a.confirm_click(&wid, x, y, btn == MouseButton::Left, clicks)
             });
+            self.ivars().taken.set(taken == Some(true));
             if taken == Some(true) {
                 quit_if_requested();
                 return;
             }
+        } else if btn != MouseButton::None && self.ivars().taken.get() {
+            // The rest of a click the question took: not for what is under it.
+            return;
         }
         let screen = NSEvent::mouseLocation();
         let view = self.retain();
@@ -1072,6 +1112,22 @@ fn mods_of(f: NSEventModifierFlags) -> Mods {
         ctrl: f.contains(NSEventModifierFlags::Control),
         alt: f.contains(NSEventModifierFlags::Option),
         cmd: f.contains(NSEventModifierFlags::Command),
+    }
+}
+
+/// The key of a shortcut: what it types without its modifiers, ⇧ excepted.
+/// Under a layout that isn't Latin (2-Set Korean types ㅂ for ⌘Q) it is what
+/// the key types with ⌘ held, which is how menus read it.
+fn shortcut_text(e: &NSEvent) -> String {
+    let s = e.charactersIgnoringModifiers().map(|s| s.to_string()).unwrap_or_default();
+    if s.is_ascii() {
+        return s;
+    }
+    let latin = e.charactersByApplyingModifiers(NSEventModifierFlags::Command).map(|s| s.to_string()).filter(|l| !l.is_empty() && l.is_ascii());
+    match latin {
+        Some(l) if e.modifierFlags().contains(NSEventModifierFlags::Shift) => l.to_uppercase(),
+        Some(l) => l,
+        None => s,
     }
 }
 
@@ -1113,10 +1169,8 @@ pub fn translate(e: &NSEvent) -> (Key, Mods) {
         79 => Key::F(18),
         80 => Key::F(19),
         90 => Key::F(20),
-        _ => {
-            let s = if mods.ctrl || mods.cmd { e.charactersIgnoringModifiers() } else { e.characters() };
-            Key::Text(s.map(|s| s.to_string()).unwrap_or_default())
-        }
+        _ if mods.ctrl || mods.cmd => Key::Text(shortcut_text(e)),
+        _ => Key::Text(e.characters().map(|s| s.to_string()).unwrap_or_default()),
     };
     (key, mods)
 }
@@ -1165,13 +1219,13 @@ fn mouse(a: &mut App, wid: &str, x: f32, y: f32, btn: MouseButton, action: Mouse
         }
         if let Some((tid, ..)) = hits.close.iter().find(|(_, cx, cy, cw, chh)| inside([*cx, *cy, *cw, *chh], x, y)) {
             if btn == MouseButton::Left {
-                a.close_tab(tid);
+                a.close_tab_or_ask(tid);
             }
             return;
         }
         if let Some((tid, tx, _)) = on_tab {
             if btn == MouseButton::Middle {
-                a.close_tab(tid);
+                a.close_tab_or_ask(tid);
                 return;
             }
             a.activate_tab(tid);
@@ -1408,6 +1462,13 @@ define_class!(
         #[unsafe(method(windowDidMove:))]
         fn did_move(&self, n: &NSNotification) {
             ring_of(n);
+            self.stirred();
+        }
+
+        // Shown again (another Space, unminimised, uncovered) or hidden.
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn did_change_occlusion(&self, _n: &NSNotification) {
+            self.stirred();
         }
 
         #[unsafe(method(windowDidEnterFullScreen:))]
@@ -1453,7 +1514,7 @@ define_class!(
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _sender: &NSWindow) -> bool {
             let id = self.ivars().window_id.clone();
-            with_app(|a| a.close_window(&id));
+            with_app(|a| a.close_window_or_ask(&id));
             false
         }
     }
@@ -1467,6 +1528,12 @@ fn ring_of(n: &NSNotification) {
 }
 
 impl WinDelegate {
+    /// What is behind the window may be something else now.
+    fn stirred(&self) {
+        let id = self.ivars().window_id.clone();
+        with_app_or_later(move |a| a.backdrop_stirred(&id));
+    }
+
     fn new(mtm: MainThreadMarker, id: &str) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WinIvars { window_id: id.to_string() });
         unsafe { msg_send![super(this), init] }
@@ -1721,7 +1788,7 @@ fn close_kind(e: &NSEvent) -> Option<crate::close_guard::Kind> {
     if !f.contains(NSEventModifierFlags::Command) || f.intersects(others) {
         return None;
     }
-    match e.charactersIgnoringModifiers()?.to_string().to_lowercase().as_str() {
+    match shortcut_text(e).to_lowercase().as_str() {
         "w" => Some(Kind::Tab),
         "q" => Some(Kind::Quit),
         _ => None,

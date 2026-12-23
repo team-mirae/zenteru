@@ -252,7 +252,16 @@ pub fn process_cwd(pid: i32) -> Option<String> {
 pub fn process_name(pid: i32) -> Option<String> {
     let mut buf = [0u8; 256];
     let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    if n > 0 {
+        return Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned());
+    }
+    // Another user's (sudo and top run as root): this much of it, a
+    // `struct proc_bsdshortinfo` with the start of the name, anyone may ask.
+    const PROC_PIDT_SHORTBSDINFO: c_int = 13;
+    let mut info = [0u8; 64];
+    let n = unsafe { proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, info.as_mut_ptr().cast(), info.len() as c_int) };
+    let name = info[16..32].split(|&b| b == 0).next().filter(|s| n > 0 && !s.is_empty())?;
+    Some(String::from_utf8_lossy(name).into_owned())
 }
 
 /// This machine's host name, as shells put it in OSC 7 (`$HOST`). Asked
@@ -277,6 +286,13 @@ pub fn default_shell() -> String {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn names_processes_of_other_users() {
+        assert_eq!(process_name(1).as_deref(), Some("launchd"));
+        assert!(process_name(std::process::id() as i32).is_some_and(|n| n.contains("zenteru")));
+        assert_eq!(process_name(i32::MAX), None);
+    }
 
     #[test]
     fn spawn_echo_and_password_mode() {

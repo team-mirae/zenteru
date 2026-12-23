@@ -101,7 +101,7 @@ plus a mode switch inside the VM gives a 4K screen at 1x.
 palette, tabs, a background tab's title and bell, settings, zooming, a
 password prompt, a selection, hovering, a synchronized update, a paste, a
 notice with a button, a burst of notifications, a clicked script's
-countdown and side panels (its own and a plugin's), and prints a
+question and side panels (its own and a plugin's), and prints a
 fingerprint of the window after each step. Run it once as is and
 once with `ZENTERU_HEARTBEAT=1` (the main loop then ticks all the time
 instead of only when something asks); equal output means no step was

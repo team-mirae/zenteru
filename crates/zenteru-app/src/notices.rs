@@ -1,15 +1,18 @@
-//! Notices: feedback shown next to its cause, a row just above the status
-//! bar of the tab (or window) it is about. A notice stays until its × is
-//! clicked or, in a shell with zenteru's integration, until the next
-//! prompt after a command ran there. Only plain confirmations of something
-//! the user just did (`opened …`) also fade out on their own, after `FADE`.
+//! Feedback next to its cause.
+//!
+//! What went wrong is a notice: a row just above the status bar of the tab
+//! it is about. It stays until its × is clicked or, in a shell with
+//! zenteru's integration, until the next prompt after a command ran there.
+//!
+//! What went as asked (`opened …`, `volume 40% · …`) is only said: the
+//! window's status bar shows it for `SAID`, in place of the job and folder.
 
 use std::time::{Duration, Instant};
 
 use zenteru_term::term::PromptPhase;
 
-/// How long a fading notice stays.
-pub const FADE: Duration = Duration::from_secs(4);
+/// How long the status bar shows a confirmation.
+pub const SAID: Duration = Duration::from_secs(4);
 
 /// A button on a notice besides ×.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +48,6 @@ impl NoticeAction {
 pub struct Notice {
     pub id: u64,
     pub text: String,
-    pub error: bool,
     pub action: Option<NoticeAction>,
     /// Where it shows: this window…
     pub window: String,
@@ -53,8 +55,14 @@ pub struct Notice {
     pub tab: Option<String>,
     /// A command ran in the tab since: the next prompt dismisses it.
     ran: bool,
-    /// Goes away on its own at this time.
-    until: Option<Instant>,
+}
+
+/// A confirmation in a window's status bar.
+#[derive(Debug)]
+struct Said {
+    window: String,
+    text: String,
+    until: Instant,
 }
 
 /// At most this many per tab; older ones give way.
@@ -63,25 +71,18 @@ pub const MAX_PER_TAB: usize = 3;
 #[derive(Debug, Default)]
 pub struct Board {
     pub notices: Vec<Notice>,
+    /// The latest of each window.
+    said: Vec<Said>,
     next: u64,
 }
 
 impl Board {
     /// Add a notice; the same text for the same place replaces the old one.
-    pub fn push(&mut self, window: &str, tab: Option<&str>, text: &str, error: bool, action: Option<NoticeAction>) -> u64 {
-        self.push_until(window, tab, text, error, action, None)
-    }
-
-    /// Add a notice that goes away on its own after `FADE`.
-    pub fn push_fading(&mut self, window: &str, tab: Option<&str>, text: &str) -> u64 {
-        self.push_until(window, tab, text, false, None, Some(Instant::now() + FADE))
-    }
-
-    fn push_until(&mut self, window: &str, tab: Option<&str>, text: &str, error: bool, action: Option<NoticeAction>, until: Option<Instant>) -> u64 {
+    pub fn push(&mut self, window: &str, tab: Option<&str>, text: &str, action: Option<NoticeAction>) -> u64 {
         self.notices.retain(|n| !(n.window == window && n.tab.as_deref() == tab && n.text == text));
         self.next += 1;
         let id = self.next;
-        self.notices.push(Notice { id, text: text.to_string(), error, action, window: window.to_string(), tab: tab.map(String::from), ran: false, until });
+        self.notices.push(Notice { id, text: text.to_string(), action, window: window.to_string(), tab: tab.map(String::from), ran: false });
         let same = |n: &Notice| n.window == window && n.tab.as_deref() == tab;
         while self.notices.iter().filter(|n| same(n)).count() > MAX_PER_TAB {
             let i = self.notices.iter().position(same).unwrap();
@@ -90,22 +91,25 @@ impl Board {
         id
     }
 
-    /// Drop the notices whose time is up at `now`; the windows they were in.
-    pub fn expire(&mut self, now: Instant) -> Vec<String> {
-        let mut gone = Vec::new();
-        self.notices.retain(|n| {
-            let keep = n.until.is_none_or(|t| t > now);
-            if !keep && !gone.contains(&n.window) {
-                gone.push(n.window.clone());
-            }
-            keep
-        });
-        gone
+    /// Confirm something the user just did in `window`.
+    pub fn say(&mut self, window: &str, text: &str, now: Instant) {
+        self.said.retain(|s| s.window != window);
+        self.said.push(Said { window: window.to_string(), text: text.to_string(), until: now + SAID });
     }
 
-    /// When the next notice goes away on its own.
+    /// What the status bar of `window` confirms now.
+    pub fn said(&self, window: &str) -> Option<&str> {
+        self.said.iter().find(|s| s.window == window).map(|s| s.text.as_str())
+    }
+
+    /// Drop the confirmations whose time is up at `now`; their windows.
+    pub fn expire(&mut self, now: Instant) -> Vec<String> {
+        self.said.extract_if(.., |s| s.until <= now).map(|s| s.window).collect()
+    }
+
+    /// When the next confirmation's time is up.
     pub fn next_expiry(&self) -> Option<Instant> {
-        self.notices.iter().filter_map(|n| n.until).min()
+        self.said.iter().map(|s| s.until).min()
     }
 
     pub fn dismiss(&mut self, id: u64) -> Option<Notice> {
@@ -144,6 +148,7 @@ impl Board {
 
     pub fn forget_window(&mut self, window: &str) {
         self.notices.retain(|n| n.window != window);
+        self.said.retain(|s| s.window != window);
     }
 }
 
@@ -154,7 +159,7 @@ mod tests {
     #[test]
     fn stays_until_dismissed() {
         let mut b = Board::default();
-        let id = b.push("w1", Some("t1"), "opened x", false, None);
+        let id = b.push("w1", Some("t1"), "opened x", None);
         assert_eq!(b.shown("w1", Some("t1")).count(), 1);
         assert_eq!(b.shown("w1", Some("t2")).count(), 0);
         assert!(b.dismiss(id).is_some());
@@ -165,7 +170,7 @@ mod tests {
     #[test]
     fn window_notices_show_on_every_tab() {
         let mut b = Board::default();
-        b.push("w1", None, "x", true, None);
+        b.push("w1", None, "x", None);
         assert_eq!(b.shown("w1", Some("t9")).count(), 1);
         assert_eq!(b.shown("w2", Some("t9")).count(), 0);
         b.forget_window("w1");
@@ -175,8 +180,8 @@ mod tests {
     #[test]
     fn next_prompt_after_a_command_dismisses() {
         let mut b = Board::default();
-        b.push("w1", Some("t1"), "couldn't skip", true, Some(NoticeAction::RetryMusic("next".into())));
-        b.push("w1", Some("t2"), "other tab", false, None);
+        b.push("w1", Some("t1"), "couldn't skip", Some(NoticeAction::RetryMusic("next".into())));
+        b.push("w1", Some("t2"), "other tab", None);
         // A prompt redraw without a command in between keeps it.
         assert!(!b.on_prompt("t1", PromptPhase::Editing));
         assert_eq!(b.notices.len(), 2);
@@ -191,11 +196,11 @@ mod tests {
     #[test]
     fn same_text_replaces_and_count_is_capped() {
         let mut b = Board::default();
-        b.push("w1", Some("t1"), "a", false, None);
-        b.push("w1", Some("t1"), "a", false, None);
+        b.push("w1", Some("t1"), "a", None);
+        b.push("w1", Some("t1"), "a", None);
         assert_eq!(b.notices.len(), 1);
         for t in ["b", "c", "d"] {
-            b.push("w1", Some("t1"), t, false, None);
+            b.push("w1", Some("t1"), t, None);
         }
         let texts: Vec<&str> = b.shown("w1", Some("t1")).map(|n| n.text.as_str()).collect();
         assert_eq!(texts, ["b", "c", "d"]);
@@ -204,7 +209,7 @@ mod tests {
     #[test]
     fn follows_its_tab() {
         let mut b = Board::default();
-        b.push("w1", Some("t1"), "a", false, None);
+        b.push("w1", Some("t1"), "a", None);
         b.moved_tab("t1", "w2");
         assert_eq!(b.notices[0].window, "w2");
         b.forget_tab("t1");
@@ -212,15 +217,23 @@ mod tests {
     }
 
     #[test]
-    fn fading_notices_expire() {
+    fn confirmations_have_their_time() {
         let mut b = Board::default();
-        b.push_fading("w1", Some("t1"), "opened x");
-        b.push("w2", Some("t2"), "stays", false, None);
         let now = Instant::now();
-        assert!(b.expire(now).is_empty());
-        assert_eq!(b.expire(now + FADE + Duration::from_millis(1)), ["w1"]);
-        assert_eq!(b.notices.len(), 1);
-        assert_eq!(b.notices[0].text, "stays");
+        let ms = Duration::from_millis;
+        b.push("w1", Some("t1"), "stays", None);
+        assert_eq!((b.said("w1"), b.next_expiry()), (None, None));
+        b.say("w1", "volume 40%", now);
+        b.say("w2", "opened x", now + ms(500));
+        // The next one takes the place of the last, and its own time.
+        b.say("w1", "volume 50%", now + ms(1000));
+        assert_eq!((b.said("w1"), b.said("w2")), (Some("volume 50%"), Some("opened x")));
+        assert_eq!(b.next_expiry(), Some(now + ms(500) + SAID));
+        assert!(b.expire(now + SAID).is_empty());
+        assert_eq!(b.expire(now + ms(500) + SAID), ["w2"]);
+        assert_eq!((b.said("w1"), b.said("w2")), (Some("volume 50%"), None));
+        b.forget_window("w1");
+        assert_eq!((b.said("w1"), b.next_expiry()), (None, None));
     }
 
     #[test]

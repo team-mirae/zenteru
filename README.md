@@ -30,8 +30,10 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   side panel and top bar are the same glass, a little denser. Settings →
   window → `solid | frosted | glass | clear` chooses how much shows
   through (`glass` is the default; `solid` is opaque sumi, with no blur
-  for the window server to do). `ZENTERU_GLASS` sets it until you save
-  one.
+  for the window server to do). The sumi follows what is behind the
+  window: over something bright it thickens, so that text stays readable,
+  and over something dark it thins again, always gradually.
+  `ZENTERU_GLASS` sets it until you save one.
 - **Settings on one page.** ⌘, (or the header's `settings` button, or
   `settings` in the command palette) opens a settings tab: every setting
   is on screen with all its values named, changes apply to every window
@@ -39,13 +41,14 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   saved as you make them (`saved 14:05` at the top) to
   `~/Library/Application Support/zenteru/settings.json`. It's a normal
   tab: drag it, move it to another window, close it. There is one at most.
-- **Feedback next to its cause.** Messages (a `music` command that found
-  nothing playing, a file that wouldn't open) appear as a row just above the
-  status bar of the tab they're about, with a button to retry where that
-  makes sense. They stay until you click × or, in a shell with zenteru's
-  integration, until the prompt after your next command. A command that
-  needs fixing (`command-chord` without `on` or `off`) is explained right
-  in the command palette, which stays open.
+- **Feedback next to its cause.** What went wrong (a `music` command that
+  found nothing playing, a file that wouldn't open) appears as a row just
+  above the status bar of the tab it's about, with a button to retry where
+  that makes sense. It stays until you click × or, in a shell with
+  zenteru's integration, until the prompt after your next command. What
+  went right (`volume 40%`) shows in the status bar for 4 seconds. A
+  command that needs fixing (`command-chord` without `on` or `off`) is
+  explained right in the command palette, which stays open.
 - **Natural text editing.**
   - ⌥←/⌥→/⌥⌫/⌥⌦ move and delete by zencode **letterblocks**:
     한국어를 is 한국어 | 를, and あなたのギター is あなたの | ギター.
@@ -55,10 +58,11 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
 - **⌘-click or ⌃-click to open** a URL, OSC 8 link, or path on screen
   (relative to the shell's folder; `file.rs:12:3` and git's `a/`, `b/`
   work). Links open in the default browser, folders in a new tab, files in
-  their default app. Scripts open in a new tab in their folder and run
-  after `executing shell script in 3 seconds. press any key or abort to
-  cancel.`, with the command line that will be typed shown under it. A
-  file that would launch something else when opened
+  their default app. A script is asked about first, in a bar under the
+  tabs that shows the command line it would run: `run demo.sh? sh
+  /tmp/demo.sh [run] [don't run]`. Only `run` runs it, in a new tab in its
+  folder; any key, or a click anywhere else, doesn't. A file that would
+  launch something else when opened
   (`.terminal`, `.inetloc`, `.fileloc`, `.webloc`, `.url`, `.jar`, a
   Finder alias) is shown in Finder instead. An OSC 8 link runs a script,
   launches an app or opens a folder only when its text is that file's
@@ -76,26 +80,29 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
     there, however many are open, so there is always somewhere to drag
     the window by (double-click it to zoom).
   - Right-click (or ⌃-click) a tab for its menu: `close`, `close all to
-    the right`, `close all to the left`, `close all others`. Idle shells
-    close at once; when something is running in any of the other tabs, a
-    bar under the tabs asks first, `close 3 tabs? claude is running
-    [close] [keep]`.
+    the right`, `close all to the left`, `close all others`.
+  - Closing asks before it ends something. A tab with an idle shell closes
+    at once by its ×, a middle click or its menu; one that is running
+    something turns into `close <title>? claude is running [close]
+    [keep]`. Closing several from the menu, or a whole window with its
+    red button, asks once, in a bar under the tabs. ⌘Q asks in every
+    window: `quit zenteru? 5 tabs · claude and cargo are running [quit]
+    [keep open]`. The filled button is the one that keeps everything as
+    it is, and so does Esc, any other key or a click elsewhere. Nothing
+    counts down.
   - With so many tabs that a title and a × no longer fit side by side,
     the tabs keep their titles: the active tab still has its ×, and the
     others close from their menu or with a middle click.
   - ⌘[ / ⌘] (or ⌘⇧[ / ⌘⇧], ⌃⇧⇥ / ⌃⇥) and a mouse's back / forward side
     buttons switch to the previous / next tab.
-  - Closing is guarded by which ⌘ you hold. Left ⌘W closes the tab at
-    once. Right ⌘W on a tab running something other than an idle shell
-    turns that tab into `close <title>? [close] [keep]`, with keep
-    focused: ⌘W again closes, Esc or any other key keeps it (an idle shell
-    closes at once; settings → right ⌘W → `close now` makes right ⌘W
-    behave like left). ⌘Q (either ⌘) puts a bar under the tabs in every
-    window, `quit zenteru? 5 tabs · claude and cargo are running [quit]
-    [keep open]`: ⌘Q again quits, Esc keeps it open. Nothing counts down.
-    Both ⌘ held closes or quits at once.
+  - ⌘W depends on which ⌘ you hold. Left ⌘W closes the tab at once,
+    whatever runs in it. Right ⌘W asks like the × does (settings → right
+    ⌘W → `close now` makes it behave like left). ⌘W or ⌘Q again answers its
+    own question with `close` or `quit`, and both ⌘ held never ask.
   - Every header button, tab ×, status-bar item and setting has a tooltip
-    with its shortcut.
+    with its shortcut. A narrow window leaves out the `settings` button,
+    then `new tab`, so that its tabs have room; `commands` always stays,
+    and has both.
   - The top bar is the window's glass stained with the zencode gradient;
     the active tab is a gap in the stain, one sheet with the terminal
     under it. The window corners are square.
@@ -146,13 +153,17 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   in front when you press Enter, and Tab in the first word offers files
   as well as commands (zsh).
 - **Password fields you can't miss.**
-  - When the tty turns echo off (sudo, ssh, `read -s`), the input shows a
-    gradient frame with one ● per key.
+  - When the tty turns echo off (sudo, ssh, `read -s`), the input is a
+    row of slots: one fills with every character, and after 16 a number
+    counts the rest. It says so when caps lock is on, and at `sudo`'s
+    prompt it offers to set up Touch ID.
+  - It takes Latin letters whatever input source you were using (한글,
+    かな): that one comes back when the password is done.
   - If you type a password you used recently into a normal field, a red
     banner appears and Enter is held back. Its buttons are the ways out:
     `clear line` (or Esc) and `send anyway` (or Enter again).
-  - A prompt that asks for a password while echo is still on gets a
-    warning.
+  - A prompt that asks for a password while echo is still on is
+    underlined in gold: `this prompt shows what you type`.
 - **Touch ID / YubiKey for sudo.** `zenteru sudo-auth [--yubikey]` sets up
   `/etc/pam.d/sudo_local` (`pam_tid`, `pam_u2f`) after showing the file
   and asking first. Rules you put there yourself stay as they are, and

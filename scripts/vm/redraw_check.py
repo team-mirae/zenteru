@@ -2,7 +2,7 @@
 # fixed script (typing, the palette, tabs, a background tab's title and bell,
 # settings, zooming, font size, a password prompt, a selection, hovering, a
 # synchronized update, a multi-line paste, a notice with a button, a burst
-# of notifications, a clicked script's countdown, side panels of its own and
+# of notifications, a clicked script's question, side panels of its own and
 # of a plugin) and prints the name of each step with a fingerprint of the
 # window's picture after it, as JSON.
 #
@@ -18,9 +18,7 @@
 #     cmp /tmp/quiet.json /tmp/ticking.json && echo same
 #
 # Leave the VM alone while it runs (the pointer is parked in a corner first:
-# a tooltip would be a difference). The countdown's pictures are taken half
-# way between its seconds: a VM that stalls for half a second there shows
-# another second, in either run. Stdlib only, Python 3.9 compatible.
+# a tooltip would be a difference). Stdlib only, Python 3.9 compatible.
 import ctypes, hashlib, json, os, socket, subprocess, sys, time
 
 
@@ -78,8 +76,8 @@ api = Api()
 out = []
 def win():
     return api.call("app.get")["windows"][0]
-def snap(name, wait=0.4, at=None):
-    time.sleep(wait if at is None else max(at - time.time(), 0))
+def snap(name, wait=0.4):
+    time.sleep(wait)
     f = win()["frame"]
     rect = "%d,%d,%d,%d" % (f["x"], SCREEN_H - f["y"] - f["h"], min(f["w"], 1400), min(f["h"] - 30, 700))
     # The status bar is left out: its clock changes by itself.
@@ -175,19 +173,24 @@ key("c", "ctrl"); snap("paste given up", 0.6)
 run(t2, "clear; printf '\\033]8;;https://other.example/x\\007https://example.com\\033]8;;\\007\\n'"); time.sleep(0.8)
 command_click(4, row_of(t2, "https://example.com")); snap("notice with a button", 0.6)
 run(t2, "echo next"); snap("notice gone at the next prompt", 1.0)
-# More notifications than a tab may send at once, then a line of text.
-run(t2, "clear; for i in 1 2 3 4 5 6 7 8 9 10; do printf '\\033]9;burst %s\\007' $i; done; echo after the burst"); snap("notification burst", 1.5)
-# A clicked script: a new tab says what will be typed, counts the seconds
-# down by itself and runs it.
+# More notifications than a tab may send at once, then a line of text. macOS
+# shows its banners over the window for some seconds, one or another of them.
+run(t2, "clear; for i in 1 2 3 4 5 6 7 8 9 10; do printf '\\033]9;burst %s\\007' $i; done; echo after the burst"); snap("notification burst", 9)
+# A clicked script is asked about, with the line that would run it. A key
+# answers no; the button runs it in a new tab.
 with open("/tmp/redraw_check.sh", "w") as script:
     script.write("#!/bin/sh\necho hello from the script\n")
 os.chmod("/tmp/redraw_check.sh", 0o755)
 run(t2, "clear; ls /tmp/redraw_check.sh"); time.sleep(0.8)
-command_click(5, row_of(t2, "/tmp/redraw_check.sh"))
-clicked = time.time()
-snap("countdown: three seconds, and the line", at=clicked + 0.45)
-snap("countdown: two seconds", at=clicked + 1.45)
-snap("the script ran", at=clicked + 4.6)
+command_click(5, row_of(t2, "/tmp/redraw_check.sh")); snap("a clicked script asks")
+key("Escape"); snap("and isn't run")
+command_click(5, row_of(t2, "/tmp/redraw_check.sh")); time.sleep(0.4)
+f = win()["frame"]
+x, y, w, h = api.call("debug.state")["asking_go"]
+x, y = f["x"] + x + w / 2, SCREEN_H - f["y"] - f["h"] + y + h / 2
+mouse(5, x, y); time.sleep(0.1)
+mouse(1, x, y); time.sleep(0.03); mouse(2, x, y)
+park(); snap("the script ran", 2.0)
 api.call("tab.close", {"tab_id": cur()["tab_id"]})
 api.call("tab.activate", {"tab_id": t2["tab_id"]}); snap("script tab closed")
 api.call("tab.close", {"tab_id": t1["tab_id"]}); snap("first tab closed")

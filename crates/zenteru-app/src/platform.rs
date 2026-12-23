@@ -68,6 +68,7 @@ pub fn pasteboard_items(pb: &NSPasteboard) -> Vec<Json> {
 unsafe extern "C" {
     fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
     fn TISGetInputSourceProperty(src: *const c_void, key: *const c_void) -> *const c_void;
+    fn TISSelectInputSource(src: *const c_void) -> i32;
     static kTISPropertyInputSourceID: *const c_void;
 }
 
@@ -75,18 +76,37 @@ unsafe extern "C" {
     fn CFRelease(p: *const c_void);
 }
 
-/// e.g. `com.apple.keylayout.ABC`, `me.sjun.inputmethod.JISKorean.2Set`.
-pub fn input_source_id() -> String {
-    unsafe {
-        let src = TISCopyCurrentKeyboardInputSource();
-        if src.is_null() {
-            return String::new();
-        }
-        let v = TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
-        let s = if v.is_null() { String::new() } else { (*(v as *const CFString)).to_string() };
-        CFRelease(src);
-        s
+/// A keyboard layout or input method, as the input menu lists them.
+pub struct InputSource(*const c_void);
+
+impl InputSource {
+    /// The one that is selected now.
+    pub fn current() -> Option<InputSource> {
+        let src = unsafe { TISCopyCurrentKeyboardInputSource() };
+        (!src.is_null()).then_some(InputSource(src))
     }
+
+    /// e.g. `com.apple.keylayout.ABC`, `me.sjun.inputmethod.JISKorean.2Set`.
+    pub fn id(&self) -> String {
+        unsafe {
+            let v = TISGetInputSourceProperty(self.0, kTISPropertyInputSourceID);
+            if v.is_null() { String::new() } else { (*(v as *const CFString)).to_string() }
+        }
+    }
+
+    pub fn select(&self) {
+        unsafe { TISSelectInputSource(self.0) };
+    }
+}
+
+impl Drop for InputSource {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+pub fn input_source_id() -> String {
+    InputSource::current().map(|s| s.id()).unwrap_or_default()
 }
 
 pub fn notify(title: &str, body: &str) {

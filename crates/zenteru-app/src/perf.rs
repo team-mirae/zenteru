@@ -387,7 +387,7 @@ fn screen(text: &str, cols: usize, rows: usize) -> Terminal {
 
 fn frame(r: &mut Renderer, t: &Terminal, l: &Layout) -> Frame {
     let mut f = r.frame(rgba(pal::BG, 1.0));
-    crate::ui::cells(r, &mut f, t, l, None, pal::FG, pal::BG);
+    crate::ui::cells(r, &mut f, t, l, None, None, pal::FG, pal::BG);
     f
 }
 
@@ -642,7 +642,7 @@ fn perf_cells_match_reference() {
                 let mut want = Frame::new(rgba(pal::BG, 1.0));
                 reference_cells(&mut r, &mut want, &t, &l, sel, pal::FG, pal::BG);
                 let mut got = Frame::new(rgba(pal::BG, 1.0));
-                crate::ui::cells(&mut r, &mut got, &t, &l, sel, pal::FG, pal::BG);
+                crate::ui::cells(&mut r, &mut got, &t, &l, sel, None, pal::FG, pal::BG);
                 let (atlas, asize) = r.atlas_pixels();
                 let (w, h) = (l.w as usize, l.h as usize);
                 let a = composite(&want.insts, &atlas, asize, w, h, want.clear);

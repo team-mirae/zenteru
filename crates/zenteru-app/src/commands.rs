@@ -181,8 +181,7 @@ impl App {
             let w = self.win(wid);
             let tid = w.as_ref().and_then(|w| w.tabs.get(w.active)).map(|t| t.id.clone());
             let sid = w.and_then(|w| w.active_session()).map(String::from);
-            // `black_magic` is the palette's name on the wire (docs/PROTOCOL.md).
-            let args = Json::obj().with("text", line).with("window_id", wid).with("tab_id", tid).with("session_id", sid).with("source", "black_magic");
+            let args = Json::obj().with("text", line).with("window_id", wid).with("tab_id", tid).with("session_id", sid).with("source", "commands");
             self.note_agent_used(&reg);
             self.call_handler(&reg, args);
             return true;

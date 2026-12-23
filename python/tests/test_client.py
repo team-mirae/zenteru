@@ -370,13 +370,24 @@ class RegistrationTests(ServerTestCase):
         reg = self.server.registrations["t.agent"]
         self.assertEqual((reg["kind"], reg["priority"]), ("agent", 5))
         ctx = {"session_id": "s1", "window_id": "w1", "tab_id": "t1"}
-        self.assertIsNone(await self.server.invoke("t.agent", {**ctx, "text": "why?", "source": "black_magic"}))
-        await asyncio.wait_for(done.wait(), 2)
-        done.clear()
+        # The palette's name, and the one it had until 0.1.38.
+        for source in ("commands", "black_magic"):
+            self.assertIsNone(await self.server.invoke("t.agent", {**ctx, "text": "why?", "source": source}))
+            await asyncio.wait_for(done.wait(), 2)
+            done.clear()
         self.assertIsNone(await self.server.invoke("t.agent", {**ctx, "text": "", "source": "open"}))
         await asyncio.wait_for(done.wait(), 2)
-        self.assertEqual(lines, [("why?", "black_magic")])
+        self.assertEqual(lines, [("why?", "commands")] * 2)
         self.assertEqual((opened[0].source, opened[0].window_id, opened[0].text), ("open", "w1", ""))
+
+    def test_command_invocation_from_palette(self) -> None:
+        def inv(**args: object) -> zenteru.CommandInvocation:
+            return zenteru.CommandInvocation(self.conn, "s1", "w1", "t1", dict(args))
+
+        for source in ("commands", "black_magic"):
+            self.assertTrue(inv(source=source).from_palette)
+            self.assertTrue(inv(source=source).from_black_magic)
+        self.assertFalse(inv().from_palette)
 
     def test_screen_line_password_flag(self) -> None:
         sc = zenteru.ScreenContents({"lines": [{"text": "Password:", "password": True}, {"text": "ok"}]})

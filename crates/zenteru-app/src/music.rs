@@ -236,14 +236,14 @@ pub fn focus() -> Result<String, String> {
     if BROWSERS.contains(&id.as_str()) {
         if let Some(web) = music_web_app(&id) {
             activate(&web);
-            return Ok(format!("♪ {}", app_name(&web)));
+            return Ok(format!("showing {}", app_name(&web)));
         }
         if id != "com.apple.Safari" && id != "org.mozilla.firefox" && focus_music_tab(&id) {
-            return Ok(format!("♪ {} (music tab)", app_name(app)));
+            return Ok(format!("showing {} (music tab)", app_name(app)));
         }
     }
     activate(app);
-    Ok(format!("♪ {}", app_name(app)))
+    Ok(format!("showing {}", app_name(app)))
 }
 
 // ---- MediaRemote --------------------------------------------------------
@@ -366,7 +366,7 @@ fn set_volume(out: &Output, v: u32) -> Result<String, String> {
     if v > 0 {
         let _ = set_mute(out, false);
     }
-    Ok(format!("🔊 {v}% · {}", out.name))
+    Ok(format!("volume {v}% · {}", out.name))
 }
 
 fn set_mute(out: &Output, mute: bool) -> Result<String, String> {
@@ -381,7 +381,7 @@ fn set_mute(out: &Output, mute: bool) -> Result<String, String> {
     if r != 0 {
         return Err(format!("{}: {} failed (coreaudio error {r})", out.name, if mute { "mute" } else { "unmute" }));
     }
-    Ok(if mute { format!("🔇 muted · {}", out.name) } else { format!("🔊 unmuted · {}", out.name) })
+    Ok(format!("{} · {}", if mute { "muted" } else { "unmuted" }, out.name))
 }
 
 /// up | down | min | max | 0–100 | 0.00–1.00 (a trailing `f` is fine).
@@ -433,18 +433,18 @@ pub fn run(line: &str) -> Result<String, String> {
     let rest: Vec<&str> = it.collect();
     match sub.as_str() {
         "focus" | "" => focus(),
-        "play" => media(MediaCommand::Play).then(|| "▶ play".to_string()).ok_or_else(|| media_failed("play")),
-        "pause" => media(MediaCommand::Pause).then(|| "⏸ pause".to_string()).ok_or_else(|| media_failed("pause")),
-        "playpause" => media(MediaCommand::Toggle).then(|| "⏯".to_string()).ok_or_else(|| media_failed("play or pause")),
-        "next" | "skip" => media(MediaCommand::Next).then(|| "⏭ next".to_string()).ok_or_else(|| media_failed("skip")),
-        "prev" | "previous" | "back" => media(MediaCommand::Previous).then(|| "⏮ previous".to_string()).ok_or_else(|| media_failed("go back")),
+        "play" => media(MediaCommand::Play).then(|| "play".to_string()).ok_or_else(|| media_failed("play")),
+        "pause" => media(MediaCommand::Pause).then(|| "pause".to_string()).ok_or_else(|| media_failed("pause")),
+        "playpause" => media(MediaCommand::Toggle).then(|| "play or pause".to_string()).ok_or_else(|| media_failed("play or pause")),
+        "next" | "skip" => media(MediaCommand::Next).then(|| "next track".to_string()).ok_or_else(|| media_failed("skip")),
+        "prev" | "previous" | "back" => media(MediaCommand::Previous).then(|| "previous track".to_string()).ok_or_else(|| media_failed("go back")),
         "mute" => set_mute(&default_output()?, true),
         "unmute" => set_mute(&default_output()?, false),
         "volume" | "vol" => {
             let out = default_output()?;
             let now = volume_now(&out)?;
             match rest.first() {
-                None => Ok(format!("🔊 {now}% · {}", out.name)),
+                None => Ok(format!("volume {now}% · {}", out.name)),
                 Some(arg) => set_volume(&out, parse_volume(arg, now)?),
             }
         }

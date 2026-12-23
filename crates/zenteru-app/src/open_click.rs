@@ -1,9 +1,9 @@
 //! ⌘-click / ⌃-click on terminal text. A link opens in the default browser,
-//! a folder in a new tab, a script in a new tab after a countdown you can
-//! cancel, and any other file in its default app. A file that would launch
-//! something else when opened (a .terminal, .inetloc, .webloc, .jar, an
-//! alias) is shown in Finder instead; and an OSC 8 link only runs a
-//! script, launches an application or opens a folder when its text names
+//! a folder in a new tab, a script in a new tab once you said so (a bar
+//! under the tabs asks), and any other file in its default app. A file that
+//! would launch something else when opened (a .terminal, .inetloc, .webloc,
+//! .jar, an alias) is shown in Finder instead; and an OSC 8 link only runs
+//! a script, launches an application or opens a folder when its text names
 //! that file, as a path on screen does. A link whose text is a web address
 //! on another host than the one it leads to is asked about first.
 //!
@@ -14,9 +14,7 @@
 //! output) finds `path`.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
-use zenteru_term::lineref::{self, LineRef};
 use zenteru_term::term::Terminal;
 
 #[derive(Debug, PartialEq)]
@@ -41,9 +39,9 @@ pub fn target_at(t: &Terminal, abs: u64, col: usize, cwd: Option<&Path>) -> Opti
     if let Some(uri) = link_at(t, abs, col) {
         let target = classify(&uri, cwd)?;
         // A link's text need not say where it goes, and for a page or a
-        // document that is the usual thing. But what runs (a script after
-        // its countdown, an application, the shell of a new tab in some
-        // folder) runs because the user read its name and clicked it, as
+        // document that is the usual thing. But what runs (a script, an
+        // application, the shell of a new tab in some folder) runs because
+        // the user read its name and clicked it, as
         // with a path printed on screen: the text has to be that name.
         let runs = match &target {
             Target::Script(p) | Target::Dir(p) => Some(p),
@@ -343,61 +341,6 @@ fn is_script(p: &Path, meta: &std::fs::Metadata, ext: Option<&str>) -> bool {
     exec && macho
 }
 
-// ---- the countdown before a clicked script runs ---------------------------
-
-pub const COUNTDOWN: Duration = Duration::from_secs(3);
-
-/// A script waiting to run in a fresh tab. The notice is printed before
-/// the shell's first prompt and rewritten in place each second, so the
-/// shell's line editor is never disturbed.
-pub struct Countdown {
-    /// The row the notice starts on (`Row::id`; survives scrolling and reflow).
-    pub row: u128,
-    /// What gets typed into the shell when time is up.
-    pub line: String,
-    pub started: Instant,
-    pub shown: u64,
-}
-
-pub fn countdown_text(secs: u64) -> String {
-    let unit = if secs == 1 { "second" } else { "seconds" };
-    format!("executing shell script in {secs} {unit}. press any key or abort to cancel.")
-}
-
-pub const CANCELLED: &str = "cancelled: the shell script was not executed.";
-pub const EXECUTING: &str = "executing shell script.";
-
-/// Print the notice (dim) with what will be typed under it (`typed`: it
-/// is what the user decides on), and return the id of the row the notice
-/// starts on.
-pub fn print_notice(t: &mut Terminal, typed: &str) -> u128 {
-    let (line, _) = t.cursor_abs();
-    let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
-    t.feed(format!("\x1b[2m{}\x1b[0m\r\n\x1b[2m{typed}\x1b[0m\r\n", countdown_text(COUNTDOWN.as_secs())).as_bytes());
-    t.line(line).map_or(0, |r| r.id)
-}
-
-/// Rewrite the notice's text in place, blanking what's left of the old one.
-pub fn rewrite_notice(t: &mut Terminal, row: u128, text: &str) {
-    let Some(&abs) = lineref::resolve(t, &LineRef::Id(row)).first() else { return };
-    let width = countdown_text(COUNTDOWN.as_secs()).chars().count().max(CANCELLED.len());
-    let mut chars = text.chars().chain(std::iter::repeat(' ')).take(width);
-    let mut l = abs;
-    loop {
-        let Some(r) = t.line_mut(l) else { return };
-        let wrapped = r.wrapped;
-        for cell in r.cells.iter_mut() {
-            let Some(c) = chars.next() else { return };
-            cell.c = c;
-            cell.extra = None;
-        }
-        if !wrapped {
-            return;
-        }
-        l += 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,7 +421,7 @@ mod tests {
     #[test]
     fn a_file_url_is_a_file_whatever_its_case() {
         // FILE:// was taken for some other scheme and handed to `open` as a
-        // URL: a script behind it ran in Terminal, with no countdown.
+        // URL: a script behind it ran in Terminal, and nothing asked.
         let d = scratch("case");
         std::fs::write(d.join("run.command"), "echo hi").unwrap();
         for scheme in ["file", "FILE", "File"] {
@@ -554,20 +497,5 @@ mod tests {
         let t = link(&format!("file://{}/page.html", d.display()), "https://example.com/page");
         assert_eq!(at(&t), mislabeled("example.com", &d.join("page.html").to_string_lossy()));
         std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn notice_rewrites_in_place() {
-        let mut t = Terminal::new(40, 6);
-        let id = print_notice(&mut t, "sh /tmp/x/run.sh");
-        t.feed(b"$ ");
-        rewrite_notice(&mut t, id, &countdown_text(1));
-        let both = |t: &Terminal| t.line(0).unwrap().text() + &t.line(1).unwrap().text();
-        assert_eq!(both(&t), countdown_text(1));
-        rewrite_notice(&mut t, id, CANCELLED);
-        assert_eq!(both(&t), CANCELLED);
-        // What will be typed is on the row below, and stays there.
-        assert_eq!(t.line(2).unwrap().text(), "sh /tmp/x/run.sh");
-        assert_eq!(t.line(3).unwrap().text(), "$");
     }
 }

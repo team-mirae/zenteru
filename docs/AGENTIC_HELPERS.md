@@ -22,7 +22,7 @@ Contents:
 
 | | What zenteru does | What your helper gets |
 |---|---|---|
-| **A line in the command palette** (⌘⇧P): `why did -3 fail?` | A line that matches no command goes to the registered helper with the highest `priority`. | `text` = the line, `source: "black_magic"` (the palette's name on the wire) |
+| **A line in the command palette** (⌘⇧P): `why did -3 fail?` | A line that matches no command goes to the registered helper with the highest `priority`. | `text` = the line, `source: "commands"` |
 | **Left ⌥ + right ⌥**: both Option keys held together, then released with nothing else pressed | Opens a helper: the one chosen in settings → helper (or with `option-to-agent set-helper NAME` in the command palette) if it's running, else the one used most recently, else the one with the highest `priority`. With no helper running it opens the command palette; settings → ⌥ + ⌥ opens → `commands` (`option-to-agent off`) or `nothing` change what it does. With a side panel focused it returns focus to the terminal instead. | `text` = `""`, `source: "open"`: show your UI, ask nothing |
 | **Your own commands**: `yourname …` in the command palette, a keybinding, the Plugins menu | Whatever you register with `Command`. | a `CommandInvocation` |
 
@@ -327,7 +327,7 @@ in `ZENTERU_API_SOCKET`.
 → {"id": 3, "method": "notify.subscribe", "params": {"kind": "panel"}}
 
 // a palette line that matched no command, then left ⌥ + right ⌥
-← {"id": "srv7", "method": "rpc.invoke", "params": {"handler": "tinyhelper.agent", "args": {"text": "why did -3 fail?", "source": "black_magic", "session_id": "s1", "window_id": "w1", "tab_id": "t1"}}}
+← {"id": "srv7", "method": "rpc.invoke", "params": {"handler": "tinyhelper.agent", "args": {"text": "why did -3 fail?", "source": "commands", "session_id": "s1", "window_id": "w1", "tab_id": "t1"}}}
 → {"id": "srv7", "result": null}
 ← {"id": "srv8", "method": "rpc.invoke", "params": {"handler": "tinyhelper.agent", "args": {"text": "", "source": "open", "session_id": "s1", "window_id": "w1", "tab_id": "t1"}}}
 → {"id": "srv8", "result": null}
@@ -338,8 +338,9 @@ in `ZENTERU_API_SOCKET`.
 
 * Answer each `rpc.invoke` with `null` immediately (within 5 s at most),
   then do the work.
-* Treat an unknown `source` like `black_magic`, and ignore empty `text`
-  unless `source` is `"open"`.
+* Treat an unknown `source` like `commands`, and ignore empty `text`
+  unless `source` is `"open"`. (Up to zenteru 0.1.38 a palette line's
+  `source` is `"black_magic"`.)
 * `panel.show` also moves keyboard focus into the panel.
 * Panel events arrive on the `panel` subscription: `input`, `action`,
   `mode`, `hidden` (the user closed the column; the panel still exists) and

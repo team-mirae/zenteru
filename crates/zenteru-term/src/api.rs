@@ -157,15 +157,22 @@ impl ApiServer {
 
     /// Deliver an event to every matching subscription.
     pub fn emit(&self, kind: &str, session_id: Option<&str>, data: Json) {
-        let subs: Vec<Subscription> = self.shared.subs.lock().unwrap().iter().filter(|s| s.kind == kind).cloned().collect();
-        for s in subs {
-            if let (Some(want), Some(have)) = (&s.session_id, session_id) {
-                if want != have && want != "all" {
-                    continue;
-                }
+        let wanted = |s: &&Subscription| match (&s.session_id, session_id) {
+            (Some(want), Some(have)) => want == have || want == "all",
+            _ => true,
+        };
+        let to: Vec<(ConnId, u64)> = self.shared.subs.lock().unwrap().iter().filter(|s| s.kind == kind).filter(wanted).map(|s| (s.conn, s.id)).collect();
+        if to.is_empty() {
+            return;
+        }
+        // {"data":…,"event":…,"subscription":N}: the same for every
+        // subscriber up to its number, so that much is written once.
+        let head = format!("{{\"data\":{},\"event\":{},\"subscription\":", data.to_string(), Json::from(kind).to_string());
+        for (conn, id) in to {
+            let c = self.shared.conns.lock().unwrap().get(&conn).cloned();
+            if let Some(c) = c {
+                c.push(format!("{head}{id}}}\n"), self.shared.max_queued);
             }
-            let msg = Json::obj().with("event", kind).with("subscription", s.id).with("data", data.clone());
-            send(&self.shared, s.conn, &msg);
         }
     }
 
@@ -469,6 +476,12 @@ mod tests {
             assert_eq!(v.get("data").get("n").as_i64(), Some(i));
             assert_eq!(v.get("data").get("text").as_str().map(str::len), Some(if i % 4 == 0 { big.len() } else { 1 }));
         }
+        // An event on the wire is the object it always was, key for key.
+        let data = Json::obj().with("session_id", "s1").with("state", "running").with("command", "echo \"한글\"\n");
+        srv.emit("screen_update", Some("s1"), data.clone());
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), Json::obj().with("event", "screen_update").with("subscription", 1).with("data", data).to_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

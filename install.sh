@@ -41,6 +41,14 @@ BIN_DIR="${ZENTERU_BIN_DIR-$HOME/.local/bin}"
 if [ "$VERSION" = "latest" ]; then
     base="https://github.com/$REPO/releases/latest/download"
 else
+    # It becomes part of the download address: a release tag, nothing else.
+    case "$VERSION" in
+        v[0-9]*) ;;
+        *) die "ZENTERU_VERSION must be a release tag like v0.1.0, not \"$VERSION\"" ;;
+    esac
+    case "$VERSION" in
+        *[!0-9A-Za-z.-]*) die "ZENTERU_VERSION must be a release tag like v0.1.0, not \"$VERSION\"" ;;
+    esac
     base="https://github.com/$REPO/releases/download/$VERSION"
 fi
 
@@ -60,6 +68,16 @@ fetch "$base/$ASSET" "$tmp/$ASSET" ||
 fetch "$base/$ASSET.sha256" "$tmp/$ASSET.sha256" || die "couldn't download the checksum $base/$ASSET.sha256 (curl's reason is above)"
 expected="$(cut -d ' ' -f 1 <"$tmp/$ASSET.sha256")"
 actual="$(shasum -a 256 "$tmp/$ASSET" | cut -d ' ' -f 1)"
+# Each side must be a sha-256 before the two are compared: an empty
+# checksum file and a shasum that failed would be equal too.
+is_sha256() {
+    case "$1" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+is_sha256 "$expected" || die "the release's checksum file does not hold a sha-256. nothing was installed; try again"
+is_sha256 "$actual" || die "couldn't work out the download's sha-256 (shasum failed). nothing was installed"
 [ "$expected" = "$actual" ] || die "the download is damaged or was altered on the way (sha-256 is $actual, the release says $expected). nothing was installed; try again"
 
 ditto -x -k "$tmp/$ASSET" "$tmp/x" || die "couldn't unpack $ASSET (is the disk full?)"

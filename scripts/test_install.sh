@@ -161,6 +161,28 @@ for part in 2 3 4 5 6 7 8 9; do
 done
 script=""
 
+# Downloads: a tag that is a tag, a checksum that is a checksum.
+for tag in "../../../evil/repo/releases/download/v1" "v1/../../x" "1.2.3" 'v1.2.3;x'; do
+    install bad-tag "$good" ZENTERU_VERSION="$tag"
+    check "ZENTERU_VERSION=$tag is refused" [ "$status" -ne 0 ]
+    check "ZENTERU_VERSION=$tag downloads nothing" [ ! -e "$dir/curl.log" ]
+done
+
+# shasum that fails without a word (a broken perl, say), and a release
+# whose checksum file is empty: "" = "" must not pass for a match.
+stub nosum shasum <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+empty="$work/release-empty-sum"
+mkdir -p "$empty"
+cp "$good/zenteru-macos-universal.zip" "$empty/"
+: >"$empty/zenteru-macos-universal.zip.sha256"
+old_app empty-sum
+install empty-sum "$empty" PATH="$work/nosum:$work/bin:$PATH"
+check "an empty checksum and a failed shasum are not a match" [ "$status" -ne 0 ]
+check "an empty checksum and a failed shasum keep the old app" is_old "$dir"
+
 if [ "$fails" -ne 0 ]; then
     echo "$fails of $checks checks failed"
     exit 1

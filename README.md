@@ -57,7 +57,8 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   work). Links open in the default browser, folders in a new tab, files in
   their default app. Scripts open in a new tab in their folder and run
   after `executing shell script in 3 seconds. press any key or abort to
-  cancel.` A file that would launch something else when opened
+  cancel.`, with the command line that will be typed shown under it. A
+  file that would launch something else when opened
   (`.terminal`, `.inetloc`, `.fileloc`, `.webloc`, `.url`, `.jar`, a
   Finder alias) is shown in Finder instead. An OSC 8 link runs a script,
   launches an app or opens a folder only when its text is that file's

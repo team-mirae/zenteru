@@ -2546,7 +2546,7 @@ impl App {
         };
         let Some((_, sid)) = self.new_tab(wid, None, Some(&cwd.to_string_lossy()), None) else { return };
         let mut row = 0;
-        self.with_term(&sid, |t| row = open_click::print_notice(t));
+        self.with_term(&sid, |t| row = open_click::print_notice(t, &line));
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.countdown = Some(open_click::Countdown { row, line, started: Instant::now(), shown: open_click::COUNTDOWN.as_secs() });
         }

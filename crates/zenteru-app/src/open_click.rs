@@ -319,10 +319,13 @@ pub fn countdown_text(secs: u64) -> String {
 pub const CANCELLED: &str = "cancelled: the shell script was not executed.";
 pub const EXECUTING: &str = "executing shell script.";
 
-/// Print the notice (dim) and return the id of the row it starts on.
-pub fn print_notice(t: &mut Terminal) -> u128 {
+/// Print the notice (dim) with what will be typed under it (`typed`: it
+/// is what the user decides on), and return the id of the row the notice
+/// starts on.
+pub fn print_notice(t: &mut Terminal, typed: &str) -> u128 {
     let (line, _) = t.cursor_abs();
-    t.feed(format!("\x1b[2m{}\x1b[0m\r\n", countdown_text(COUNTDOWN.as_secs())).as_bytes());
+    let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+    t.feed(format!("\x1b[2m{}\x1b[0m\r\n\x1b[2m{typed}\x1b[0m\r\n", countdown_text(COUNTDOWN.as_secs())).as_bytes());
     t.line(line).map_or(0, |r| r.id)
 }
 
@@ -475,13 +478,15 @@ mod tests {
     #[test]
     fn notice_rewrites_in_place() {
         let mut t = Terminal::new(40, 6);
-        let id = print_notice(&mut t);
+        let id = print_notice(&mut t, "sh /tmp/x/run.sh");
         t.feed(b"$ ");
         rewrite_notice(&mut t, id, &countdown_text(1));
         let both = |t: &Terminal| t.line(0).unwrap().text() + &t.line(1).unwrap().text();
         assert_eq!(both(&t), countdown_text(1));
         rewrite_notice(&mut t, id, CANCELLED);
         assert_eq!(both(&t), CANCELLED);
-        assert_eq!(t.line(2).unwrap().text(), "$");
+        // What will be typed is on the row below, and stays there.
+        assert_eq!(t.line(2).unwrap().text(), "sh /tmp/x/run.sh");
+        assert_eq!(t.line(3).unwrap().text(), "$");
     }
 }

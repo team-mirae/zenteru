@@ -216,6 +216,10 @@ pub fn draw(app: &mut App, wid: &str) {
     let App { renderer, windows, sessions, panels, settings_ui, .. } = app;
     let win = &mut windows[wi];
     win.dirty = false;
+    // Frames keep the display's frame time apart, counted from when one
+    // is begun: a little slower than the display, never faster.
+    let interval = win.handle.frame_interval();
+    win.next_frame = started + interval;
     let l: Layout = win.layout.clone();
     if l.w < 10.0 || l.h < 10.0 {
         return;
@@ -1053,7 +1057,12 @@ pub fn draw(app: &mut App, wid: &str) {
     }
     renderer.stats.frames += 1;
     renderer.stats.build_ns += started.elapsed().as_nanos() as u64;
-    win.handle.present(renderer, &f, (l.w, l.h), std::mem::take(&mut win.unseen));
+    let waited = win.handle.present(renderer, &f, (l.w, l.h), std::mem::take(&mut win.unseen));
+    // Made to wait for a drawable: the display has frames of ours queued.
+    // Leave one beat out, so that it catches up and the next ones don't wait.
+    if waited * 4 > interval {
+        win.next_frame = std::time::Instant::now() + interval * 2;
+    }
     renderer.recycle(f);
 }
 

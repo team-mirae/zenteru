@@ -1,8 +1,10 @@
 //! AppKit plumbing: the terminal view (keyboard with full IME support via
 //! NSTextInputClient, mouse, Chrome-style tab dragging, drag & drop), the
-//! window and application delegates, menus and the frame timer.
+//! window and application delegates, menus and the main loop.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -15,17 +17,17 @@ use objc2_app_kit::{
     NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
     NSWindowTabbingMode, NSWindowButton, NSWindowOrderingMode, NSWindowCollectionBehavior, NSAutoresizingMaskOptions,
 };
-use objc2_core_foundation::CGSize;
+use objc2_core_foundation::{CFAbsoluteTimeGetCurrent, CFRetained, CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFRunLoopTimer, CGSize, kCFRunLoopCommonModes};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
-    NSTimer, NSRunLoop, NSRunLoopCommonModes, NSUInteger, NSNotFound, NSUserDefaults, NSURL,
+    NSUInteger, NSNotFound, NSUserDefaults, NSURL,
 };
 use objc2_quartz_core::CAMetalLayer;
 
 use zenteru_term::input::{Key, Mods, MouseAction, MouseButton};
 use zenteru_term::json::Json;
 
-use crate::app::{App, Focus, TabDrag};
+use crate::app::{App, Due, Focus, TabDrag};
 use crate::render::{Frame, Renderer};
 
 thread_local! {
@@ -132,14 +134,22 @@ impl WinHandle {
         self.window.occlusionState().contains(NSWindowOcclusionState::Visible)
     }
 
+    /// How long the window's display shows one frame for: drawing it more
+    /// often than that only makes frames nobody sees.
+    pub fn frame_interval(&self) -> Duration {
+        let fps = self.window.screen().map_or(60, |s| s.maximumFramesPerSecond());
+        Duration::from_secs_f64(1.0 / fps.clamp(30, 240) as f64)
+    }
+
     /// Screen frame in points (x, y from bottom-left, w, h).
     pub fn frame(&self) -> (f64, f64, f64, f64) {
         let f = self.window.frame();
         (f.origin.x, f.origin.y, f.size.width, f.size.height)
     }
 
-    pub fn present(&self, r: &mut Renderer, f: &Frame, size: (f32, f32), since: u64) {
-        r.render(&self.layer, f, size, since);
+    /// Draws the frame; the time spent waiting for a drawable.
+    pub fn present(&self, r: &mut Renderer, f: &Frame, size: (f32, f32), since: u64) -> Duration {
+        r.render(&self.layer, f, size, since)
     }
 
     /// Make the window see-through, with what is behind it blurred, or
@@ -495,7 +505,7 @@ fn resized_frame(f0: NSRect, edges: u8, (dx, dy): (f64, f64), min: NSSize, top_m
 }
 
 /// Follow the pointer until the button is released, like AppKit's own live
-/// resize: a nested loop, with the tick timer (common modes) still drawing.
+/// resize: a nested loop, with the main loop (common modes) still drawing.
 fn resize_drag(window: &NSWindow, edges: u8, down: &NSEvent) {
     let mtm = mtm();
     let app = NSApplication::sharedApplication(mtm);
@@ -1464,7 +1474,7 @@ impl WinDelegate {
 }
 
 // ---------------------------------------------------------------------
-// Application delegate, menus, timer
+// Application delegate, menus
 // ---------------------------------------------------------------------
 
 define_class!(
@@ -1491,10 +1501,7 @@ define_class!(
             });
             LAUNCHED.with(|l| l.set(true));
             install_close_monitor();
-            let timer = unsafe {
-                NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(1.0 / 120.0, self, sel!(tick:), None, true)
-            };
-            unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+            start_loop();
             let app = NSApplication::sharedApplication(mtm());
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
@@ -1535,18 +1542,6 @@ define_class!(
     }
 
     impl AppDelegate {
-        #[unsafe(method(tick:))]
-        fn tick(&self, _t: &NSTimer) {
-            with_app(|a| {
-                run_deferred(a);
-                a.tick();
-                if a.windows.is_empty() && a.quit_when_empty() {
-                    NSApplication::sharedApplication(mtm()).terminate(None);
-                }
-            });
-            quit_if_requested();
-        }
-
         #[unsafe(method(builtin:))]
         fn builtin(&self, sender: &NSMenuItem) {
             let name = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default();
@@ -1581,6 +1576,142 @@ define_class!(
         }
     }
 );
+
+// ---------------------------------------------------------------------
+// The main loop
+// ---------------------------------------------------------------------
+//
+// Nothing runs on a clock while nothing happens. `App::tick` runs when
+// there is work for it (`App::due`), and that is looked for whenever
+// something could have made some: each time the run loop comes round (an
+// observer: every event handled on this thread), when a reader thread or
+// an API connection wakes the run loop (`wake`, `wake_service`), and when
+// the one timer fires, which is always set to the next thing due by the
+// clock. Ticks keep a frame's time apart and each window is drawn no more
+// often than its display shows frames, so a flood costs one tick and one
+// frame per refresh and nothing waits in nextDrawable. Work that has only
+// just turned up waits `COALESCE` before its tick, for the rest of it: a
+// key's echo, the other chunks of a repaint.
+
+/// How long newly found work waits for the tick that does it.
+const COALESCE: Duration = Duration::from_millis(2);
+
+/// A connection or a job's thread left something for `App::service`.
+static SERVICE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static TIMER: RefCell<Option<CFRetained<CFRunLoopTimer>>> = const { RefCell::new(None) };
+    /// What the timer is set to (it isn't set again to the same).
+    static ARMED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Since when work has been waiting for its tick.
+    static WAITING: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// `pump` is running: a tick's alert spins the run loop inside it.
+    static PUMPING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Have the main loop look for work. Callable from any thread.
+pub fn wake() {
+    if let Some(rl) = CFRunLoop::main() {
+        rl.wake_up();
+    }
+}
+
+/// The same, for what `App::service` handles at once: an API request, a
+/// finished background job.
+pub fn wake_service() {
+    SERVICE.store(true, Ordering::Release);
+    wake();
+}
+
+fn start_loop() {
+    unsafe extern "C-unwind" fn observed(_: *mut CFRunLoopObserver, _: CFRunLoopActivity, _: *mut std::ffi::c_void) {
+        pump();
+    }
+    unsafe extern "C-unwind" fn fired(_: *mut CFRunLoopTimer, _: *mut std::ffi::c_void) {
+        ARMED.set(None);
+        pump();
+    }
+    let Some(rl) = CFRunLoop::main() else { return };
+    let modes = unsafe { kCFRunLoopCommonModes };
+    // Before sources as well as before waiting: a stream of events can
+    // keep the run loop from ever getting as far as waiting.
+    let when = CFRunLoopActivity::BeforeSources.0 | CFRunLoopActivity::BeforeWaiting.0;
+    let observer = unsafe { CFRunLoopObserver::new(None, when, true, 0, Some(observed), std::ptr::null_mut()) };
+    rl.add_observer(observer.as_deref(), modes);
+    // One timer, moved from deadline to deadline; left alone it never fires.
+    let never = 1e10;
+    let timer = unsafe { CFRunLoopTimer::new(None, CFAbsoluteTimeGetCurrent() + never, never, 0, 0, Some(fired), std::ptr::null_mut()) };
+    rl.add_timer(timer.as_deref(), modes);
+    TIMER.with(|t| *t.borrow_mut() = timer);
+    // The observer lives as long as the app.
+    std::mem::forget(observer);
+}
+
+/// Set the timer to fire at `at`.
+fn arm(at: Instant) {
+    if ARMED.replace(Some(at)) == Some(at) {
+        return;
+    }
+    let wait = at.saturating_duration_since(Instant::now()).as_secs_f64();
+    TIMER.with(|t| {
+        if let Some(t) = t.borrow().as_ref() {
+            t.set_next_fire_date(CFAbsoluteTimeGetCurrent() + wait);
+        }
+    });
+}
+
+/// Look for work: do what is due, and set the timer for what comes next.
+fn pump() {
+    if PUMPING.replace(true) {
+        return;
+    }
+    pump_once();
+    PUMPING.set(false);
+}
+
+fn pump_once() {
+    if SERVICE.swap(false, Ordering::AcqRel) && with_app(|a| a.service()).is_none() {
+        // The app is busy (re-entered from one of its own calls): later.
+        SERVICE.store(true, Ordering::Release);
+        return;
+    }
+    let mut ticked = false;
+    loop {
+        let now = Instant::now();
+        let deferred = DEFERRED.with(|d| !d.borrow().is_empty());
+        let Some(due) = with_app(|a| a.due(now)) else { return };
+        let ready = match due {
+            Due::Work(at) => at,
+            Due::Later(_) if deferred => now,
+            Due::Later(at) => {
+                WAITING.set(None);
+                arm(at);
+                return;
+            }
+        };
+        let since = WAITING.get().unwrap_or(now);
+        WAITING.set(Some(since));
+        let at = ready.max(since + COALESCE);
+        if ticked || now < at {
+            arm(at);
+            return;
+        }
+        WAITING.set(None);
+        tick();
+        ticked = true;
+    }
+}
+
+fn tick() {
+    with_app(|a| {
+        run_deferred(a);
+        a.tick();
+        if a.windows.is_empty() && a.quit_when_empty() {
+            NSApplication::sharedApplication(mtm()).terminate(None);
+        }
+    });
+    quit_if_requested();
+}
 
 /// Plain ⌘W / ⌘Q (no ⇧, ⌃ or ⌥): which close it is.
 fn close_kind(e: &NSEvent) -> Option<crate::close_guard::Kind> {

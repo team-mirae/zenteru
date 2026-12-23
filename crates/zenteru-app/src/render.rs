@@ -679,14 +679,16 @@ impl Renderer {
 
     /// `since`: when the oldest output this frame shows for the first time
     /// arrived (`media_ns`; 0: it shows nothing new from a program).
-    pub fn render(&mut self, layer: &CAMetalLayer, frame: &Frame, size: (f32, f32), since: u64) {
+    /// Returns how long it waited for a drawable.
+    pub fn render(&mut self, layer: &CAMetalLayer, frame: &Frame, size: (f32, f32), since: u64) -> std::time::Duration {
         let t0 = std::time::Instant::now();
         let drawable = layer.nextDrawable();
-        let waited = t0.elapsed().as_nanos() as u64;
+        let blocked = t0.elapsed();
+        let waited = blocked.as_nanos() as u64;
         self.stats.drawable_ns += waited;
         self.stats.drawable_max_ns = self.stats.drawable_max_ns.max(waited);
         self.stats.insts = frame.insts.len() as u64;
-        let Some(drawable) = drawable else { return };
+        let Some(drawable) = drawable else { return blocked };
         if let Some(cmd) = self.encode(&drawable.texture(), frame, size) {
             let d: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
             if since != 0 && debugging() {
@@ -711,6 +713,7 @@ impl Renderer {
             }
         }
         self.stats.render_ns += t0.elapsed().as_nanos() as u64;
+        blocked
     }
 
     /// One render pass that draws `frame` into `texture`, ready to commit.

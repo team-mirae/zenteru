@@ -143,8 +143,11 @@ impl Session {
                         if !resp.is_empty() {
                             let _ = tx2.send(resp);
                         }
-                        dirty2.store(true, Ordering::Release);
-                        woke();
+                        // One call for all the output between two looks
+                        // at `dirty`: a flood doesn't wake anyone per read.
+                        if !dirty2.swap(true, Ordering::AcqRel) {
+                            woke();
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -158,9 +161,10 @@ impl Session {
         Ok(Session { id: c.id, term, pty: p, tx, dir: c.dir, exited, dirty, wake, shell: shell_name, env_names: Vec::new(), history: Vec::new() })
     }
 
-    /// Have `wake` called from the reader thread each time it has set
-    /// `dirty` (the program printed) or `exited`. The first call wins.
-    /// Output from before this was called is told by `dirty` alone.
+    /// Have `wake` called from the reader thread when the program printed
+    /// and `dirty` was clear (so once, until whoever clears it has looked),
+    /// and when the session ends. The first call wins. Output from before
+    /// this was called is told by `dirty` alone.
     pub fn on_output(&self, wake: crate::Waker) {
         let _ = self.wake.set(wake);
     }

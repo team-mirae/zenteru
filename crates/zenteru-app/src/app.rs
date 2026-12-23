@@ -32,6 +32,22 @@ pub const TRAFFIC_LIGHTS_PT: f64 = 78.0;
 pub const BAR_GRIP_PT: f64 = 64.0;
 /// How long a tab that isn't showing wears 🔔 after its bell rang.
 pub const BELL_SHOWN: Duration = Duration::from_millis(1200);
+/// After something happened, `tick` runs a few more times, this long
+/// after it. The tty's modes change without an event to say so: a
+/// password prompt turns echo off, and on again once it has its line.
+const SETTLE: [Duration; 4] = [Duration::from_millis(16), Duration::from_millis(66), Duration::from_millis(250), Duration::from_secs(1)];
+
+/// The least time between two ticks (the timer this replaced ran at 120 Hz).
+const TICK_MIN: Duration = Duration::from_micros(8333);
+
+/// What the main loop (view.rs) is to do about `App::tick`.
+pub enum Due {
+    /// There is work for it, no earlier than this (ticks and frames are
+    /// paced).
+    Work(Instant),
+    /// Nothing until the clock says this.
+    Later(Instant),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -190,6 +206,9 @@ pub struct Win {
     /// When the oldest output of the active tab that no frame has shown
     /// yet arrived (`render::media_ns`; 0: all of it is on screen).
     pub unseen: u64,
+    /// Its display has no use for another frame before this (`ui::draw`
+    /// sets it, a frame's time ahead).
+    pub next_frame: Instant,
     /// A selection drag in the panel input is in progress.
     pub panel_drag: bool,
     /// Dragging the panel's edge: (pointer x at press in px, width pt at press).
@@ -462,6 +481,15 @@ pub struct App {
     jobs_rx: std::sync::mpsc::Receiver<JobDone>,
     last_screen_emit: Instant,
     screen_emit_due: Vec<String>,
+    /// When `tick` last ran: the next one keeps its distance (`due`).
+    ticked: Instant,
+    /// When the status bar's clock next shows another minute.
+    minute_at: Instant,
+    /// Something happened since the last tick (output, typing, a request):
+    /// the `SETTLE` ticks start over.
+    stirred: bool,
+    /// Since when things are settling, and the `SETTLE` tick that is next.
+    settle: (Instant, usize),
 }
 
 /// A background job finished: where it was started, what came of it, and
@@ -494,7 +522,11 @@ impl App {
         let cookie = zenteru_term::api::random_cookie();
         let jobs = std::sync::mpsc::channel();
         let api = match ApiServer::start(&rt, cookie.clone(), zenteru_text::brand::VERSION) {
-            Ok(a) => Some(a),
+            Ok(a) => {
+                // Requests are answered as they arrive (`service`).
+                a.on_incoming(Arc::new(crate::view::wake_service));
+                Some(a)
+            }
             Err(e) => {
                 eprintln!("zenteru: plugin API unavailable: {e}");
                 None
@@ -553,6 +585,10 @@ impl App {
             splash_pending: std::env::var("ZENTERU_SPLASH").map_or(splash_on, |v| v != "0"),
             last_screen_emit: Instant::now(),
             screen_emit_due: Vec::new(),
+            ticked: Instant::now(),
+            minute_at: Instant::now(),
+            stirred: true,
+            settle: (Instant::now(), 0),
         }
     }
 
@@ -609,6 +645,7 @@ impl App {
             hits: Hits::default(),
             dirty: true,
             unseen: 0,
+            next_frame: Instant::now(),
             panel_drag: false,
             panel_resize: None,
             edge_hover: false,
@@ -661,6 +698,7 @@ impl App {
             let fresh = fresh.clone();
             Arc::new(move || {
                 let _ = fresh.compare_exchange(0, crate::render::media_ns(), Ordering::AcqRel, Ordering::Relaxed);
+                crate::view::wake();
             })
         });
         self.sessions.insert(
@@ -824,6 +862,7 @@ impl App {
                     hits: Hits::default(),
                     dirty: true,
                     unseen: 0,
+                    next_frame: Instant::now(),
                     panel_drag: false,
                             panel_resize: None,
                     edge_hover: false,
@@ -939,36 +978,34 @@ impl App {
 
     // ---- the main loop ------------------------------------------------
 
+    // Nothing here runs unless there is a reason to (see "The main loop"
+    // in view.rs). Whatever changes the picture must be one of:
+    // - a dirty window (`Win::dirty`), set by whatever changed it on the
+    //   main thread: keys, the mouse, the IME, focus, resizing, commands,
+    //   settings, panels, API handlers;
+    // - a dirty session (`Session::dirty`): the reader thread wakes the
+    //   loop when it sets it, the main thread sets it for its own changes
+    //   (scrolling, the selection, a countdown's line);
+    // - a request or a finished job (`service`, woken by their threads);
+    // - time: `next_deadline` names the next of the clock's minute, a
+    //   fading notice, a call's timeout, a countdown's second, a bell
+    //   wearing off, held-back screen_update events and the `SETTLE` ticks;
+    // - a frame that asks for another (the bell's flash) leaves its window
+    //   dirty.
+    // `due` turns these into when to run `tick`.
+
     pub fn tick(&mut self) {
         let started = Instant::now();
-        self.tick_inner();
+        self.ticked = started;
+        self.tick_inner(started);
         self.renderer.stats.ticks += 1;
         self.renderer.stats.tick_ns += started.elapsed().as_nanos() as u64;
     }
 
-    fn tick_inner(&mut self) {
+    /// What doesn't wait for a tick: API requests are answered as they
+    /// arrive, and a finished background job becomes its notice.
+    pub fn service(&mut self) {
         self.poll_api();
-        self.poll_sessions();
-        self.expire_waits();
-        self.run_countdowns();
-        // The status bar clock: redraw when the minute turns.
-        let (_, minute) = crate::clock::now();
-        if minute != self.last_minute {
-            self.last_minute = minute;
-            self.windows.iter_mut().for_each(|w| w.dirty = true);
-        }
-        let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
-        for id in ids {
-            let needs = {
-                let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
-                // A window nobody can see is not drawn: it stays dirty, and
-                // the first tick after it shows again draws it.
-                (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible()
-            };
-            if needs {
-                crate::ui::draw(self, &id);
-            }
-        }
         // Background job results → notices next to where they started.
         while let Ok(j) = self.jobs_rx.try_recv() {
             match j.result {
@@ -979,6 +1016,102 @@ impl App {
             if let Some(w) = self.win(&j.window) {
                 w.dirty = true;
             }
+        }
+    }
+
+    /// When `tick` has something to do.
+    pub fn due(&self, now: Instant) -> Due {
+        // Whatever asks, ticks keep this far apart.
+        let floor = self.ticked + TICK_MIN;
+        let mut work: Option<Instant> = None;
+        let mut want = |at: Instant| work = Some(work.map_or(at, |w| w.min(at)));
+        // A dirty window is drawn when its display can show another frame.
+        // One nobody can see waits, dirty, until it shows again.
+        let frame = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| w.next_frame.max(floor)).min();
+        if let Some(at) = frame {
+            want(at);
+        }
+        // What a session printed is looked at when its window can draw it
+        // (where nobody sees it, as often as ticks go).
+        for (sid, s) in self.sessions.iter().filter(|(_, s)| s.s.dirty.load(Ordering::Acquire)) {
+            let shows = self.windows.iter().find(|w| w.id == s.window_id && w.active_session() == Some(sid.as_str()) && w.handle.is_visible());
+            want(shows.map_or(floor, |w| w.next_frame.max(floor)));
+        }
+        let next = self.next_deadline();
+        if next <= now || self.quit_requested || (self.windows.is_empty() && self.quit_when_empty()) || !self.pending_alerts.is_empty() {
+            want(floor);
+        }
+        work.map_or(Due::Later(next), Due::Work)
+    }
+
+    /// The next thing that happens by the clock alone.
+    fn next_deadline(&self) -> Instant {
+        let mut at = self.minute_at;
+        let mut by = |t: Instant| at = at.min(t);
+        // ZENTERU_HEARTBEAT=1 keeps ticking whatever happens, as the timer
+        // this loop replaced did: if something only redraws with it set,
+        // a source of change is missing from the list above.
+        static HEARTBEAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HEARTBEAT.get_or_init(|| std::env::var_os("ZENTERU_HEARTBEAT").is_some()) {
+            by(self.ticked + TICK_MIN);
+        }
+        self.calls.values().for_each(|c| by(c.deadline));
+        self.shell_waiters.iter().for_each(|w| by(w.deadline));
+        if let Some(t) = self.notices.next_expiry() {
+            by(t);
+        }
+        for s in self.sessions.values() {
+            // A clicked script's countdown shows the seconds left.
+            if let Some(c) = &s.countdown {
+                by(c.started + Duration::from_secs(c.started.elapsed().as_secs() + 1));
+            }
+            if let Some(b) = s.bell {
+                by(b + BELL_SHOWN);
+            }
+        }
+        if !self.screen_emit_due.is_empty() {
+            by(self.last_screen_emit + Duration::from_millis(34));
+        }
+        if let Some(d) = SETTLE.get(self.settle.1) {
+            by(self.settle.0 + *d);
+        }
+        at
+    }
+
+    fn tick_inner(&mut self, now: Instant) {
+        self.service();
+        self.poll_sessions();
+        self.expire_waits();
+        self.run_countdowns();
+        // The status bar clock: redraw when the minute turns.
+        let (_, minute) = crate::clock::now();
+        if minute != self.last_minute || now >= self.minute_at {
+            if minute != self.last_minute {
+                self.windows.iter_mut().for_each(|w| w.dirty = true);
+            }
+            self.last_minute = minute;
+            // A moment into the next minute, so that it has surely begun.
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            self.minute_at = now + Duration::from_secs_f64(60.0 - secs % 60.0 + 0.02);
+        }
+        let ids: Vec<String> = self.windows.iter().map(|w| w.id.clone()).collect();
+        for id in ids {
+            let needs = {
+                let Some(w) = self.windows.iter().find(|w| w.id == id) else { continue };
+                // A window nobody can see is not drawn: it stays dirty, and
+                // the first tick after it shows again draws it. Nor is one
+                // drawn more often than its display shows frames.
+                (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible() && now >= w.next_frame
+            };
+            if needs {
+                crate::ui::draw(self, &id);
+            }
+        }
+        if std::mem::take(&mut self.stirred) {
+            self.settle = (now, 0);
+        }
+        while SETTLE.get(self.settle.1).is_some_and(|d| self.settle.0 + *d <= now) {
+            self.settle.1 += 1;
         }
         for wid in self.notices.expire(Instant::now()) {
             if let Some(w) = self.win(&wid) {
@@ -992,6 +1125,27 @@ impl App {
                 if let Some(api) = &self.api {
                     api.reply(conn, &id, Ok(Json::obj().with("index", idx)));
                 }
+            }
+        }
+    }
+
+    /// Password mode: echo off + canonical input (or a raw secret prompt).
+    /// The tty doesn't say when that changes, so this asks it: at every
+    /// tick, and before anything that goes by it (typing, an API request).
+    fn sync_password_mode(&mut self, sid: &str) {
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let pw = s.s.password_mode() || s.raw_pw;
+        if pw != s.pwd.active {
+            if !pw {
+                s.pwd.wipe();
+            }
+            s.pwd.active = pw;
+            let w = s.window_id.clone();
+            if let Some(api) = &self.api {
+                api.emit("password_mode", Some(sid), Json::obj().with("session_id", sid).with("active", pw));
+            }
+            if let Some(win) = self.windows.iter_mut().find(|x| x.id == w) {
+                win.dirty = true;
             }
         }
     }
@@ -1015,21 +1169,9 @@ impl App {
                 let ev = t.take_events();
                 (ev, t.prompt.phase, t.prompt.command.clone(), t.prompt.exit_status, t.prompt.cwd.clone())
             };
-            // Password mode: echo off + canonical input.
-            let pw = s.s.password_mode() || s.raw_pw;
-            if pw != s.pwd.active {
-                if !pw {
-                    s.pwd.wipe();
-                }
-                s.pwd.active = pw;
-                let w = s.window_id.clone();
-                if let Some(api) = &self.api {
-                    api.emit("password_mode", Some(&sid), Json::obj().with("session_id", sid.as_str()).with("active", pw));
-                }
-                if let Some(win) = self.windows.iter_mut().find(|x| x.id == w) {
-                    win.dirty = true;
-                }
-            }
+            self.sync_password_mode(&sid);
+            let Some(s) = self.sessions.get_mut(&sid) else { continue };
+            let pw = s.pwd.active;
             // The flag is taken here for every tab, and the window marked
             // for a redraw instead: output that lands between this check and
             // the draw would otherwise be drawn but never checked (the
@@ -1037,6 +1179,7 @@ impl App {
             let changed = s.s.dirty.swap(false, Ordering::AcqRel);
             if changed {
                 printed.push((s.window_id.clone(), s.tab_id.clone(), s.fresh.swap(0, Ordering::AcqRel)));
+                self.stirred = true;
             }
             // The bell on a tab's title goes away by itself.
             if s.bell.is_some_and(|b| b.elapsed() >= BELL_SHOWN) {
@@ -1241,6 +1384,7 @@ impl App {
             return self.settings_key(wid, &key, mods);
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return true };
+        self.sync_password_mode(&sid);
 
         // Any key cancels a clicked script's countdown (and is spent on it).
         if let Some(c) = self.sessions.get_mut(&sid).and_then(|s| s.countdown.take()) {
@@ -1699,6 +1843,7 @@ impl App {
     pub fn open_agent(&mut self, wid: &str) {
         let password = {
             let sid = self.win(wid).and_then(|w| w.active_session()).map(String::from);
+            sid.iter().for_each(|sid| self.sync_password_mode(sid));
             sid.and_then(|sid| self.sessions.get(&sid)).is_some_and(|s| s.pwd.active)
         };
         let Some(w) = self.win(wid) else { return };
@@ -1829,6 +1974,7 @@ impl App {
             let result = crate::music::run(&line);
             let retry = result.as_ref().err().filter(|e| !crate::music::is_usage(e)).map(|_| crate::notices::NoticeAction::RetryMusic(line.trim().to_string()));
             let _ = tx.send(JobDone { window: wid, tab, result, retry, fade: false });
+            crate::view::wake_service();
         });
     }
 
@@ -1860,6 +2006,7 @@ impl App {
             return;
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
+        self.sync_password_mode(&sid);
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.preedit.clear();
             s.menu = None;
@@ -1894,6 +2041,8 @@ impl App {
     /// Bytes typed by the user: scroll to bottom, clear selection, queue
     /// behind a pending completion.
     pub fn send_user(&mut self, sid: &str, bytes: &[u8]) {
+        self.stirred = true;
+        self.sync_password_mode(sid);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.comp_pending.is_some() {
             s.queued.push(bytes.to_vec());
@@ -2572,6 +2721,7 @@ impl App {
                 Err(e) => Err(format!("couldn't open {label}: {e}")),
             };
             let _ = tx.send(JobDone { window: wid, tab, result: r, retry: None, fade: true });
+            crate::view::wake_service();
         });
     }
 
@@ -2886,6 +3036,7 @@ impl App {
             return;
         }
         let Some(sid) = self.win(wid).and_then(|w| w.active_session()).map(String::from) else { return };
+        self.sync_password_mode(&sid);
         let Some(s) = self.sessions.get_mut(&sid) else { return };
         if s.pwd.active {
             // A password field: type it (one line) into the hidden field.
@@ -3021,6 +3172,10 @@ impl App {
         let Some(api) = &self.api else { return };
         let incoming = api.poll();
         if !incoming.is_empty() {
+            self.stirred = true;
+            // Requests go by password mode (send_text, get_screen).
+            let sids: Vec<String> = self.sessions.keys().cloned().collect();
+            sids.iter().for_each(|sid| self.sync_password_mode(sid));
             // Registrations may have changed: the settings page shows them.
             self.windows.iter_mut().filter(|w| w.on_settings()).for_each(|w| w.dirty = true);
         }

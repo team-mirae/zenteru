@@ -28,7 +28,32 @@ pub fn set(key: &str, value: impl Into<Json>) -> std::io::Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&p, s.to_string())
+    write_whole(&p, &s.to_string())
+}
+
+/// All of `text` or the file as it was: written to a file beside it, synced
+/// and renamed over it. Writing in place cuts the file to nothing first, and
+/// a crash, a full disk or a second zenteru reading at that moment finds
+/// half a file, which loads as no settings at all (and the next change
+/// then saves only itself). A link in the file's place (settings kept with
+/// one's dotfiles) is written through, and the file keeps its mode.
+fn write_whole(p: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let target = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mode = std::fs::metadata(&target).map_or(0o644, |m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777);
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = target.with_file_name(name);
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    let done = written.and_then(|_| std::fs::rename(&tmp, &target));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 pub const FONT_MIN: f64 = 9.0;
@@ -172,6 +197,42 @@ pub fn on_off(arg: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_is_replaced_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("zenteru-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("dotfiles")).unwrap();
+        let names = |dir: &std::path::Path| {
+            let mut n: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        // New, then replaced; its mode is kept and nothing is left beside it.
+        let f = d.join("settings.json");
+        write_whole(&f, "{\"a\":1}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_whole(&f, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"a\":2}");
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(names(&d), ["dotfiles", "settings.json"]);
+        // A link stays a link: what it points at gets the text.
+        let real = d.join("dotfiles/zenteru.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(&real, &f).unwrap();
+        write_whole(&f, "{\"a\":3}").unwrap();
+        assert!(std::fs::symlink_metadata(&f).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\":3}");
+        assert_eq!(names(&d.join("dotfiles")), ["zenteru.json"]);
+        // A write that can't be made leaves the old text.
+        std::fs::set_permissions(d.join("dotfiles"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(write_whole(&f, "{\"a\":4}").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\":3}");
+        std::fs::set_permissions(d.join("dotfiles"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn font_sizes() {

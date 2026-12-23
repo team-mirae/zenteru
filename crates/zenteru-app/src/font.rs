@@ -358,6 +358,9 @@ pub struct UiRaster {
     pub raster: Raster,
     /// Advance width of the drawn line, in pixels.
     pub width: f32,
+    /// The text fitted in `max_w` and was not cut: its width. The raster
+    /// is then the same for any `max_w` that is no smaller.
+    pub whole: Option<f64>,
 }
 
 /// SF Pro (the system UI font) at `size_px`.
@@ -412,6 +415,7 @@ impl Fonts {
                 .map(|a| unsafe { CTLine::with_attributed_string(&a) })
         };
         let full = mk(text)?;
+        let full_w = unsafe { full.typographic_bounds(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         let token = mk("…");
         let line = unsafe { full.truncated_line(max_w, objc2_core_text::CTLineTruncationType::End, token.as_deref()) }.unwrap_or(full);
         let (mut asc, mut desc, mut lead): (CGFloat, CGFloat, CGFloat) = (0.0, 0.0, 0.0);
@@ -436,7 +440,7 @@ impl Fonts {
         unsafe { line.draw(&ctx) };
         drop(ctx);
         let raster = trim(Raster { w: w as u32, h: h as u32, left: -(pad as i32), top: -(pad as i32), data, color: true });
-        Some(UiRaster { raster, width: width as f32 })
+        Some(UiRaster { raster, width: width as f32, whole: (full_w <= max_w).then_some(full_w) })
     }
 }
 

@@ -7,6 +7,12 @@ pub fn char_width(c: char) -> usize {
     if (c as u32) < 0x7f {
         return if (c as u32) < 0x20 { 0 } else { 1 };
     }
+    // Hangul syllables, kana and the unified ideographs: two cells under
+    // either rule, and most of what is printed past ASCII here. Answered
+    // without the tables below (a test holds the two to the same answer).
+    if matches!(c as u32, 0xAC00..=0xD7A3 | 0x4E00..=0x9FFF | 0x3041..=0x3096 | 0x30A1..=0x30FA) {
+        return 2;
+    }
     let mut buf = [0u8; 4];
     let s = c.encode_utf8(&mut buf);
     // Combining marks and zero-width joiners report 0 from unicode-width.
@@ -30,6 +36,22 @@ fn is_zero_width(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ranges char_width answers directly are two cells wide by the
+    /// tables too, with ambiguous widths narrow or wide, and none of them
+    /// is a zero-width mark.
+    #[test]
+    fn zenkaku_ranges_match_the_tables() {
+        use unicode_width::UnicodeWidthStr;
+        for u in (0xAC00..=0xD7A3u32).chain(0x4E00..=0x9FFF).chain(0x3041..=0x3096).chain(0x30A1..=0x30FA) {
+            let c = char::from_u32(u).unwrap();
+            let mut buf = [0u8; 4];
+            let s: &str = c.encode_utf8(&mut buf);
+            assert!(!is_zero_width(c) && !crate::text::is_control(s), "U+{u:04X}");
+            assert_eq!((s.width(), s.width_cjk()), (2, 2), "U+{u:04X}");
+            assert_eq!(char_width(c), 2, "U+{u:04X}");
+        }
+    }
 
     #[test]
     fn widths() {

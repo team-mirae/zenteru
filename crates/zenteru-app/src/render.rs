@@ -8,6 +8,7 @@
 //!   colour emoji, drawn as is.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
@@ -150,6 +151,137 @@ struct GlyphEntry {
     color: bool,
 }
 
+/// What a glyph raster is of. `id` is a code point (nearly every cell is
+/// one) or, from `CLUSTER` up, the number given to a longer cluster in
+/// `Renderer::clusters`: three integers to hash for each cell of a frame,
+/// where a String was allocated and hashed before.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct GlyphKey {
+    id: u64,
+    cells: u32,
+    /// `Renderer::key` of the scale, and the style in the low two bits.
+    scale_style: u32,
+}
+
+/// Cluster ids start past the last code point.
+const CLUSTER: u64 = 0x11_0000;
+
+/// Hashes a `GlyphKey` by multiplying and rotating, as rustc does its
+/// own integer keys. SipHash, the default, is made for keys an attacker
+/// picks; over these it was a quarter of building a frame.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        // The table reads both ends of this; a product's low bits are its weakest.
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32);
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = self.0.wrapping_add(v).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+}
+
+/// Where rasters go in the atlas. Glyphs are packed in shelves from the
+/// top down; what comes and goes (UI text, which is a new raster for
+/// every new title, and panel images, one for every size) from the bottom
+/// up. So the second kind can be dropped when it has filled its end
+/// without one glyph being drawn again.
+struct Shelves {
+    size: u32,
+    /// The open shelf of glyphs: (next x, its top row, its height). Each
+    /// raster's top is the shelf's top.
+    top: (u32, u32, u32),
+    /// The open shelf at the other end: (next x, the row under it, its
+    /// height). Each raster's bottom is the shelf's bottom.
+    bottom: (u32, u32, u32),
+}
+
+impl Shelves {
+    fn new(size: u32) -> Self {
+        Shelves { size, top: (0, 0, 0), bottom: (0, size, 0) }
+    }
+
+    /// A place for a glyph raster of `w` × `h` (no larger than the
+    /// atlas), or None when the glyphs have reached the other end.
+    fn glyph(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (mut x, mut y, mut height) = self.top;
+        if x + w > self.size {
+            (x, y, height) = (0, y + height, 0);
+        }
+        height = height.max(h);
+        if y + height + self.bottom.2 > self.bottom.1 {
+            return None;
+        }
+        self.top = (x + w, y, height);
+        Some((x, y))
+    }
+
+    /// The same at the other end.
+    fn other(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (mut x, mut floor, mut height) = self.bottom;
+        if x + w > self.size {
+            (x, floor, height) = (0, floor - height, 0);
+        }
+        height = height.max(h);
+        if self.top.1 + self.top.2 + height > floor {
+            return None;
+        }
+        self.bottom = (x + w, floor, height);
+        Some((x, floor - h))
+    }
+
+    fn no_others(&self) -> bool {
+        self.bottom == (0, self.size, 0)
+    }
+
+    fn clear_glyphs(&mut self) {
+        self.top = (0, 0, 0);
+    }
+
+    fn clear_others(&mut self) {
+        self.bottom = (0, self.size, 0);
+    }
+}
+
+/// One drawing of a line of UI text: how it was asked for, and its raster
+/// with the width drawn (None: nothing to draw).
+struct UiLine {
+    weight: UiWeight,
+    /// Size in tenths of a pixel.
+    size: u32,
+    color: [u8; 4],
+    /// `Renderer::key` of the scale.
+    scale: u32,
+    cut: Cut,
+    drawn: Option<(GlyphEntry, f32)>,
+}
+
+/// Whether a line of UI text was shortened to fit.
+enum Cut {
+    /// No: it fitted, at this width, and is the same raster wherever it
+    /// fits. A title is asked for at a new width with every step of a
+    /// window resize.
+    Whole(f64),
+    /// Cut for this width in whole pixels (or nothing to draw at it).
+    At(u32),
+}
+
+/// More glyph rasters than this are dropped whether or not the atlas has
+/// room: text that draws nothing takes none, and nothing else bounds it.
+const GLYPHS_MAX: usize = 1 << 17;
+
 /// Gradient span for glyph tinting: screen x range mapped to color → color2.
 #[derive(Clone, Copy, Debug)]
 pub struct Grad {
@@ -246,17 +378,30 @@ pub struct Renderer {
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     atlas: Retained<ProtocolObject<dyn MTLTexture>>,
     atlas_size: u32,
-    shelf_x: u32,
-    shelf_y: u32,
-    shelf_h: u32,
-    glyphs: HashMap<(String, Style, u32, u32), Option<GlyphEntry>>,
+    shelves: Shelves,
+    glyphs: HashMap<GlyphKey, Option<GlyphEntry>, BuildHasherDefault<KeyHasher>>,
+    /// Clusters of more than one code point (emoji sequences, combining
+    /// marks) by text, each with its glyph id.
+    clusters: HashMap<Box<str>, u64>,
+    /// The next cluster's id. Never reused: a raster may be filed under an
+    /// id after `clusters` was emptied.
+    next_cluster: u64,
+    /// A cell's cluster text is put together here, not in a new String.
+    scratch: String,
     /// Panel images scaled to a size: (image key, w px, h px).
     images: HashMap<(u64, u32, u32), Option<GlyphEntry>>,
     fonts: HashMap<u32, Fonts>,
-    /// SF Pro UI lines: (text, weight, size, max width, colour, scale).
-    ui: HashMap<(String, UiWeight, u32, u32, [u8; 4], u32), Option<(GlyphEntry, f32)>>,
+    /// SF Pro UI lines by text: each way a text was drawn, the latest last.
+    ui: HashMap<Box<str>, Vec<UiLine>>,
     /// UI font (ascent, descent) by size in tenths of a pixel.
     ui_metrics: HashMap<u32, (f32, f32)>,
+    /// Widths of UI text already measured: by text, then (weight, size in
+    /// pixels as bits, width).
+    ui_widths: HashMap<Box<str>, Vec<(UiWeight, u64, f32)>>,
+    /// The instance buffer of the last frame drawn, for the next one.
+    spare: Vec<Inst>,
+    /// How many times rasters have been dropped from the atlas.
+    epoch: u64,
     pub font_size: f64,
     /// The Latin font by name (settings: `latin font`); None: SF Mono.
     pub latin_font: Option<String>,
@@ -265,6 +410,9 @@ pub struct Renderer {
 /// Point size of UI text (tab titles, the window header, Settings). It
 /// doesn't follow the terminal's font size.
 pub const UI_PT: f64 = 13.0;
+
+/// How many strings' widths are remembered (see `ui_width_pt`).
+const UI_WIDTHS_MAX: usize = 4096;
 
 impl Renderer {
     pub fn new(font_size: f64) -> Renderer {
@@ -293,17 +441,46 @@ impl Renderer {
             pipeline,
             atlas,
             atlas_size,
-            shelf_x: 0,
-            shelf_y: 0,
-            shelf_h: 0,
-            glyphs: HashMap::new(),
+            shelves: Shelves::new(atlas_size),
+            glyphs: HashMap::default(),
+            clusters: HashMap::new(),
+            next_cluster: CLUSTER,
+            scratch: String::new(),
             images: HashMap::new(),
             fonts: HashMap::new(),
             ui: HashMap::new(),
             ui_metrics: HashMap::new(),
+            ui_widths: HashMap::new(),
+            spare: Vec::new(),
+            epoch: 0,
             font_size,
             latin_font: None,
         }
+    }
+
+    /// A frame to build into. It takes over the buffer of the last frame
+    /// given to `recycle`: a full screen is 6 MB of instances, which were
+    /// allocated, grown four times and freed again for every frame.
+    pub fn frame(&mut self, clear: Rgba) -> Frame {
+        let mut insts = std::mem::take(&mut self.spare);
+        if insts.capacity() == 0 {
+            return Frame::new(clear);
+        }
+        insts.clear();
+        Frame { insts, clear }
+    }
+
+    /// Changes whenever rasters are dropped from the atlas (it filled, or
+    /// `reset`). Instances queued before that point at where rasters were,
+    /// and other rasters are drawn there next: a frame built across a
+    /// change has to be built again before it is shown.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Keep a frame's buffer, once it has been drawn, for the next frame.
+    pub fn recycle(&mut self, f: Frame) {
+        self.spare = f.insts;
     }
 
     fn make_atlas(device: &ProtocolObject<dyn MTLDevice>, size: u32) -> Retained<ProtocolObject<dyn MTLTexture>> {
@@ -329,8 +506,7 @@ impl Renderer {
 
     /// Fonts (and cell metrics) for a backing scale factor.
     pub fn fonts(&mut self, scale: f64) -> &Fonts {
-        let size = self.font_size;
-        let latin = self.latin_font.clone();
+        let (size, latin) = (self.font_size, &self.latin_font);
         self.fonts.entry(Self::key(scale)).or_insert_with(|| Fonts::new(size, scale, latin.as_deref()))
     }
 
@@ -342,18 +518,56 @@ impl Renderer {
     /// Forget every font, glyph and image, so all are rasterized afresh.
     pub fn reset(&mut self) {
         self.fonts.clear();
+        self.ui_widths.clear();
+        self.drop_glyphs();
+        self.drop_others();
+    }
+
+    /// Forget every glyph raster: each is drawn again when next needed.
+    fn drop_glyphs(&mut self) {
+        self.epoch += 1;
         self.glyphs.clear();
+        self.clusters.clear();
+        self.shelves.clear_glyphs();
+    }
+
+    /// Forget the rasters of UI text and images, likewise.
+    fn drop_others(&mut self) {
+        self.epoch += 1;
         self.images.clear();
         self.ui.clear();
-        self.shelf_x = 0;
-        self.shelf_y = 0;
-        self.shelf_h = 0;
+        self.shelves.clear_others();
+    }
+
+    fn glyph_key(id: u64, style: Style, cells: u32, scale: f64) -> GlyphKey {
+        GlyphKey { id, cells, scale_style: Self::key(scale) << 2 | style as u32 }
     }
 
     fn glyph(&mut self, text: &str, style: Style, cells: u32, scale: f64) -> Option<GlyphEntry> {
-        let key = (text.to_string(), style, cells, Self::key(scale));
-        if let Some(g) = self.glyphs.get(&key) {
-            return *g;
+        let mut chars = text.chars();
+        let id = match (chars.next(), chars.next()) {
+            (Some(c), None) => c as u64,
+            _ => match self.clusters.get(text) {
+                Some(id) => *id,
+                None => {
+                    let id = self.next_cluster;
+                    self.next_cluster += 1;
+                    self.clusters.insert(text.into(), id);
+                    id
+                }
+            },
+        };
+        let key = Self::glyph_key(id, style, cells, scale);
+        match self.glyphs.get(&key) {
+            Some(g) => *g,
+            None => self.rasterize(key, text, style, cells, scale),
+        }
+    }
+
+    /// Draw a glyph into the atlas and remember it under `key`.
+    fn rasterize(&mut self, key: GlyphKey, text: &str, style: Style, cells: u32, scale: f64) -> Option<GlyphEntry> {
+        if self.glyphs.len() >= GLYPHS_MAX {
+            self.drop_glyphs();
         }
         let raster = {
             let fonts = self.fonts(scale);
@@ -363,7 +577,7 @@ impl Renderer {
             if r.w == 0 || r.h == 0 {
                 return None;
             }
-            let (x, y) = self.alloc(r.w + 1, r.h + 1)?;
+            let (x, y) = self.alloc(r.w + 1, r.h + 1, true)?;
             let region = MTLRegion { origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 }, size: MTLSize { width: r.w as usize, height: r.h as usize, depth: 1 } };
             unsafe {
                 self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
@@ -387,34 +601,65 @@ impl Renderer {
         entry
     }
 
-    /// Shelf packing; when the atlas is full it is cleared and refilled lazily.
-    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    /// A place in the atlas for a raster: among the glyphs, or at the
+    /// other end (see `Shelves`). When the two ends meet, UI text and
+    /// images are dropped first: a frame needs a handful of them, and
+    /// thousands of glyphs. Only if that makes no room are the glyphs
+    /// dropped too. Either way the rasters are made again as needed.
+    fn alloc(&mut self, w: u32, h: u32, glyph: bool) -> Option<(u32, u32)> {
         if w > self.atlas_size || h > self.atlas_size {
             return None;
         }
-        if self.shelf_x + w > self.atlas_size {
-            self.shelf_y += self.shelf_h;
-            self.shelf_x = 0;
-            self.shelf_h = 0;
+        let place = |s: &mut Shelves| if glyph { s.glyph(w, h) } else { s.other(w, h) };
+        if let Some(at) = place(&mut self.shelves) {
+            return Some(at);
         }
-        if self.shelf_y + h > self.atlas_size {
-            self.glyphs.clear();
-            self.images.clear();
-            self.ui.clear();
-            self.shelf_x = 0;
-            self.shelf_y = 0;
-            self.shelf_h = 0;
+        if !self.shelves.no_others() {
+            self.drop_others();
+            if let Some(at) = place(&mut self.shelves) {
+                return Some(at);
+            }
         }
-        let pos = (self.shelf_x, self.shelf_y);
-        self.shelf_x += w;
-        self.shelf_h = self.shelf_h.max(h);
-        Some(pos)
+        self.drop_glyphs();
+        place(&mut self.shelves)
     }
 
     /// Queue a glyph whose cell's top-left is at (x, y).
     #[allow(clippy::too_many_arguments)]
     pub fn push_glyph(&mut self, f: &mut Frame, text: &str, style: Style, cells: u32, x: f32, y: f32, color: Rgba, grad: Option<Grad>, scale: f64) {
         let Some(g) = self.glyph(text, style, cells, scale) else { return };
+        Self::glyph_inst(f, g, x, y, color, grad);
+    }
+
+    /// Queue the glyph of a terminal cell, given as the cell holds it (its
+    /// first code point, then the rest of its cluster if there is more),
+    /// so that a frame's cells need no String each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_cell(&mut self, f: &mut Frame, c: char, extra: Option<&str>, style: Style, cells: u32, x: f32, y: f32, color: Rgba, scale: f64) {
+        let g = match extra {
+            None => {
+                let key = Self::glyph_key(c as u64, style, cells, scale);
+                match self.glyphs.get(&key) {
+                    Some(g) => *g,
+                    None => self.rasterize(key, c.encode_utf8(&mut [0; 4]), style, cells, scale),
+                }
+            }
+            Some(rest) => {
+                let mut text = std::mem::take(&mut self.scratch);
+                text.clear();
+                text.push(c);
+                text.push_str(rest);
+                let g = self.glyph(&text, style, cells, scale);
+                self.scratch = text;
+                g
+            }
+        };
+        if let Some(g) = g {
+            Self::glyph_inst(f, g, x, y, color, None);
+        }
+    }
+
+    fn glyph_inst(f: &mut Frame, g: GlyphEntry, x: f32, y: f32, color: Rgba, grad: Option<Grad>) {
         let (color2, extra) = match grad {
             Some(gr) => (gr.to, [gr.x0, gr.x1, 0.0, 0.0]),
             None => (color, [0.0; 4]),
@@ -449,7 +694,7 @@ impl Renderer {
                     let rect = objc2_core_foundation::CGRect::new(objc2_core_foundation::CGPoint::new(0.0, 0.0), objc2_core_foundation::CGSize::new(w as f64, h as f64));
                     CGContext::draw_image(Some(&ctx), rect, Some(img));
                     drop(ctx);
-                    let (ax, ay) = self.alloc(w + 1, h + 1)?;
+                    let (ax, ay) = self.alloc(w + 1, h + 1, false)?;
                     let region = MTLRegion { origin: MTLOrigin { x: ax as usize, y: ay as usize, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
                     unsafe { self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(data.as_ptr() as *mut _).unwrap(), w as usize * 4) };
                     let sz = self.atlas_size as f32;
@@ -493,8 +738,26 @@ impl Renderer {
     }
 
     /// `ui_width` at another point size (the settings page's headings).
+    /// Measured once: laying a line out costs as much as a few hundred
+    /// cells, and the same labels are asked about in every frame.
     pub fn ui_width_pt(&mut self, s: &str, weight: UiWeight, pt: f64, scale: f64) -> f32 {
-        self.fonts(scale).ui_width(s, weight, pt * scale)
+        let size = (pt * scale).to_bits();
+        if let Some(m) = self.ui_widths.get(s).and_then(|v| v.iter().find(|m| m.0 == weight && m.1 == size)) {
+            return m.2;
+        }
+        let w = self.fonts(scale).ui_width(s, weight, pt * scale);
+        // Text that is typed or generated is measured too: start over
+        // rather than keep every string there ever was.
+        if self.ui_widths.len() >= UI_WIDTHS_MAX {
+            self.ui_widths.clear();
+        }
+        match self.ui_widths.get_mut(s) {
+            Some(v) => v.push((weight, size, w)),
+            None => {
+                self.ui_widths.insert(s.into(), vec![(weight, size, w)]);
+            }
+        }
+        w
     }
 
     /// Draw one line of SF Pro UI text, vertically centred in the band
@@ -510,24 +773,38 @@ impl Renderer {
     pub fn ui_text_pt(&mut self, f: &mut Frame, s: &str, x: f32, top: f32, band_h: f32, max_w: f32, color: Rgba, weight: UiWeight, pt: f64, scale: f64) -> f32 {
         let size_px = pt * scale;
         let c8 = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let key = (s.to_string(), weight, (size_px * 10.0) as u32, max_w.max(0.0) as u32, c8, Self::key(scale));
-        let entry = match self.ui.get(&key) {
-            Some(e) => *e,
+        let (size, at, scale_key) = ((size_px * 10.0) as u32, max_w.max(0.0) as u32, Self::key(scale));
+        let found = self.ui.get(s).and_then(|lines| {
+            let fits = |l: &UiLine| match l.cut {
+                Cut::Whole(w) => max_w >= 1.0 && w <= max_w as f64,
+                Cut::At(a) => a == at,
+            };
+            lines.iter().rev().find(|l| l.weight == weight && l.size == size && l.color == c8 && l.scale == scale_key && fits(l))
+        });
+        let entry = match found {
+            Some(l) => l.drawn,
             None => {
                 let r = self.fonts(scale).rasterize_ui(s, weight, size_px, max_w as f64, color);
+                let cut = r.as_ref().and_then(|u| u.whole).map_or(Cut::At(at), Cut::Whole);
                 let e = r.and_then(|u| {
                     let r = u.raster;
                     if r.w == 0 || r.h == 0 {
                         return None;
                     }
-                    let (ax, ay) = self.alloc(r.w + 1, r.h + 1)?;
+                    let (ax, ay) = self.alloc(r.w + 1, r.h + 1, false)?;
                     let region = MTLRegion { origin: MTLOrigin { x: ax as usize, y: ay as usize, z: 0 }, size: MTLSize { width: r.w as usize, height: r.h as usize, depth: 1 } };
                     unsafe { self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(r.data.as_ptr() as *mut _).unwrap(), r.w as usize * 4) };
                     let sz = self.atlas_size as f32;
                     let g = GlyphEntry { uv: [ax as f32 / sz, ay as f32 / sz, (ax + r.w) as f32 / sz, (ay + r.h) as f32 / sz], w: r.w as f32, h: r.h as f32, left: r.left as f32, top: r.top as f32, color: true };
                     Some((g, u.width))
                 });
-                self.ui.insert(key, e);
+                let line = UiLine { weight, size, color: c8, scale: scale_key, cut, drawn: e };
+                match self.ui.get_mut(s) {
+                    Some(lines) => lines.push(line),
+                    None => {
+                        self.ui.insert(s.into(), vec![line]);
+                    }
+                }
                 e
             }
         };
@@ -582,12 +859,139 @@ impl Renderer {
     }
 }
 
+/// What perf.rs reads back.
+#[cfg(test)]
+impl Renderer {
+    /// (glyph rasters, ui rasters, (atlas rows of glyphs, rows of the rest)).
+    pub fn counts(&self) -> (usize, usize, (u32, u32)) {
+        let s = &self.shelves;
+        (self.glyphs.len(), self.ui.values().map(Vec::len).sum(), (s.top.1 + s.top.2, s.size - s.bottom.1 + s.bottom.2))
+    }
+
+    /// The atlas as BGRA bytes, and its side in pixels.
+    pub fn atlas_pixels(&self) -> (Vec<u8>, u32) {
+        let n = self.atlas_size as usize;
+        let mut data = vec![0u8; n * n * 4];
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: n, height: n, depth: 1 } };
+        unsafe { self.atlas.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::new(data.as_mut_ptr().cast()).unwrap(), n * 4, region, 0) };
+        (data, self.atlas_size)
+    }
+}
+
 /// Grapheme iteration without pulling unicode-segmentation into this crate
 /// directly (it comes through zenteru-text).
 mod unicode_segmentation_shim {
-    pub fn graphemes(s: &str) -> Vec<&str> {
-        zenteru_text::seg::graphemes(s)
+    pub fn graphemes(s: &str) -> impl Iterator<Item = &str> {
+        zenteru_text::seg::iter(s)
     }
 }
 
 pub fn _unused(_: &dyn CAMetalDrawable) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasher, BuildHasherDefault};
+
+    /// Rasters placed at either end of the atlas never overlap one
+    /// another, whatever is asked for and whenever an end is cleared.
+    #[test]
+    fn shelves_never_overlap() {
+        let size = 256;
+        let mut s = Shelves::new(size);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as u32
+        };
+        // Live rects: (x, y, w, h, a glyph?).
+        let mut live: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+        let (mut cleared_glyphs, mut cleared_others) = (0, 0);
+        for _ in 0..20_000 {
+            let glyph = next(3) != 0;
+            let (w, h) = if next(40) == 0 { (1 + next(size as u64), 1 + next(size as u64)) } else { (1 + next(40), 1 + next(24)) };
+            let place = |s: &mut Shelves| if glyph { s.glyph(w, h) } else { s.other(w, h) };
+            // As Renderer::alloc does.
+            let mut at = place(&mut s);
+            if at.is_none() && !s.no_others() {
+                s.clear_others();
+                live.retain(|r| r.4);
+                cleared_others += 1;
+                at = place(&mut s);
+            }
+            if at.is_none() {
+                s.clear_glyphs();
+                live.retain(|r| !r.4);
+                cleared_glyphs += 1;
+                at = place(&mut s);
+            }
+            let (x, y) = at.expect("an empty atlas has room for anything its size");
+            assert!(x + w <= size && y + h <= size, "{w} x {h} at ({x}, {y}) leaves the atlas");
+            for &(ox, oy, ow, oh, _) in &live {
+                assert!(x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y, "{w} x {h} at ({x}, {y}) overlaps {ow} x {oh} at ({ox}, {oy})");
+            }
+            live.push((x, y, w, h, glyph));
+        }
+        assert!(cleared_glyphs > 10 && cleared_others > cleared_glyphs, "both ends filled: {cleared_glyphs} and {cleared_others} times");
+    }
+
+    /// Glyphs keep their shelves when the other end fills, and the other
+    /// end is given up before any glyph is.
+    #[test]
+    fn shelves_drop_the_other_end_first() {
+        let mut s = Shelves::new(64);
+        assert_eq!(s.glyph(10, 10), Some((0, 0)));
+        assert_eq!(s.other(64, 40), Some((0, 24)));
+        // Full at the bottom: glyphs are untouched by clearing it.
+        assert_eq!(s.other(64, 20), None);
+        s.clear_others();
+        assert!(s.no_others());
+        assert_eq!(s.other(64, 20), Some((0, 44)));
+        assert_eq!(s.glyph(10, 12), Some((10, 0)));
+        // A second shelf of glyphs has to fit above the bottom's.
+        assert_eq!(s.glyph(60, 30), Some((0, 12)));
+        assert_eq!(s.glyph(60, 30), None);
+        s.clear_others();
+        assert_eq!(s.glyph(60, 22), Some((0, 42)));
+        assert_eq!(s.other(1, 1), None);
+    }
+
+    /// The glyph cache's hasher has to spread keys that differ in any one
+    /// field over the table: its low bits pick the bucket, its top seven
+    /// tell entries in a bucket apart.
+    #[test]
+    fn glyph_keys_spread() {
+        let build = BuildHasherDefault::<KeyHasher>::default();
+        let mut keys = Vec::new();
+        for style in [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic] {
+            for scale in [1.0, 2.0] {
+                for c in (0x20u32..0x7f).chain(0xac00..0xac00 + 2000).chain(0x4e00..0x4e00 + 2000) {
+                    keys.push(Renderer::glyph_key(c as u64, style, if c < 0x7f { 1 } else { 2 }, scale));
+                }
+                for n in 0..200 {
+                    keys.push(Renderer::glyph_key(CLUSTER + n, style, 2, scale));
+                }
+            }
+        }
+        let hashes: Vec<u64> = keys.iter().map(|k| build.hash_one(k)).collect();
+        let mut sorted = hashes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len(), "two keys hash alike");
+        // As many buckets as a table this full would have: none crowded.
+        let buckets = (keys.len() * 2).next_power_of_two();
+        let mut fill = vec![0u32; buckets];
+        for h in &hashes {
+            fill[(*h as usize) & (buckets - 1)] += 1;
+        }
+        assert!(*fill.iter().max().unwrap() <= 8, "a bucket holds {} keys", fill.iter().max().unwrap());
+        let mut tags = [0u32; 128];
+        for h in &hashes {
+            tags[(*h >> 57) as usize] += 1;
+        }
+        let even = keys.len() as u32 / 128;
+        assert!(tags.iter().all(|&n| n > even / 2 && n < even * 2), "top bits are uneven: {tags:?}");
+    }
+}

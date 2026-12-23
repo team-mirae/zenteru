@@ -37,6 +37,12 @@ pub const BELL_SHOWN: Duration = Duration::from_millis(1200);
 /// password prompt turns echo off, and on again once it has its line.
 const SETTLE: [Duration; 4] = [Duration::from_millis(16), Duration::from_millis(66), Duration::from_millis(250), Duration::from_secs(1)];
 
+/// A program that brackets a repaint (synchronized output, mode 2026) is
+/// not drawn in the middle of it, unless the repaint takes longer than
+/// this: then it is drawn as it stands, so that a program that never
+/// ends one can't freeze the window.
+const SYNC_MAX: Duration = Duration::from_millis(150);
+
 /// The least time between two ticks (the timer this replaced ran at 120 Hz).
 const TICK_MIN: Duration = Duration::from_micros(8333);
 
@@ -293,6 +299,9 @@ pub struct Sess {
     /// When the oldest output `poll_sessions` hasn't looked at yet
     /// arrived, stamped by the reader thread (0: none).
     pub fresh: Arc<AtomicU64>,
+    /// Since when a tick has seen it in the middle of a synchronized
+    /// update (`mid_update`).
+    pub sync_since: Option<Instant>,
     pub window_id: String,
     pub tab_id: String,
     pub title: String,
@@ -706,6 +715,7 @@ impl App {
             Sess {
                 s: session,
                 fresh,
+                sync_since: None,
                 window_id: wid.to_string(),
                 tab_id: tid.clone(),
                 title: String::new(),
@@ -1027,7 +1037,10 @@ impl App {
         let mut want = |at: Instant| work = Some(work.map_or(at, |w| w.min(at)));
         // A dirty window is drawn when its display can show another frame.
         // One nobody can see waits, dirty, until it shows again.
-        let frame = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| w.next_frame.max(floor)).min();
+        // One in the middle of a synchronized update waits for its end (a
+        // session's output brings that) or for `SYNC_MAX`.
+        let held = |w: &Win| w.active_session().and_then(|sid| self.sessions.get(sid)).and_then(|s| s.sync_since).map(|t| t + SYNC_MAX).filter(|t| *t > now);
+        let frame = self.windows.iter().filter(|w| w.dirty && w.handle.is_visible()).map(|w| held(w).unwrap_or(w.next_frame).max(floor)).min();
         if let Some(at) = frame {
             want(at);
         }
@@ -1042,6 +1055,20 @@ impl App {
             want(floor);
         }
         work.map_or(Due::Later(next), Due::Work)
+    }
+
+    /// Is the window's active tab in the middle of a synchronized update
+    /// (mode 2026: the program has said "hold on" and not yet "done")? Then
+    /// its frame waits: what is on screen now is half the old picture and
+    /// half the new.
+    fn mid_update(&mut self, wid: &str, now: Instant) -> bool {
+        let sid = self.windows.iter().find(|w| w.id == wid).and_then(|w| w.active_session());
+        let Some(s) = sid.and_then(|sid| self.sessions.get_mut(sid)) else { return false };
+        if !s.s.term.lock().unwrap().modes.sync_output {
+            s.sync_since = None;
+            return false;
+        }
+        now < *s.sync_since.get_or_insert(now) + SYNC_MAX
     }
 
     /// The next thing that happens by the clock alone.
@@ -1103,7 +1130,7 @@ impl App {
                 // drawn more often than its display shows frames.
                 (w.dirty || w.active_session().and_then(|sid| self.sessions.get(sid)).is_some_and(|s| s.s.dirty.load(Ordering::Acquire))) && w.handle.is_visible() && now >= w.next_frame
             };
-            if needs {
+            if needs && !self.mid_update(&id, now) {
                 crate::ui::draw(self, &id);
             }
         }

@@ -208,9 +208,16 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.hangup();
+        let pid = self.pid;
         let mut st = 0;
-        unsafe {
-            waitpid(self.pid, &mut st, WNOHANG);
+        // Already gone: reaped here. Still on its way out, as it is right
+        // after the hangup: waited for on a thread of its own, or it stays
+        // a zombie for as long as zenteru runs, one for every closed tab.
+        if unsafe { waitpid(pid, &mut st, WNOHANG) } == 0 {
+            let _ = std::thread::Builder::new().name("pty-reap".into()).stack_size(128 << 10).spawn(move || {
+                let mut st = 0;
+                while unsafe { waitpid(pid, &mut st, 0) } == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+            });
         }
     }
 }
@@ -335,6 +342,29 @@ mod tests {
         let out = bash_prints("kill -USR1 $$; echo survived; echo done", "done");
         unsafe { sigprocmask(SIG_SETMASK, &before, std::ptr::null_mut()) };
         assert!(!out.contains("survived"), "{out}");
+    }
+
+    #[test]
+    fn a_closed_tab_leaves_no_zombie() {
+        let pty = Pty::spawn(&SpawnOptions {
+            program: "/bin/sleep",
+            args: vec!["30".into()],
+            login: false,
+            cwd: None,
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            px: (0, 0),
+        })
+        .unwrap();
+        let pid = pty.pid;
+        drop(pty);
+        // kill(pid, 0) answers for a zombie too; only a reaped child is gone.
+        let gone = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            (unsafe { kill(pid, 0) }) != 0
+        });
+        assert!(gone, "pid {pid} is still there (a zombie) 2 s after its tab closed");
     }
 
     impl Pty {

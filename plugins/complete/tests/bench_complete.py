@@ -92,11 +92,39 @@ def bench_plugin() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+ENCODE_ZSH = r"""
+zmodload zsh/datetime
+json=$(printf '{"text":"report-%03d.txt","description":null,"kind":"file"},' {1..100})
+best() {  # $1: the code to time; prints the best of 40 runs in ms
+  local i t b=999
+  for i in {1..40}; do
+    t=$EPOCHREALTIME
+    eval $1
+    (( t = (EPOCHREALTIME - t) * 1000, t < b )) && b=$t
+  done
+  printf '%.2f' $b
+}
+with_tr='b64=$(print -rn -- "$json" | command base64 | command tr -d "\n")'
+alone='b64=$(print -rn -- "$json" | command base64); b64=${b64//$'\''\n'\''/}'
+print -r -- "$(best $with_tr) $(best $alone)"
+"""
+
+
+def bench_encode() -> None:
+    """The base64 step of the shell's answer on its own, with and without tr."""
+    import subprocess
+    out = subprocess.run(["zsh", "-f", "-c", ENCODE_ZSH], capture_output=True, text=True, timeout=60).stdout.split()
+    if len(out) == 2:
+        print(f"bench: complete: encoding a 6 KB answer in zsh: {out[0]} ms through base64 and tr, {out[1]} ms through base64 alone")
+
+
 def bench_zsh() -> None:
     if not shutil.which("zsh"):
         print("bench: complete: zsh not installed, skipped")
         return
     from shellpty import OSC, Shell
+
+    bench_encode()
 
     d = tempfile.mkdtemp(prefix="zt-bench-zsh-")
     sh = None

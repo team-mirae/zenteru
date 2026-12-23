@@ -226,6 +226,12 @@ const MAX_LINKS: usize = u16::MAX as usize - 1;
 /// Longest hyperlink target taken (bytes); what browsers accept.
 const MAX_LINK_LEN: usize = 2083;
 
+/// User variables (OSC 1337 SetUserVar) held per session, and the longest
+/// name and value (bytes) taken.
+const MAX_USER_VARS: usize = 256;
+const MAX_VAR_NAME: usize = 128;
+const MAX_VAR_VALUE: usize = 16 * 1024;
+
 /// Longest notification title and body (characters) taken from OSC 9 / 777.
 const MAX_NOTIFY_TITLE: usize = 128;
 const MAX_NOTIFY_BODY: usize = 512;
@@ -980,7 +986,11 @@ impl Terminal {
         // id: the table stays with it, or the next link written would
         // take id 1 and old text would point at it.
         let links = (std::mem::take(&mut self.links), std::mem::take(&mut self.link_ids));
+        // User variables stay too: the app keeps what it was told of them,
+        // so forgetting them here would make room for as many again.
+        let vars = std::mem::take(&mut self.user_vars);
         *self = Terminal::new(c, r);
+        self.user_vars = vars;
         self.scrollback = sb;
         self.scrollback_limit = limit;
         self.dropped = dropped;
@@ -1322,9 +1332,17 @@ impl Terminal {
                 if let Some(v) = rest.strip_prefix("SetUserVar=") {
                     if let Some((name, b64)) = v.split_once('=') {
                         let value = base64::decode(b64).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                        self.user_vars.retain(|(n, _)| n != name);
-                        self.user_vars.push((name.to_string(), value.clone()));
-                        self.events.push(Event::UserVar(name.to_string(), value));
+                        // So many names, each short plain text with a value
+                        // of a few kilobytes; a known name can change.
+                        let known = self.user_vars.iter().position(|(n, _)| n == name);
+                        let fits = name.len() <= MAX_VAR_NAME && !name.chars().any(char::is_control) && value.len() <= MAX_VAR_VALUE;
+                        if fits && (known.is_some() || self.user_vars.len() < MAX_USER_VARS) {
+                            if let Some(i) = known {
+                                self.user_vars.remove(i);
+                            }
+                            self.user_vars.push((name.to_string(), value.clone()));
+                            self.events.push(Event::UserVar(name.to_string(), value));
+                        }
                     }
                 } else if let Some(h) = rest.strip_prefix("RemoteHost=") {
                     // iTerm2's integration: user@host, sent with CurrentDir.
@@ -2454,6 +2472,28 @@ mod tests {
         assert_eq!(t.prompt.cwd.as_deref(), Some("/tmp/b"));
         t.feed(format!("\x1b]1337;RemoteHost=me@{me}\x07\x1b]1337;CurrentDir=/srv\x07").as_bytes());
         assert_eq!(t.prompt.cwd.as_deref(), Some("/srv"));
+    }
+
+    #[test]
+    fn user_variables_are_bounded() {
+        // Every new name was kept, each compared with all before it.
+        let mut t = Terminal::new(10, 1);
+        for i in 0..10_000 {
+            t.feed(format!("\x1b]1337;SetUserVar=v{i}=YQ==\x07").as_bytes());
+        }
+        assert_eq!(t.user_vars.len(), MAX_USER_VARS);
+        assert_eq!(t.take_events().iter().filter(|e| matches!(e, Event::UserVar(..))).count(), MAX_USER_VARS);
+        // A known name can still change, and a reset makes no room for more.
+        t.feed(b"\x1b]1337;SetUserVar=v0=Yg==\x07");
+        assert_eq!(t.take_events(), [Event::UserVar("v0".into(), "b".into())]);
+        t.feed(b"\x1bc\x1b]1337;SetUserVar=fresh=YQ==\x07");
+        assert!(t.take_events().is_empty());
+        // Names and values have a size.
+        let mut t = Terminal::new(10, 1);
+        t.feed(format!("\x1b]1337;SetUserVar={}=YQ==\x07", "n".repeat(200)).as_bytes());
+        t.feed(format!("\x1b]1337;SetUserVar=big={}\x07", crate::base64::encode(&vec![b'x'; 20_000])).as_bytes());
+        t.feed(b"\x1b]1337;SetUserVar=a\rb=YQ==\x07");
+        assert!(t.user_vars.is_empty() && t.take_events().is_empty());
     }
 
     #[test]

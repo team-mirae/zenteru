@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,7 @@ def bench_imports() -> None:
     for label, code in cases[2:]:
         tree = _import_tree(code, env)
         print(f"bench: python start-up: {label}: slowest modules: " + ", ".join(f"{n} {ms:.1f} ms" for ms, n in tree))
+    shutil.rmtree(cache, ignore_errors=True)
 
 
 async def bench_round_trips() -> None:

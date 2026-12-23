@@ -9,12 +9,13 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLBlendFactor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
     MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSize, MTLStoreAction,
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLClearColor,
@@ -262,6 +263,26 @@ pub struct Stats {
     pub bytes: u64,
     /// Instance buffers created.
     pub buffers: u64,
+    /// From a program's output reaching us to the frame that shows it
+    /// being committed: how many, the total wait and the longest.
+    pub waits: u64,
+    pub wait_ns: u64,
+    pub wait_max_ns: u64,
+}
+
+/// The same wait, up to the frame being on the glass (the drawable's
+/// presentedTime): count, total ns, longest ns. Presented handlers run on
+/// a thread of Metal's; only ZENTERU_DEBUG asks for them.
+pub static ON_GLASS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Nanoseconds on the clock drawables are stamped with (mach time).
+pub fn media_ns() -> u64 {
+    (objc2_quartz_core::CACurrentMediaTime() * 1e9) as u64
+}
+
+fn debugging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZENTERU_DEBUG").is_some())
 }
 
 pub struct Renderer {
@@ -656,7 +677,9 @@ impl Renderer {
         width
     }
 
-    pub fn render(&mut self, layer: &CAMetalLayer, frame: &Frame, size: (f32, f32)) {
+    /// `since`: when the oldest output this frame shows for the first time
+    /// arrived (`media_ns`; 0: it shows nothing new from a program).
+    pub fn render(&mut self, layer: &CAMetalLayer, frame: &Frame, size: (f32, f32), since: u64) {
         let t0 = std::time::Instant::now();
         let drawable = layer.nextDrawable();
         let waited = t0.elapsed().as_nanos() as u64;
@@ -665,10 +688,27 @@ impl Renderer {
         self.stats.insts = frame.insts.len() as u64;
         let Some(drawable) = drawable else { return };
         if let Some(cmd) = self.encode(&drawable.texture(), frame, size) {
-            let d: &ProtocolObject<dyn objc2_metal::MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+            let d: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+            if since != 0 && debugging() {
+                let shown = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    let at = (unsafe { d.as_ref() }.presentedTime() * 1e9) as u64;
+                    if at > since {
+                        ON_GLASS[0].fetch_add(1, Ordering::Relaxed);
+                        ON_GLASS[1].fetch_add(at - since, Ordering::Relaxed);
+                        ON_GLASS[2].fetch_max(at - since, Ordering::Relaxed);
+                    }
+                });
+                unsafe { d.addPresentedHandler(block2::RcBlock::as_ptr(&shown)) };
+            }
             cmd.presentDrawable(d);
             cmd.commit();
             self.stats.presented += 1;
+            if since != 0 {
+                let waited = media_ns().saturating_sub(since);
+                self.stats.waits += 1;
+                self.stats.wait_ns += waited;
+                self.stats.wait_max_ns = self.stats.wait_max_ns.max(waited);
+            }
         }
         self.stats.render_ns += t0.elapsed().as_nanos() as u64;
     }

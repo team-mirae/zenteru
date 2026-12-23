@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use zenteru_term::api::{ApiServer, ConnId, Incoming};
@@ -186,6 +187,9 @@ pub struct Win {
     pub layout: Layout,
     pub hits: Hits,
     pub dirty: bool,
+    /// When the oldest output of the active tab that no frame has shown
+    /// yet arrived (`render::media_ns`; 0: all of it is on screen).
+    pub unseen: u64,
     /// A selection drag in the panel input is in progress.
     pub panel_drag: bool,
     /// Dragging the panel's edge: (pointer x at press in px, width pt at press).
@@ -267,6 +271,9 @@ impl PasswordUi {
 
 pub struct Sess {
     pub s: Session,
+    /// When the oldest output `poll_sessions` hasn't looked at yet
+    /// arrived, stamped by the reader thread (0: none).
+    pub fresh: Arc<AtomicU64>,
     pub window_id: String,
     pub tab_id: String,
     pub title: String,
@@ -601,6 +608,7 @@ impl App {
             layout: Layout::default(),
             hits: Hits::default(),
             dirty: true,
+            unseen: 0,
             panel_drag: false,
             panel_resize: None,
             edge_hover: false,
@@ -647,10 +655,19 @@ impl App {
                 return None;
             }
         };
+        // The reader thread says when output arrives.
+        let fresh = Arc::new(AtomicU64::new(0));
+        session.on_output({
+            let fresh = fresh.clone();
+            Arc::new(move || {
+                let _ = fresh.compare_exchange(0, crate::render::media_ns(), Ordering::AcqRel, Ordering::Relaxed);
+            })
+        });
         self.sessions.insert(
             sid.clone(),
             Sess {
                 s: session,
+                fresh,
                 window_id: wid.to_string(),
                 tab_id: tid.clone(),
                 title: String::new(),
@@ -806,6 +823,7 @@ impl App {
                     layout: Layout::default(),
                     hits: Hits::default(),
                     dirty: true,
+                    unseen: 0,
                     panel_drag: false,
                             panel_resize: None,
                     edge_hover: false,
@@ -984,7 +1002,7 @@ impl App {
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
         // (window, tab) of the sessions that printed, and the windows to
         // draw again for another reason.
-        let mut printed: Vec<(String, String)> = Vec::new();
+        let mut printed: Vec<(String, String, u64)> = Vec::new();
         let mut redraw: Vec<String> = Vec::new();
         for sid in sids {
             let Some(s) = self.sessions.get_mut(&sid) else { continue };
@@ -1018,7 +1036,7 @@ impl App {
             // password warnings below would miss the last keystroke).
             let changed = s.s.dirty.swap(false, Ordering::AcqRel);
             if changed {
-                printed.push((s.window_id.clone(), s.tab_id.clone()));
+                printed.push((s.window_id.clone(), s.tab_id.clone(), s.fresh.swap(0, Ordering::AcqRel)));
             }
             // The bell on a tab's title goes away by itself.
             if s.bell.is_some_and(|b| b.elapsed() >= BELL_SHOWN) {
@@ -1157,8 +1175,11 @@ impl App {
         for w in &mut self.windows {
             let showing = |tid: &str| w.tabs.get(w.active).is_some_and(|t| t.id == tid);
             let retitled = |tid: &str| w.tabs.iter().find(|t| t.id == tid).is_some_and(|t| !w.hits.titles.iter().any(|(id, title)| id == tid && *title == crate::ui::tab_title(t, &self.sessions)));
-            if redraw.contains(&w.id) || printed.iter().any(|(wid, tid)| *wid == w.id && (asking || showing(tid) || retitled(tid))) {
+            if redraw.contains(&w.id) || printed.iter().any(|(wid, tid, _)| *wid == w.id && (asking || showing(tid) || retitled(tid))) {
                 w.dirty = true;
+            }
+            if let Some(at) = printed.iter().filter(|(wid, tid, at)| *wid == w.id && *at != 0 && showing(tid)).map(|p| p.2).min() {
+                w.unseen = if w.unseen == 0 { at } else { w.unseen.min(at) };
             }
         }
         for tid in exited {
@@ -3635,6 +3656,11 @@ impl App {
                         ),
                     )
                     .with("perf", {
+                        // `perf_reset`: the longest waits start over.
+                        if p.get("perf_reset").as_bool() == Some(true) {
+                            (self.renderer.stats.drawable_max_ns, self.renderer.stats.wait_max_ns) = (0, 0);
+                            crate::render::ON_GLASS[2].store(0, Ordering::Relaxed);
+                        }
                         let s = &self.renderer.stats;
                         Json::obj()
                             .with("ticks", s.ticks)
@@ -3648,6 +3674,12 @@ impl App {
                             .with("insts", s.insts)
                             .with("bytes", s.bytes)
                             .with("buffers", s.buffers)
+                            .with("waits", s.waits)
+                            .with("wait_ns", s.wait_ns)
+                            .with("wait_max_ns", s.wait_max_ns)
+                            .with("glass", crate::render::ON_GLASS[0].load(Ordering::Relaxed))
+                            .with("glass_ns", crate::render::ON_GLASS[1].load(Ordering::Relaxed))
+                            .with("glass_max_ns", crate::render::ON_GLASS[2].load(Ordering::Relaxed))
                     })
                     .with("tabs_asking", self.close_guard.bulk.as_ref().map(|b| b.tabs.len()))
                     .with("glass", self.glass.as_str())

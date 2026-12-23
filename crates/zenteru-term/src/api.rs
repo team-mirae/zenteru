@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::json::Json;
 
@@ -53,6 +53,7 @@ struct Shared {
     cookie: String,
     version: String,
     next_sub: AtomicU64,
+    wake: OnceLock<crate::Waker>,
 }
 
 pub struct ApiServer {
@@ -82,6 +83,7 @@ impl ApiServer {
             cookie,
             version: version.to_string(),
             next_sub: AtomicU64::new(1),
+            wake: OnceLock::new(),
         });
         let (tx, rx) = channel();
         let sh = shared.clone();
@@ -106,6 +108,12 @@ impl ApiServer {
     /// Everything that arrived since the last poll.
     pub fn poll(&self) -> Vec<Incoming> {
         self.inbox.try_iter().collect()
+    }
+
+    /// Have `wake` called from a connection's thread each time it has put
+    /// something where `poll` finds it. The first call wins.
+    pub fn on_incoming(&self, wake: crate::Waker) {
+        let _ = self.shared.wake.set(wake);
     }
 
     pub fn conn_name(&self, conn: ConnId) -> String {
@@ -175,6 +183,13 @@ fn err(code: &str, m: &str) -> Json {
 }
 
 fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: Sender<Incoming>) {
+    // Hand something to the main loop, and say so.
+    let post = |inc: Incoming| {
+        let _ = tx.send(inc);
+        if let Some(w) = sh.wake.get() {
+            w()
+        }
+    };
     let reader = BufReader::new(stream);
     for line in reader.split(b'\n') {
         let Ok(line) = line else { break };
@@ -198,7 +213,7 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
             if let Some(s) = rid.as_str() {
                 let result = if msg.get("error").is_null() { Ok(msg.get("result").clone()) } else { Err(msg.get("error").clone()) };
                 if *conn.authed.lock().unwrap() {
-                    let _ = tx.send(Incoming::Response { conn: id, id: s.to_string(), result });
+                    post(Incoming::Response { conn: id, id: s.to_string(), result });
                 }
             }
             continue;
@@ -258,22 +273,20 @@ fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: S
                 drop(regs);
                 reply(Ok(Json::obj()));
                 // Let the app refresh menus / keybindings.
-                let _ = tx.send(Incoming::Request { conn: id, id: Json::Null, method: "_registered".into(), params });
+                post(Incoming::Request { conn: id, id: Json::Null, method: "_registered".into(), params });
             }
             "rpc.unregister" => {
                 let handler = params.get("handler").as_str().unwrap_or("");
                 sh.regs.lock().unwrap().retain(|r| !(r.conn == id && r.handler == handler));
                 reply(Ok(Json::obj()));
             }
-            _ => {
-                let _ = tx.send(Incoming::Request { conn: id, id: rid, method, params });
-            }
+            _ => post(Incoming::Request { conn: id, id: rid, method, params }),
         }
     }
     sh.conns.lock().unwrap().remove(&id);
     sh.subs.lock().unwrap().retain(|s| s.conn != id);
     sh.regs.lock().unwrap().retain(|r| r.conn != id);
-    let _ = tx.send(Incoming::Closed(id));
+    post(Incoming::Closed(id));
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {

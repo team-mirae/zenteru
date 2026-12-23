@@ -89,7 +89,10 @@ $Z exec python3 - 10 < scripts/vm/perf.py
 `ticks_per_s` is how often the main loop ran, `frames_per_s` how many
 frames it built, `build_ms` / `render_ms` / `drawable_ms` the main
 thread's time per frame (queueing it, the renderer, and of that the wait
-for a drawable), `idle_wakeups_per_s` the kernel's count for the process.
+for a drawable), `idle_wakeups_per_s` the kernel's count for the process,
+`output_to_frame_ms` the time from a program's output arriving to the
+frame that shows it being committed (`output_to_glass_ms`: to that frame
+being on screen, by the drawable's presentedTime).
 The VM's GPU is paravirtualised: trust the counts and the CPU times, not
 GPU timings. The display comes up at 1920×1080; `up --display 3840x2160`
 plus a mode switch inside the VM gives a 4K screen at 1x.

@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::input::shell_quote;
 use crate::pty::{self, Pty, SpawnOptions};
@@ -38,6 +38,7 @@ pub struct Session {
     pub dir: PathBuf,
     pub exited: Arc<AtomicBool>,
     pub dirty: Arc<AtomicBool>,
+    wake: Arc<OnceLock<crate::Waker>>,
     pub shell: String,
     env_names: Vec<String>,
     pub history: Vec<String>,
@@ -121,6 +122,13 @@ impl Session {
 
         let mut r: File = p.reader()?;
         let (term2, exited2, dirty2, tx2) = (term.clone(), exited.clone(), dirty.clone(), tx.clone());
+        let wake = Arc::new(OnceLock::<crate::Waker>::new());
+        let wake2 = wake.clone();
+        let woke = move || {
+            if let Some(w) = wake2.get() {
+                w()
+            }
+        };
         std::thread::Builder::new().name(format!("pty-r-{}", c.id)).spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -136,6 +144,7 @@ impl Session {
                             let _ = tx2.send(resp);
                         }
                         dirty2.store(true, Ordering::Release);
+                        woke();
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -143,9 +152,17 @@ impl Session {
             }
             exited2.store(true, Ordering::Release);
             dirty2.store(true, Ordering::Release);
+            woke();
         })?;
 
-        Ok(Session { id: c.id, term, pty: p, tx, dir: c.dir, exited, dirty, shell: shell_name, env_names: Vec::new(), history: Vec::new() })
+        Ok(Session { id: c.id, term, pty: p, tx, dir: c.dir, exited, dirty, wake, shell: shell_name, env_names: Vec::new(), history: Vec::new() })
+    }
+
+    /// Have `wake` called from the reader thread each time it has set
+    /// `dirty` (the program printed) or `exited`. The first call wins.
+    /// Output from before this was called is told by `dirty` alone.
+    pub fn on_output(&self, wake: crate::Waker) {
+        let _ = self.wake.set(wake);
     }
 
     /// Bytes typed by the user.

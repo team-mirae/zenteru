@@ -138,8 +138,8 @@ impl WinHandle {
         (f.origin.x, f.origin.y, f.size.width, f.size.height)
     }
 
-    pub fn present(&self, r: &mut Renderer, f: &Frame, size: (f32, f32)) {
-        r.render(&self.layer, f, size);
+    pub fn present(&self, r: &mut Renderer, f: &Frame, size: (f32, f32), since: u64) {
+        r.render(&self.layer, f, size, since);
     }
 
     /// Make the window see-through, with what is behind it blurred, or

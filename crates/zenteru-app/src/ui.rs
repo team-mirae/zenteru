@@ -1053,7 +1053,7 @@ pub fn draw(app: &mut App, wid: &str) {
     }
     renderer.stats.frames += 1;
     renderer.stats.build_ns += started.elapsed().as_nanos() as u64;
-    win.handle.present(renderer, &f, (l.w, l.h));
+    win.handle.present(renderer, &f, (l.w, l.h), std::mem::take(&mut win.unseen));
     renderer.recycle(f);
 }
 

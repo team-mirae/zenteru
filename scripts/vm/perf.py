@@ -92,14 +92,15 @@ def main():
     pid = int(subprocess.run(["pgrep", "-x", "zenteru"], capture_output=True, text=True).stdout.split()[0])
     api = Api()
 
-    def sample():
-        return time.monotonic(), api.call("debug.state")["perf"], rusage(pid), ps_cpu("WindowServer")
+    def sample(reset=False):
+        perf = api.call("debug.state", {"perf_reset": reset})["perf"]
+        return time.monotonic(), perf, rusage(pid), ps_cpu("WindowServer")
 
-    t0, p0, r0, w0 = sample()
+    t0, p0, r0, w0 = sample(True)
     time.sleep(seconds)
     t1, p1, r1, w1 = sample()
     dt = t1 - t0
-    d = {k: p1[k] - p0[k] for k in p1 if k not in ("insts", "drawable_max_ns")}
+    d = {k: p1[k] - p0[k] for k in p1 if k != "insts" and not k.endswith("_max_ns")}
     frames = max(d["frames"], 1)
     out = {
         "seconds": round(dt, 2),
@@ -114,6 +115,12 @@ def main():
         "drawable_max_ms": round(p1["drawable_max_ns"] / 1e6, 1),
         "insts": p1["insts"],
         "upload_mib_per_s": round(d["bytes"] / dt / (1 << 20), 2),
+        # From output reaching zenteru to its frame being committed, and to
+        # that frame being on the glass (the drawable's presentedTime).
+        "output_to_frame_ms": round(d["wait_ns"] / max(d["waits"], 1) / 1e6, 2),
+        "output_to_frame_max_ms": round(p1["wait_max_ns"] / 1e6, 1),
+        "output_to_glass_ms": round(d["glass_ns"] / max(d["glass"], 1) / 1e6, 2),
+        "output_to_glass_max_ms": round(p1["glass_max_ns"] / 1e6, 1),
     }
     if r0 and r1:
         out["cpu_pct"] = round((r1[0] - r0[0]) / dt * 100, 2)

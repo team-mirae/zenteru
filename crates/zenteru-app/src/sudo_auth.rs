@@ -22,6 +22,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const SUDO_LOCAL: &str = "/etc/pam.d/sudo_local";
+/// By full path: whatever `sudo` is first on PATH gets typed a password.
+const SUDO: &str = "/usr/bin/sudo";
 const U2F_PATHS: &[&str] = &["/opt/homebrew/lib/pam/pam_u2f.so", "/usr/local/lib/pam/pam_u2f.so"];
 
 struct Opts {
@@ -41,6 +43,25 @@ fn ask(q: &str) -> bool {
 
 fn u2f_module() -> Option<&'static str> {
     U2F_PATHS.iter().copied().find(|p| Path::new(p).exists())
+}
+
+/// pamu2fcfg from the Homebrew that holds the module (…/lib/pam/pam_u2f.so
+/// → …/bin/pamu2fcfg) rather than the first on PATH: what it prints becomes
+/// the list of keys sudo accepts.
+fn pamu2fcfg_for(module: &str) -> Option<std::path::PathBuf> {
+    let cfg = Path::new(module).ancestors().nth(3)?.join("bin/pamu2fcfg");
+    cfg.is_file().then_some(cfg)
+}
+
+/// The file as it is now: empty when there is none yet. One that is there
+/// but can't be read (or isn't text) is an error, never "empty": the
+/// rewrite would drop every rule it holds, without a backup.
+fn read_existing(read: io::Result<String>) -> Result<String, String> {
+    match read {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("can't read {SUDO_LOCAL} ({e}), so it is left alone: rewriting it unseen would drop the rules in it.")),
+    }
 }
 
 fn u2f_keys_path() -> std::path::PathBuf {
@@ -156,7 +177,13 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let existing = std::fs::read_to_string(SUDO_LOCAL).unwrap_or_default();
+    let existing = match read_existing(std::fs::read_to_string(SUDO_LOCAL)) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     println!("zenteru sudo-auth — touch id / yubikey for sudo\n");
     // A rule of the user's own for one of the modules (another control,
     // more options) is reported, and left as it is.
@@ -181,19 +208,17 @@ pub fn run(args: &[String]) -> i32 {
                 let keys = u2f_keys_path();
                 if !keys.exists() {
                     println!("\nyour yubikey isn't registered yet ({}).", keys.display());
-                    let has_cfg = Command::new("/bin/sh").args(["-c", "command -v pamu2fcfg"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success());
-                    if has_cfg && (o.yes || ask("register it now with pamu2fcfg (touch the key when it blinks)?")) && !o.dry_run {
+                    let cfg = pamu2fcfg_for(m);
+                    if cfg.is_some() && (o.yes || ask("register it now with pamu2fcfg (touch the key when it blinks)?")) && !o.dry_run {
                         let _ = std::fs::create_dir_all(keys.parent().unwrap());
-                        match Command::new("pamu2fcfg").output() {
-                            Ok(out) if out.status.success() => {
-                                let _ = std::fs::write(&keys, &out.stdout);
-                                println!("registered → {}", keys.display());
-                            }
-                            _ => {
-                                eprintln!("pamu2fcfg failed; register later with: pamu2fcfg > {}", keys.display());
-                                eprintln!("not enabling pam_u2f without a registered key (it would just be skipped).");
-                                u2f_line = None;
-                            }
+                        // Registered only once the key is in the file.
+                        let registered = cfg.and_then(|cfg| Command::new(cfg).output().ok()).filter(|out| out.status.success()).is_some_and(|out| std::fs::write(&keys, &out.stdout).is_ok());
+                        if registered {
+                            println!("registered → {}", keys.display());
+                        } else {
+                            eprintln!("pamu2fcfg failed; register later with: pamu2fcfg > {}", keys.display());
+                            eprintln!("not enabling pam_u2f without a registered key (it would just be skipped).");
+                            u2f_line = None;
                         }
                     } else {
                         println!("register later with:  mkdir -p {} && pamu2fcfg > {}", keys.parent().unwrap().display(), keys.display());
@@ -227,9 +252,14 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     if !existing.is_empty() {
-        let _ = Command::new("sudo").args(["/bin/cp", SUDO_LOCAL, &format!("{SUDO_LOCAL}.zenteru-backup")]).status();
+        // No backup, no rewrite: sudo refused or was cancelled, or the copy failed.
+        let backup = format!("{SUDO_LOCAL}.zenteru-backup");
+        if !Command::new(SUDO).args(["/bin/cp", SUDO_LOCAL, &backup]).status().is_ok_and(|s| s.success()) {
+            eprintln!("couldn't back {SUDO_LOCAL} up to {backup}; nothing changed.");
+            return 1;
+        }
     }
-    let mut child = match Command::new("sudo").args(["/usr/bin/tee", SUDO_LOCAL]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
+    let mut child = match Command::new(SUDO).args(["/usr/bin/tee", SUDO_LOCAL]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("could not run sudo: {e}");
@@ -287,6 +317,30 @@ mod tests {
     fn pam_reattach_stays_above_touch_id() {
         let p = plan("auth optional pam_reattach.so\n", true, None);
         assert_eq!(rules(&p), ["auth optional pam_reattach.so", "auth       sufficient     pam_tid.so"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_an_empty_one() {
+        assert_eq!(read_existing(Ok("auth required pam_u2f.so\n".into())).as_deref(), Ok("auth required pam_u2f.so\n"));
+        assert_eq!(read_existing(Err(io::ErrorKind::NotFound.into())).as_deref(), Ok(""));
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
+            let err = read_existing(Err(kind.into())).unwrap_err();
+            assert!(err.contains("left alone"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pamu2fcfg_comes_from_beside_the_module() {
+        let brew = std::env::temp_dir().join(format!("zenteru-sudo-auth-test-{}", std::process::id()));
+        let module = brew.join("lib/pam/pam_u2f.so");
+        std::fs::create_dir_all(brew.join("lib/pam")).unwrap();
+        std::fs::create_dir_all(brew.join("bin")).unwrap();
+        assert_eq!(pamu2fcfg_for(module.to_str().unwrap()), None);
+        std::fs::write(brew.join("bin/pamu2fcfg"), "").unwrap();
+        assert_eq!(pamu2fcfg_for(module.to_str().unwrap()), Some(brew.join("bin/pamu2fcfg")));
+        assert_eq!(pamu2fcfg_for("pam_u2f.so"), None);
+        std::fs::remove_dir_all(&brew).unwrap();
+        assert!(Path::new(SUDO).is_absolute());
     }
 
     #[test]

@@ -75,6 +75,10 @@ def bench_imports() -> None:
         ms = _best_ms(code, env)
         base = ms if base is None else base
         print(f"bench: python start-up: {label}: {ms:.1f} ms ({ms - base:+.1f} ms over a bare interpreter)")
+    for label, code in (("import zenteru", "import zenteru"), ("import tempfile, zenteru (as it was imported before)", "import tempfile, zenteru")):
+        n = subprocess.run([sys.executable, "-c", f"import sys; {code}; print(len(sys.modules))"], env=env, check=True,
+                           capture_output=True, text=True).stdout.strip()
+        print(f"bench: python start-up: {label}: {n} modules loaded, {_best_ms(code, env, 25):.1f} ms")
     for label, code in cases[2:]:
         tree = _import_tree(code, env)
         print(f"bench: python start-up: {label}: slowest modules: " + ", ".join(f"{n} {ms:.1f} ms" for ms, n in tree))

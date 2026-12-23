@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import sys
-import tempfile
 from typing import Any, Awaitable, Callable, Optional, Union
 
 from .errors import AuthenticationError, ConnectionClosed, RPCError
@@ -38,7 +37,14 @@ _EARLY_EVENT_LIMIT = 256
 
 def default_runtime_dir() -> str:
     """``$TMPDIR/zenteru-$UID`` — where the socket and cookie live by default."""
-    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    tmp = os.environ.get("TMPDIR")
+    if not tmp:
+        # Imported only here: tempfile brings shutil, random and the
+        # compression modules with it, a sixth of what a plugin spends
+        # importing this package, for a variable that is always set.
+        import tempfile
+
+        tmp = tempfile.gettempdir()
     return os.path.join(tmp, f"zenteru-{os.getuid()}")
 
 

@@ -2645,8 +2645,13 @@ impl App {
         }
         let Some(sid) = self.windows[wi].active_session().map(String::from) else { return };
         let (col, row) = self.cell_at(wi, x, y);
+        // The pointer merely passing over (no button) changes nothing to
+        // draw, unless it brings the focus back from the side panel.
+        let passing = action == MouseAction::Motion && btn == MouseButton::None;
+        if !passing || self.windows[wi].focus != Focus::Terminal {
+            self.windows[wi].dirty = true;
+        }
         self.windows[wi].focus = Focus::Terminal;
-        self.windows[wi].dirty = true;
         if self.open_click(wid, &sid, btn, action, col, row, mods) {
             return;
         }

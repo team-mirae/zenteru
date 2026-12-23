@@ -860,6 +860,40 @@ fn perf_ui_text_whole_at_any_width() {
     println!("whole lines: the same raster at every width they fit");
 }
 
+/// The zenteru-text routines the terminal calls for every character it
+/// prints (no window, no fonts): the width of a code point, and with it
+/// what feeding a screen of text to the grid costs.
+#[test]
+#[ignore = "a measurement"]
+fn perf_widths() {
+    use zenteru_text::cwidth::char_width;
+    let sets: [(&str, Vec<char>); 6] = [
+        ("ascii", (0x20u32..0x7f).filter_map(char::from_u32).collect()),
+        ("hangul", (0xAC00u32..0xD7A4).step_by(3).filter_map(char::from_u32).collect()),
+        ("kana", (0x3041u32..0x3097).chain(0x30A1..0x30FB).filter_map(char::from_u32).collect()),
+        ("kanji", (0x4E00u32..0xA000).step_by(5).filter_map(char::from_u32).collect()),
+        ("box drawing", (0x2500u32..0x25A0).filter_map(char::from_u32).collect()),
+        ("emoji", (0x1F600u32..0x1F650).filter_map(char::from_u32).collect()),
+    ];
+    for (name, chars) in &sets {
+        let mut sum = 0;
+        let (min, _) = time(50, || {
+            for _ in 0..20 {
+                for &c in chars {
+                    sum += char_width(std::hint::black_box(c));
+                }
+            }
+        });
+        let n = chars.len() * 20;
+        // What the terminal does with them: a full grid's worth, fed as text.
+        let text: String = chars.iter().cycle().take(COLS * ROWS).collect();
+        let bytes = format!("\x1b[H{text}");
+        let mut t = Terminal::new(COLS, ROWS);
+        let (feed, _) = time(20, || t.feed(bytes.as_bytes()));
+        println!("{name:12} char_width {:5.1} ns | feeding {} of them to a {COLS} x {ROWS} grid: {feed:.3} ms, {:.1} ns each (widths sum to {})", min * 1e6 / n as f64, COLS * ROWS, feed * 1e6 / (COLS * ROWS) as f64, sum / (50 * 20));
+    }
+}
+
 /// For a sampling profiler: prints its pid, then redraws one screen for a
 /// while. `ZENTERU_PERF_SPIN` picks the screen (dense, typical, themed,
 /// blank) or `unseen` (every hangul syllable and kanji once per style);

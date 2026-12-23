@@ -614,4 +614,8 @@ fn hyperlinks_and_line_ids() {
     assert_eq!(row.cells[1].link, row.cells[2].link);
     // A row gets its id when something is first written on it.
     assert!(t.screen()[0].id != 0 && t.screen()[1].id == 0 && t.screen()[2].id != 0);
+    // The same URI again is the same link; a new one gets the next id.
+    let t = term(10, 1, "\x1b]8;;https://a.example\x07a\x1b]8;;https://b.example\x07b\x1b]8;;https://a.example\x07c\x1b]8;id=7;https://b.example\x07d");
+    let ids: Vec<u16> = t.screen()[0].cells.iter().map(|c| c.link).collect();
+    assert_eq!((ids, t.link(2), t.link(3)), (vec![1, 2, 1, 2], Some("https://b.example"), None));
 }

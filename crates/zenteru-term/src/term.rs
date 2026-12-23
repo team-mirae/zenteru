@@ -6,7 +6,8 @@
 //! character that does not fit at the right margin wraps (leaving a
 //! padding spacer that reflow knows to drop).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use zenteru_text::cwidth::char_width;
 
@@ -188,7 +189,9 @@ pub struct Terminal {
     events: Vec<Event>,
     /// Rows scrolled back from the bottom in the view.
     pub display_offset: usize,
-    links: Vec<String>,
+    links: Vec<Arc<str>>,
+    /// The id of each link in `links`, to find one again without a search.
+    link_ids: HashMap<Arc<str>, u16>,
     parser: Option<Parser>,
     last_char: Option<char>,
     rng: u64,
@@ -243,6 +246,7 @@ impl Terminal {
             events: Vec::new(),
             display_offset: 0,
             links: Vec::new(),
+            link_ids: HashMap::new(),
             parser: Some(Parser::new()),
             last_char: None,
             rng: crate::lineref::seed(),
@@ -289,7 +293,7 @@ impl Terminal {
     }
 
     pub fn link(&self, id: u16) -> Option<&str> {
-        id.checked_sub(1).and_then(|i| self.links.get(i as usize)).map(String::as_str)
+        id.checked_sub(1).and_then(|i| self.links.get(i as usize)).map(|l| &**l)
     }
 
     /// Absolute index of the first screen row.
@@ -1281,17 +1285,20 @@ impl Terminal {
                 if uri.is_empty() {
                     self.cursor.attrs.link = 0;
                 } else {
-                    let id = match self.links.iter().position(|l| l == uri) {
-                        Some(i) => i + 1,
+                    let id = match self.link_ids.get(uri) {
+                        Some(&id) => id,
                         None => {
                             if self.links.len() >= u16::MAX as usize - 1 {
                                 self.links.clear();
+                                self.link_ids.clear();
                             }
-                            self.links.push(uri.to_string());
-                            self.links.len()
+                            let uri: Arc<str> = uri.into();
+                            self.links.push(uri.clone());
+                            self.link_ids.insert(uri, self.links.len() as u16);
+                            self.links.len() as u16
                         }
                     };
-                    self.cursor.attrs.link = id as u16;
+                    self.cursor.attrs.link = id;
                 }
             }
             "9" => self.events.push(Event::Notify(String::new(), rest.to_string())),

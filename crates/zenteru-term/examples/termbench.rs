@@ -4,7 +4,8 @@
 //!     cargo run --release -p zenteru-term --example termbench -- feed    # one section
 //!     cargo run --release -p zenteru-term --example termbench -- feed cjk --cols 120 --rows 40
 //!
-//! Sections: feed (parser + grid throughput), memory, resize, editline, and
+//! Sections: feed (parser + grid throughput), memory, resize, editline,
+//! costly (input that costs far more than its length), and
 //! two that spawn /bin/cat on a pty and so only run when named: session (a
 //! flood through session.rs with a stand-in UI thread) and pty (what the
 //! pty delivers with nothing parsed). Options: --cols N --rows N (default 480x118, a
@@ -518,6 +519,42 @@ fn editline_section(o: &Opts) {
     }
 }
 
+/// Sequences whose cost is out of proportion to their length: what a
+/// kilobyte of each holds the terminal lock for.
+fn costly_section(o: &Opts) {
+    println!("## costly: input that costs far more than its length, {}x{}, fed in 1 KiB reads", o.cols, o.rows);
+    println!("{:<44} {:>10} {:>10} {:>10}", "input", "KiB", "ms", "ms/KiB");
+    let links = |n: usize| {
+        let mut d = Vec::new();
+        for i in 0..n {
+            d.extend_from_slice(format!("\x1b]8;;file:///Users/me/project/src/dir/file{i}.rs\x1b\\file{i}.rs\x1b]8;;\x1b\\\r\n").as_bytes());
+        }
+        d
+    };
+    let cases: [(&str, Vec<u8>); 9] = [
+        ("2,000 lines, a hyperlink of its own each", links(2_000)),
+        ("20,000 lines, a hyperlink of its own each", links(20_000)),
+        ("60,000 lines, a hyperlink of its own each", links(60_000)),
+        ("repeat a character 65,535 times, x 500", [b"x".to_vec(), b"\x1b[65535b".repeat(500)].concat()),
+        ("65,535 tabs forward, x 20,000", b"\x1b[65535I".repeat(20_000)),
+        ("65,535 tabs back, x 20,000", b"\x1b[65535Z".repeat(20_000)),
+        ("insert 999 blanks in a full row, x 20,000", [b"x".repeat(o.cols), b"\r".to_vec(), b"\x1b[999@".repeat(20_000)].concat()),
+        ("scroll up 999 lines, x 20,000", [b"x\r\n".repeat(o.rows), b"\x1b[999S".repeat(20_000)].concat()),
+        ("reset (ESC c), x 20,000", b"\x1bc".repeat(20_000)),
+    ];
+    for (label, data) in cases {
+        let (ms, _, _) = time_ms(o.runs.min(3), || {
+            let mut t = Terminal::new(o.cols, o.rows);
+            for chunk in data.chunks(1024) {
+                t.feed(chunk);
+                let _ = (t.take_responses(), t.take_events());
+            }
+        });
+        let kib = data.len() as f64 / 1024.0;
+        println!("{:<44} {:>10.1} {:>10.2} {:>10.3}", label, kib, ms, ms / kib);
+    }
+}
+
 fn session_section(o: &Opts) {
     use zenteru_term::session::{Session, SessionConfig};
     let tmp = std::env::temp_dir().join(format!("zt-bench-{}", std::process::id()));
@@ -674,6 +711,9 @@ fn main() {
     }
     if run("editline") {
         editline_section(&o);
+    }
+    if run("costly") {
+        costly_section(&o);
     }
     if section == Some("session") {
         session_section(&o);

@@ -314,6 +314,10 @@ pub struct Renderer {
     buffers: Vec<InstBuffer>,
     /// Counts the frames encoded: a buffer's age.
     encoded: u64,
+    /// The atlas filled up and was emptied (`alloc`). A frame being queued
+    /// just then is spoilt: what it queued before points at glyphs that
+    /// newer ones have since been written over (`ui::draw` starts again).
+    pub flushed: bool,
 }
 
 /// A Metal buffer of instances, free for another frame once the GPU has
@@ -382,6 +386,7 @@ impl Renderer {
             spare_idle: 0,
             buffers: Vec::new(),
             encoded: 0,
+            flushed: false,
         }
     }
 
@@ -537,6 +542,7 @@ impl Renderer {
             self.shelf_h = 0;
         }
         if self.shelf_y + h > self.atlas_size {
+            self.flushed = true;
             self.glyphs.clear();
             self.images.clear();
             self.ui.clear();

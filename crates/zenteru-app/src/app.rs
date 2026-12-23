@@ -215,6 +215,9 @@ pub struct Win {
     /// Its display has no use for another frame before this (`ui::draw`
     /// sets it, a frame's time ahead).
     pub next_frame: Instant,
+    /// Its last frame was dropped and queued again (the atlas was emptied
+    /// under it).
+    pub requeued: bool,
     /// A selection drag in the panel input is in progress.
     pub panel_drag: bool,
     /// Dragging the panel's edge: (pointer x at press in px, width pt at press).
@@ -655,6 +658,7 @@ impl App {
             dirty: true,
             unseen: 0,
             next_frame: Instant::now(),
+            requeued: false,
             panel_drag: false,
             panel_resize: None,
             edge_hover: false,
@@ -873,6 +877,7 @@ impl App {
                     dirty: true,
                     unseen: 0,
                     next_frame: Instant::now(),
+                    requeued: false,
                     panel_drag: false,
                             panel_resize: None,
                     edge_hover: false,

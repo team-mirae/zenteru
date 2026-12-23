@@ -1055,6 +1055,17 @@ pub fn draw(app: &mut App, wid: &str) {
     if animate {
         win.dirty = true;
     }
+    // The atlas was emptied while this frame was being queued: its earlier
+    // glyphs now point at other glyphs' pixels. Don't show it; queue it
+    // again at once, from an atlas that will hold all of it. (Once: a frame
+    // that empties the atlas twice running is shown as it is.)
+    let spoilt = std::mem::take(&mut renderer.flushed) && !std::mem::replace(&mut win.requeued, false);
+    if spoilt {
+        (win.requeued, win.dirty, win.next_frame) = (true, true, started);
+        renderer.recycle(f);
+        return;
+    }
+    win.requeued = false;
     renderer.stats.frames += 1;
     renderer.stats.build_ns += started.elapsed().as_nanos() as u64;
     let waited = win.handle.present(renderer, &f, (l.w, l.h), std::mem::take(&mut win.unseen));

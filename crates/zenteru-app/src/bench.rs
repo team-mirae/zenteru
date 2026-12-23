@@ -203,3 +203,46 @@ fn bench_clock() {
     });
     println!("bench: clock: clock::now {:.0} ns ({:.3} ms of every second at 120 Hz)", best * 1e6 / N as f64, best / N as f64 * 120.0);
 }
+
+/// A new tab's shell is forked from the app, and fork copies the address
+/// space's map: what Session::spawn costs in a process that has Metal,
+/// CoreText and their mappings loaded (the nearest a test gets to the
+/// running app), next to one that has not.
+#[test]
+#[ignore]
+fn bench_new_tab_in_a_loaded_process() {
+    use zenteru_term::session::{Session, SessionConfig};
+    let dir = std::env::temp_dir().join(format!("zt-bench-fork-{}", std::process::id()));
+    let spawn = |tag: &str| {
+        let mut best = f64::MAX;
+        for i in 0..10 {
+            let t = Instant::now();
+            let s = Session::spawn(SessionConfig {
+                id: format!("{tag}{i}"),
+                cols: 480,
+                rows: 118,
+                cell_px: (8, 16),
+                cwd: None,
+                command: Some("sleep 2"),
+                shell_integration: None,
+                dir: dir.join(format!("{tag}{i}")),
+                api_socket: None,
+                extra_env: vec![],
+            })
+            .unwrap();
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            drop(s);
+        }
+        best
+    };
+    let bare = spawn("a");
+    let mut r = crate::render::Renderer::new(13.0);
+    r.fonts(1.0);
+    r.fonts(2.0);
+    let info = crate::splash::cli_info();
+    std::hint::black_box(crate::splash::render(&info));
+    let loaded = spawn("b");
+    println!("bench: new tab: Session::spawn {bare:.2} ms in a bare process, {loaded:.2} ms once the renderer and fonts are loaded");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = std::fs::remove_dir_all(&dir);
+}

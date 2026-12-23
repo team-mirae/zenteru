@@ -384,9 +384,15 @@ fn screen(text: &str, cols: usize, rows: usize) -> Terminal {
 }
 
 fn frame(r: &mut Renderer, t: &Terminal, l: &Layout) -> Frame {
-    let mut f = Frame::new(rgba(pal::BG, 1.0));
+    let mut f = r.frame(rgba(pal::BG, 1.0));
     crate::ui::cells(r, &mut f, t, l, None, pal::FG, pal::BG);
     f
+}
+
+/// Build a frame as the app does one after another: into the last one's buffer.
+fn redraw(r: &mut Renderer, t: &Terminal, l: &Layout) {
+    let f = frame(r, t, l);
+    r.recycle(std::hint::black_box(f));
 }
 
 /// (min, median) in milliseconds of `runs` calls.
@@ -420,15 +426,14 @@ fn perf_frame() {
         let cold = cold0.elapsed().as_secs_f64() * 1e3;
         let (glyphs, rects) = (f.insts.iter().filter(|i| i.kind != 0).count(), f.insts.iter().filter(|i| i.kind == 0).count());
         let d = digest(&r, &f, &l);
+        let insts = f.insts.len();
+        r.recycle(f);
         let a0 = allocs();
-        std::hint::black_box(frame(&mut r, &t, &l));
+        redraw(&mut r, &t, &l);
         let a1 = allocs();
-        let (min, med) = time(40, || {
-            std::hint::black_box(frame(&mut r, &t, &l));
-        });
+        let (min, med) = time(40, || redraw(&mut r, &t, &l));
         println!(
-            "{name:8} warm {min:7.3} ms min {med:7.3} ms median | first frame {cold:8.2} ms | {} instances ({glyphs} glyphs, {rects} rects) | {} allocations, {} KiB per frame | pixels {d:016x}",
-            f.insts.len(),
+            "{name:8} warm {min:7.3} ms min {med:7.3} ms median | first frame {cold:8.2} ms | {insts} instances ({glyphs} glyphs, {rects} rects) | {} allocations, {} KiB per frame | pixels {d:016x}",
             a1.0 - a0.0,
             (a1.1 - a0.1) / 1024,
         );
@@ -489,9 +494,7 @@ fn perf_cold() {
         let f = frame(&mut r, &t, &l);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         let new = r.counts().0 - before;
-        let (again, _) = time(10, || {
-            std::hint::black_box(frame(&mut r, &t, &l));
-        });
+        let (again, _) = time(10, || redraw(&mut r, &t, &l));
         println!("a screen of unseen {name}: {new} new glyphs, frame {ms:.1} ms ({:.1} us per glyph); the same frame again {again:.3} ms; {} instances", ms * 1e3 / new as f64, f.insts.len());
     }
     let (glyphs, ui, shelf) = r.counts();

@@ -308,6 +308,8 @@ pub struct Renderer {
     ui: HashMap<(String, UiWeight, u32, u32, [u8; 4], u32), Option<(GlyphEntry, f32)>>,
     /// UI font (ascent, descent) by size in tenths of a pixel.
     ui_metrics: HashMap<u32, (f32, f32)>,
+    /// The instance buffer of the last frame drawn, for the next one.
+    spare: Vec<Inst>,
     pub font_size: f64,
     /// The Latin font by name (settings: `latin font`); None: SF Mono.
     pub latin_font: Option<String>,
@@ -355,9 +357,27 @@ impl Renderer {
             fonts: HashMap::new(),
             ui: HashMap::new(),
             ui_metrics: HashMap::new(),
+            spare: Vec::new(),
             font_size,
             latin_font: None,
         }
+    }
+
+    /// A frame to build into. It takes over the buffer of the last frame
+    /// given to `recycle`: a full screen is 6 MB of instances, which were
+    /// allocated, grown four times and freed again for every frame.
+    pub fn frame(&mut self, clear: Rgba) -> Frame {
+        let mut insts = std::mem::take(&mut self.spare);
+        if insts.capacity() == 0 {
+            return Frame::new(clear);
+        }
+        insts.clear();
+        Frame { insts, clear }
+    }
+
+    /// Keep a frame's buffer, once it has been drawn, for the next frame.
+    pub fn recycle(&mut self, f: Frame) {
+        self.spare = f.insts;
     }
 
     fn make_atlas(device: &ProtocolObject<dyn MTLDevice>, size: u32) -> Retained<ProtocolObject<dyn MTLTexture>> {

@@ -113,13 +113,63 @@ pub fn resources_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Per-user runtime dir: `$TMPDIR/zenteru-$UID` (0700), holding the API
-/// socket and cookie.
-pub fn runtime_dir() -> PathBuf {
-    unsafe extern "C" {
-        fn getuid() -> u32;
+unsafe extern "C" {
+    fn getuid() -> u32;
+    fn confstr(name: i32, buf: *mut std::ffi::c_char, len: usize) -> usize;
+}
+
+/// Make `dir` a folder of this user's that nobody else can enter: created
+/// 0700 when it isn't there, and when it is, it must be a real folder (not
+/// a link to one) that this user owns; then its mode is set to 0700.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
     }
-    std::env::temp_dir().join(format!("zenteru-{}", unsafe { getuid() }))
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other("a link or a file is in its place"));
+    }
+    if meta.uid() != unsafe { getuid() } {
+        return Err(std::io::Error::other("it belongs to another user"));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The temporary folder macOS keeps for this user alone
+/// (`getconf DARWIN_USER_TEMP_DIR`), whatever `$TMPDIR` says.
+fn user_temp_dir() -> Option<PathBuf> {
+    const CS_DARWIN_USER_TEMP_DIR: i32 = 65537;
+    let mut buf = [0u8; 1024];
+    let n = unsafe { confstr(CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    (1..=buf.len()).contains(&n).then(|| PathBuf::from(String::from_utf8_lossy(&buf[..n - 1]).into_owned()))
+}
+
+/// `name` in `tmp`, as a private folder; if it can't be made one there
+/// (`tmp` is shared, like /tmp, and someone else got to the name first),
+/// in `own` instead.
+fn runtime_dir_in(tmp: &Path, own: Option<&Path>, name: &str) -> PathBuf {
+    let dir = tmp.join(name);
+    if let Err(e) = private_dir(&dir) {
+        if let Some(alt) = own.map(|o| o.join(name)).filter(|alt| *alt != dir && private_dir(alt).is_ok()) {
+            eprintln!("zenteru: not using {} ({e}); using {}", dir.display(), alt.display());
+            return alt;
+        }
+        eprintln!("zenteru: {} is not private ({e})", dir.display());
+    }
+    dir
+}
+
+/// Per-user runtime dir: `$TMPDIR/zenteru-$UID` (0700), holding the API
+/// socket and cookie and each tab's session folder, which its shell reads
+/// commands from: it has to be this user's own, not one found under that
+/// name (see `runtime_dir_in`).
+pub fn runtime_dir() -> PathBuf {
+    runtime_dir_in(&std::env::temp_dir(), user_temp_dir().as_deref(), &format!("zenteru-{}", unsafe { getuid() }))
 }
 
 pub fn support_dir() -> PathBuf {
@@ -167,4 +217,62 @@ pub fn app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let bundle = exe.parent()?.parent()?.parent()?;
     (bundle.extension().is_some_and(|e| e == "app")).then(|| bundle.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_private_dir_is_ours_alone() {
+        let t = std::env::temp_dir().join(format!("zenteru-platform-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        // Made 0700; one that is there and looser is tightened.
+        assert!(private_dir(&t.join("new")).is_ok());
+        assert_eq!(mode(&t.join("new")), 0o700);
+        std::fs::create_dir(t.join("loose")).unwrap();
+        std::fs::set_permissions(t.join("loose"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_dir(&t.join("loose")).is_ok());
+        assert_eq!(mode(&t.join("loose")), 0o700);
+        // A link under the name, even to a folder of ours, is refused and
+        // what it points at is not touched.
+        std::fs::create_dir(t.join("elsewhere")).unwrap();
+        std::fs::set_permissions(t.join("elsewhere"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(t.join("elsewhere"), t.join("link")).unwrap();
+        assert!(private_dir(&t.join("link")).is_err());
+        assert_eq!(mode(&t.join("elsewhere")), 0o755);
+        std::fs::write(t.join("file"), "").unwrap();
+        assert!(private_dir(&t.join("file")).is_err());
+        // Someone else's folder (root's) is refused.
+        assert!(private_dir(Path::new("/usr")).is_err());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_dir_taken_by_someone_else_is_not_used() {
+        let t = std::env::temp_dir().join(format!("zenteru-runtime-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (shared, own, theirs) = (t.join("shared"), t.join("own"), t.join("theirs"));
+        for d in [&shared, &own, &theirs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Nobody in the way: the usual place.
+        assert_eq!(runtime_dir_in(&shared, Some(&own), "zenteru-1"), shared.join("zenteru-1"));
+        assert_eq!(mode(&shared.join("zenteru-1")), 0o700);
+        // The name already leads somewhere else: the user's own folder.
+        std::os::unix::fs::symlink(&theirs, shared.join("zenteru-2")).unwrap();
+        assert_eq!(runtime_dir_in(&shared, Some(&own), "zenteru-2"), own.join("zenteru-2"));
+        assert_eq!(mode(&own.join("zenteru-2")), 0o700);
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0);
+        std::fs::remove_dir_all(&t).unwrap();
+        // The folder macOS keeps for this user is there, and is not /tmp.
+        let user = user_temp_dir().unwrap();
+        assert!(user.is_dir() && !user.starts_with("/tmp") && !user.starts_with("/private/tmp"), "{}", user.display());
+    }
 }

@@ -11,7 +11,7 @@ use zenteru_term::cell::{Color, flags};
 use zenteru_text::palette::{self as pal, Rgb};
 use zenteru_text::text::{grapheme_width, str_width};
 
-use crate::app::{App, BAR_GRIP_PT, Confirm, Focus, Hits, Layout, PadHit, Panel, Sess, Tab, TRAFFIC_LIGHTS_PT};
+use crate::app::{App, BAR_GRIP_PT, Confirm, Focus, Hits, Layout, PadHit, Panel, Pos, Sess, Tab, TRAFFIC_LIGHTS_PT};
 use crate::font::{Style, UiWeight};
 use crate::render::{Corner, Frame, Grad, Rgba, Span, rgba};
 
@@ -192,6 +192,74 @@ fn elide(s: &str, max: usize) -> String {
     }
     let (t, _) = zenteru_text::text::truncate(s, max.saturating_sub(1));
     format!("{t}…")
+}
+
+/// The terminal's cells in view: backgrounds, glyphs, underlines and
+/// strikes. Apart from `draw` so that it runs without a window (perf.rs).
+pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_term::term::Terminal, l: &Layout, sel: Option<(Pos, Pos)>, fg_default: Rgb, bg_default: Rgb) {
+    let scale = l.scale;
+    let s = scale as f32;
+    let (cw, ch) = (l.cell_w, l.cell_h);
+    let reverse = t.modes.reverse_video;
+    let rows = l.rows.min(t.rows);
+    let cols = l.cols.min(t.cols);
+    for y in 0..rows {
+        let Some(row) = t.view_row(y) else { continue };
+        let abs = t.view_abs(y);
+        let py = l.term_y + y as f32 * ch;
+        for x in 0..cols {
+            let cell = &row.cells[x];
+            if cell.is_spacer() {
+                continue;
+            }
+            let wide = cell.is_wide();
+            let span = if wide { 2 } else { 1 };
+            let bold = cell.flags & flags::BOLD != 0;
+            let mut fg = resolve(cell.fg, fg_default, &t.palette, bold);
+            let mut bg = resolve(cell.bg, bg_default, &t.palette, false);
+            let mut bg_set = cell.bg != Color::Default;
+            if (cell.flags & flags::INVERSE != 0) != reverse {
+                std::mem::swap(&mut fg, &mut bg);
+                bg_set = true;
+            }
+            if cell.flags & flags::DIM != 0 {
+                fg = fg.lerp(bg, 0.45);
+            }
+            let selected = sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col) && !(a.line == b.line && a.col == b.col));
+            if selected {
+                bg = pal::SELECT_BG;
+                bg_set = true;
+            }
+            let px = l.term_x + x as f32 * cw;
+            if bg_set {
+                f.rect(px, py, cw * span as f32, ch, c(bg));
+            }
+            if cell.c == '\u{3000}' {
+                // Make 全角スペース visible.
+                f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, c(pal::ZENKAKU_SPACE_BG));
+            }
+            if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
+                let style = Style::from(bold, cell.flags & flags::ITALIC != 0);
+                renderer.push_glyph(f, &cell.text(), style, span as u32, px, py, c(fg), None, scale);
+            }
+            if cell.flags & flags::ANY_UNDERLINE != 0 || cell.link != 0 {
+                let ul = match cell.ul {
+                    Color::Default => fg,
+                    other => resolve(other, fg, &t.palette, false),
+                };
+                let uy = py + l.cell_h - (l.cell_h - renderer_ascent(renderer, scale)) * 0.55;
+                let th = (1.0 * s).max(1.0);
+                let a = if cell.flags & flags::ANY_UNDERLINE == 0 { 0.5 } else { 1.0 };
+                f.rect(px, uy, cw * span as f32, th, rgba(ul, a));
+                if cell.flags & flags::DOUBLE_UNDERLINE != 0 {
+                    f.rect(px, uy + 2.0 * th, cw * span as f32, th, c(ul));
+                }
+            }
+            if cell.flags & flags::STRIKE != 0 {
+                f.rect(px, py + ch * 0.55, cw * span as f32, (1.0 * s).max(1.0), c(fg));
+            }
+        }
+    }
 }
 
 pub fn draw(app: &mut App, wid: &str) {
@@ -415,66 +483,9 @@ pub fn draw(app: &mut App, wid: &str) {
                 f.rect(0.0, l.tabbar_h, l.panel_x, l.h - l.tabbar_h, rgba(bg_default, tint));
             }
             let sel = sess.selection.as_ref().map(|s| s.ordered());
-            let reverse = t.modes.reverse_video;
             let rows = l.rows.min(t.rows);
             let cols = l.cols.min(t.cols);
-            for y in 0..rows {
-                let Some(row) = t.view_row(y) else { continue };
-                let abs = t.view_abs(y);
-                let py = l.term_y + y as f32 * ch;
-                for x in 0..cols {
-                    let cell = &row.cells[x];
-                    if cell.is_spacer() {
-                        continue;
-                    }
-                    let wide = cell.is_wide();
-                    let span = if wide { 2 } else { 1 };
-                    let bold = cell.flags & flags::BOLD != 0;
-                    let mut fg = resolve(cell.fg, fg_default, &t.palette, bold);
-                    let mut bg = resolve(cell.bg, bg_default, &t.palette, false);
-                    let mut bg_set = cell.bg != Color::Default;
-                    if (cell.flags & flags::INVERSE != 0) != reverse {
-                        std::mem::swap(&mut fg, &mut bg);
-                        bg_set = true;
-                    }
-                    if cell.flags & flags::DIM != 0 {
-                        fg = fg.lerp(bg, 0.45);
-                    }
-                    let selected = sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col) && !(a.line == b.line && a.col == b.col));
-                    if selected {
-                        bg = pal::SELECT_BG;
-                        bg_set = true;
-                    }
-                    let px = l.term_x + x as f32 * cw;
-                    if bg_set {
-                        f.rect(px, py, cw * span as f32, ch, c(bg));
-                    }
-                    if cell.c == '\u{3000}' {
-                        // Make 全角スペース visible.
-                        f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, c(pal::ZENKAKU_SPACE_BG));
-                    }
-                    if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
-                        let style = Style::from(bold, cell.flags & flags::ITALIC != 0);
-                        renderer.push_glyph(&mut f, &cell.text(), style, span as u32, px, py, c(fg), None, scale);
-                    }
-                    if cell.flags & flags::ANY_UNDERLINE != 0 || cell.link != 0 {
-                        let ul = match cell.ul {
-                            Color::Default => fg,
-                            other => resolve(other, fg, &t.palette, false),
-                        };
-                        let uy = py + l.cell_h - (l.cell_h - renderer_ascent(renderer, scale)) * 0.55;
-                        let th = (1.0 * s).max(1.0);
-                        let a = if cell.flags & flags::ANY_UNDERLINE == 0 { 0.5 } else { 1.0 };
-                        f.rect(px, uy, cw * span as f32, th, rgba(ul, a));
-                        if cell.flags & flags::DOUBLE_UNDERLINE != 0 {
-                            f.rect(px, uy + 2.0 * th, cw * span as f32, th, c(ul));
-                        }
-                    }
-                    if cell.flags & flags::STRIKE != 0 {
-                        f.rect(px, py + ch * 0.55, cw * span as f32, (1.0 * s).max(1.0), c(fg));
-                    }
-                }
-            }
+            cells(renderer, &mut f, &t, &l, sel, fg_default, bg_default);
             // Cursor (only when the view is at the bottom).
             let cx = t.cursor.x.min(cols.saturating_sub(1));
             let cy = t.cursor.y;

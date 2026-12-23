@@ -14,6 +14,8 @@ mod splash;
 mod music;
 mod notices;
 mod open_click;
+#[cfg(test)]
+mod perf;
 mod platform;
 mod render;
 mod sudo_auth;

@@ -582,6 +582,24 @@ impl Renderer {
     }
 }
 
+/// What perf.rs reads back.
+#[cfg(test)]
+impl Renderer {
+    /// (glyph rasters, ui rasters, (shelf x, shelf y, shelf height)).
+    pub fn counts(&self) -> (usize, usize, (u32, u32, u32)) {
+        (self.glyphs.len(), self.ui.len(), (self.shelf_x, self.shelf_y, self.shelf_h))
+    }
+
+    /// The atlas as BGRA bytes, and its side in pixels.
+    pub fn atlas_pixels(&self) -> (Vec<u8>, u32) {
+        let n = self.atlas_size as usize;
+        let mut data = vec![0u8; n * n * 4];
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: n, height: n, depth: 1 } };
+        unsafe { self.atlas.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::new(data.as_mut_ptr().cast()).unwrap(), n * 4, region, 0) };
+        (data, self.atlas_size)
+    }
+}
+
 /// Grapheme iteration without pulling unicode-segmentation into this crate
 /// directly (it comes through zenteru-text).
 mod unicode_segmentation_shim {

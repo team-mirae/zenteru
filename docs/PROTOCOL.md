@@ -156,7 +156,7 @@ zenteru touches `$ZENTERU_SESSION_DIR/skip-env-once`; the hook consumes it.
 | `prompt` | `{session_id, state, command|null, exit_status|null, cwd|null}` |
 | `keystroke` | `{session_id, characters, modifiers: [..], key_code}` (never delivered while `password_mode` is on) |
 | `focus` | `{window_id?, tab_id?, session_id?, active: bool}` |
-| `layout` | `{}` (any window/tab change) |
+| `layout` | `{}` (any window/tab change, a session's title included; several changes at once may arrive as one event) |
 | `variable` | `{session_id, name, value}` |
 | `password_mode` | `{session_id, active: bool}` |
 

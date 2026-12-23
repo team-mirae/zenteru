@@ -16,7 +16,6 @@ import os
 import socket
 import struct
 import sys
-import tempfile
 from typing import Any, Awaitable, Callable, Optional, Union
 
 from .errors import AuthenticationError, ConnectionClosed, RPCError
@@ -52,6 +51,11 @@ def _temp_root() -> str:
             user_tmp = None
         if user_tmp and os.path.isabs(user_tmp):
             return user_tmp
+    # Imported only here: tempfile brings shutil, random and the compression
+    # modules with it, a sixth of what a plugin spends importing this
+    # package, for a fallback that is hardly ever reached.
+    import tempfile
+
     return tempfile.gettempdir()
 
 
@@ -338,6 +342,9 @@ class Connection:
             await self.async_call("notify.unsubscribe", {"subscription": subscription})
         except (ConnectionClosed, RPCError):
             pass
+        # Events that were already on their way arrived with no callback to
+        # take them and were kept as "early"; nothing will ever claim them.
+        self._early_events.pop(subscription, None)
 
     # ------------------------------------------------------------------
     # server-initiated calls

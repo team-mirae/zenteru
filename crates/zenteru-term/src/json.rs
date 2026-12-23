@@ -135,23 +135,65 @@ impl Json {
     }
 }
 
+/// The bytes a JSON string can't always hold as they are: controls, the
+/// quote, the backslash, 0xC2, which starts U+0085, and 0xE2, which starts
+/// U+2028 and U+2029 (and much else).
+const SPECIAL: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = true;
+        i += 1;
+    }
+    t[b'"' as usize] = true;
+    t[b'\\' as usize] = true;
+    t[0xC2] = true;
+    t[0xE2] = true;
+    t
+};
+
 fn write_str(s: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // (U+0085, U+2028 and U+2029 end a line for some readers, as the
-            // C0 controls do: a string must never look like two messages.)
-            c if (c as u32) < 0x20 || c == '\u{85}' || c == '\u{2028}' || c == '\u{2029}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    // Most text needs no escaping: copy the runs between the characters
+    // that do, instead of pushing one character at a time. Every byte
+    // looked for is ASCII or starts a character, so the cuts fall on
+    // character boundaries.
+    let b = s.as_bytes();
+    let (mut from, mut i) = (0, 0);
+    while i < b.len() {
+        if !SPECIAL[b[i] as usize] {
+            i += 1;
+            continue;
         }
+        let (esc, len) = match b[i] {
+            b'"' => ("\\\"", 1),
+            b'\\' => ("\\\\", 1),
+            b'\n' => ("\\n", 1),
+            b'\r' => ("\\r", 1),
+            b'\t' => ("\\t", 1),
+            c if c < 0x20 => {
+                out.push_str(&s[from..i]);
+                let _ = write!(out, "\\u{c:04x}");
+                i += 1;
+                from = i;
+                continue;
+            }
+            // U+0085, U+2028 and U+2029 end a line for some readers, as the
+            // C0 controls do: a string must never look like two messages.
+            0xC2 if b[i + 1..].starts_with(&[0x85]) => ("\\u0085", 2),
+            0xE2 if b[i + 1..].starts_with(&[0x80, 0xA8]) => ("\\u2028", 3),
+            0xE2 if b[i + 1..].starts_with(&[0x80, 0xA9]) => ("\\u2029", 3),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[from..i]);
+        out.push_str(esc);
+        i += len;
+        from = i;
     }
+    out.push_str(&s[from..]);
     out.push('"');
 }
 
@@ -378,6 +420,43 @@ mod tests {
         assert_eq!(v.get("b").as_str(), Some("x\"\n한é"));
         assert_eq!(v.get("a").as_arr()[1].as_f64(), Some(2.5));
         assert_eq!(Json::parse(&v.to_string()).unwrap(), v);
+    }
+
+    /// How strings were written before: one character at a time (with
+    /// U+0085, which is escaped now too).
+    fn write_str_by_char(s: &str, out: &mut String) {
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\u{85}' || c == '\u{2028}' || c == '\u{2029}' => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    #[test]
+    fn strings_are_escaped_as_before() {
+        let mut cases: Vec<String> = ["", "plain", "한글 テキスト 全角 😀", "a\"b\\c", "tab\there\r\n", "\u{2028}x\u{2029}", "€ … ‧ \u{2027}\u{202a}", "\u{1b}[0m\u{7f}\u{0}", "ends with \\", "\"", "â"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Every character up to U+2FFF, alone and between others.
+        cases.extend((0..0x3000u32).filter_map(char::from_u32).flat_map(|c| [c.to_string(), format!("가{c}b{c}{c}")]));
+        for s in &cases {
+            let (mut new, mut old) = (String::new(), String::new());
+            write_str(s, &mut new);
+            write_str_by_char(s, &mut old);
+            assert_eq!(new, old, "{s:?}");
+            assert_eq!(Json::parse(&new).unwrap(), Json::Str(s.clone()));
+        }
     }
 
     #[test]

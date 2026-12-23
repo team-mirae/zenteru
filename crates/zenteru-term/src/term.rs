@@ -405,6 +405,31 @@ impl Terminal {
         (all, cursor)
     }
 
+    /// The text of `edit_line` without the cursor's place in it: counting
+    /// graphemes up to the cursor is most of what `edit_line` costs, and
+    /// who only reads the line (the remembered-password check, on every
+    /// change of the screen) has no use for it.
+    pub fn edit_text(&self) -> String {
+        let (cy, cx) = self.cursor_abs();
+        let start = match self.prompt.input_start {
+            Some(s) if self.prompt.phase == PromptPhase::Editing && s <= (cy, cx) => s,
+            _ => {
+                let mut l = cy;
+                while l > self.dropped && self.line(l - 1).is_some_and(|r| r.wrapped) {
+                    l -= 1;
+                }
+                (l, 0)
+            }
+        };
+        let mut end_line = cy;
+        while self.line(end_line).is_some_and(|r| r.wrapped) {
+            end_line += 1;
+        }
+        let mut all = self.text_range(start, (end_line, self.cols));
+        all.truncate(all.trim_end_matches(' ').len());
+        all
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(2);
         let rows = rows.max(1);
@@ -2199,6 +2224,24 @@ mod tests {
         t.feed(b"\x1b[3C\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
         assert_eq!(t.prompt.command.as_deref(), Some("ls -la"));
         assert_eq!(t.prompt.exit_status, Some(0));
+    }
+
+    #[test]
+    fn edit_text_is_the_text_of_edit_line() {
+        let cases = [
+            (20, 3, "\x1b]133;A\x07$ \x1b]133;B\x07ls -la"),
+            (20, 3, "\x1b]133;A\x07$ \x1b]133;B\x07ls -la\x1b[3D"),
+            // A command line that wraps, with zenkaku characters in it.
+            (10, 4, "\x1b]133;A\x07% \x1b]133;B\x07echo 한글 テキスト and more"),
+            // No shell marks: the logical line the cursor is on.
+            (10, 4, "first\r\nPassword for someone: hunter22 "),
+            (8, 3, "a line long enough to wrap and scroll off the screen"),
+            (10, 2, ""),
+        ];
+        for (cols, rows, input) in cases {
+            let t = term(cols, rows, input);
+            assert_eq!(t.edit_text(), t.edit_line().0, "{input:?}");
+        }
     }
 
     #[test]

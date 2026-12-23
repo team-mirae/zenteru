@@ -120,13 +120,18 @@ impl Session {
         })?;
 
         let mut r: File = p.reader()?;
-        let (term2, exited2, dirty2, tx2) = (term.clone(), exited.clone(), dirty.clone(), tx.clone());
+        // The reader doesn't keep the terminal alive: a closed tab's grid
+        // and scrollback go with the session, even while a program that
+        // survived the hang-up still holds the tty. What such a program
+        // prints from then on is read and dropped, as it always was.
+        let (term2, exited2, dirty2, tx2) = (Arc::downgrade(&term), exited.clone(), dirty.clone(), tx.clone());
         std::thread::Builder::new().name(format!("pty-r-{}", c.id)).spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match r.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        let Some(term2) = term2.upgrade() else { continue };
                         let resp = {
                             let mut t = term2.lock().unwrap();
                             t.feed(&buf[..n]);
@@ -279,6 +284,10 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+        // A full scrollback is a couple of hundred megabytes in ten
+        // thousand allocations: free it off the caller's (main) thread.
+        let term = std::mem::replace(&mut self.term, Arc::new(Mutex::new(Terminal::new(2, 1))));
+        let _ = std::thread::Builder::new().name("term-drop".into()).spawn(move || drop(term));
     }
 }
 
@@ -374,5 +383,37 @@ mod tests {
         assert!(!fs::read_to_string(dir.join("env")).unwrap().contains("TOKEN"));
         drop(s);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_closed_session_frees_its_terminal_at_once() {
+        let dir = std::env::temp_dir().join(format!("zt-sess-free-{}", std::process::id()));
+        // A program that ignores the hang-up and keeps the tty open.
+        let s = Session::spawn(SessionConfig {
+            id: "s1".into(),
+            cols: 40,
+            rows: 5,
+            cell_px: (8, 16),
+            cwd: None,
+            command: Some("trap '' HUP; printf ready; sleep 3"),
+            shell_integration: None,
+            dir: dir.clone(),
+            api_socket: None,
+            extra_env: vec![],
+        })
+        .unwrap();
+        for _ in 0..300 {
+            if s.term.lock().unwrap().screen()[0].text().contains("ready") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let term = Arc::downgrade(&s.term);
+        drop(s);
+        let freed = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            term.strong_count() == 0
+        });
+        assert!(freed, "the terminal outlived its session");
     }
 }

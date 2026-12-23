@@ -102,17 +102,18 @@ def history_items(req: Request) -> list[Item]:
     return out
 
 
-def _result_line(req: Request, item: Item) -> str:
-    gs = graphemes(req.ctx.before)
-    keep = max(0, len(gs) - item.delete_before)
-    return "".join(gs[:keep]) + item.text
-
-
 def dedupe(req: Request, items: list[Item]) -> list[Item]:
+    # The line each item would leave: what it keeps of the text before the
+    # cursor, then its own text. Split the line once, not once per item.
+    gs = graphemes(req.ctx.before)
+    kept: dict[int, str] = {}
     seen: set[str] = set()
     out = []
     for it in items:
-        key = _result_line(req, it)
+        keep = max(0, len(gs) - it.delete_before)
+        if keep not in kept:
+            kept[keep] = "".join(gs[:keep])
+        key = kept[keep] + it.text
         if key in seen or key == req.ctx.before:
             continue
         seen.add(key)

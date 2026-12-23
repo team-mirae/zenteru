@@ -44,6 +44,10 @@ def _is_ri(ch: str) -> bool:
 
 
 def graphemes(s: str) -> list[str]:
+    # Most command lines are ASCII, where every character is a grapheme of
+    # its own (but for CR LF).
+    if s.isascii() and "\r" not in s:
+        return list(s)
     out: list[str] = []
     ri_run = 0
     for ch in s:

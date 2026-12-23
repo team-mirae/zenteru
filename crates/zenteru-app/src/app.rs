@@ -407,6 +407,10 @@ pub struct App {
     pub run_dir: PathBuf,
     pub transient_dir: PathBuf,
     plugins: Vec<(String, Child)>,
+    /// The search for a Python to run the plugins with. It has to start
+    /// one to ask its version, so `new` begins it on a thread of its own,
+    /// alongside the rest of the launch; `start_plugins` collects it.
+    python: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     pub cookie: String,
     pub resources: PathBuf,
     pub key_window: Option<String>,
@@ -470,6 +474,7 @@ fn rand_u64() -> u64 {
 
 impl App {
     pub fn new() -> App {
+        let python = std::thread::Builder::new().name("find-python".into()).spawn(platform::find_python).ok();
         let resources = platform::resources_dir();
         let rt = platform::runtime_dir();
         let run_dir = match &rt {
@@ -524,6 +529,7 @@ impl App {
             run_dir,
             transient_dir,
             plugins: Vec::new(),
+            python,
             cookie,
             resources,
             key_window: None,
@@ -980,6 +986,7 @@ impl App {
         let screen_subs = self.api.as_ref().is_some_and(|a| a.has_subscribers("screen_update"));
         let mut background_changed: Vec<String> = Vec::new();
         let mut notices_changed: Vec<String> = Vec::new();
+        let mut titles_changed = false;
         for sid in sids {
             let Some(s) = self.sessions.get_mut(&sid) else { continue };
             if s.s.exited.load(Ordering::Acquire) {
@@ -1015,20 +1022,10 @@ impl App {
                 background_changed.push(s.window_id.clone());
             }
             if changed {
-                // Warnings depend on what's on screen.
-                let (line_before_cursor, edit) = {
-                    let t = s.s.term.lock().unwrap();
-                    let row = t.screen().get(t.cursor.y).map(|r| {
-                        let mut txt = String::new();
-                        for c in r.cells.iter().take(t.cursor.x) {
-                            if !c.is_spacer() {
-                                c.push_text(&mut txt);
-                            }
-                        }
-                        txt
-                    });
-                    (row.unwrap_or_default(), t.edit_line().0)
-                };
+                // Warnings depend on what's on screen. The command line is
+                // read only to look for a remembered password in it.
+                let look = !pw && !self.secrets.is_empty();
+                let (line_before_cursor, edit) = screen_texts(&s.s.term.lock().unwrap(), look);
                 let echo = s.s.echo_on();
                 let (alt, cur_line, editing) = {
                     let t = s.s.term.lock().unwrap();
@@ -1050,7 +1047,7 @@ impl App {
                     s.s.dirty.store(true, Ordering::Release);
                 }
                 s.echo_warning = !pw && prompt_asks_for_secret(&line_before_cursor) && echo;
-                let matched = !pw && self.secrets.matches(&edit);
+                let matched = look && self.secrets.matches(&edit);
                 if !matched {
                     s.confirm_enter = false;
                 }
@@ -1062,10 +1059,11 @@ impl App {
             for e in events {
                 match e {
                     Event::Title(t) => {
+                        // One layout event for the tick, below: a program
+                        // can set its title thousands of times between two
+                        // ticks, or set the one it already has.
+                        titles_changed |= s.title != t;
                         s.title = t;
-                        if let Some(api) = &self.api {
-                            api.emit("layout", None, Json::obj());
-                        }
                     }
                     Event::Bell => s.bell = Some(Instant::now()),
                     Event::Clipboard(t) => platform::set_clipboard_text(&t),
@@ -1123,6 +1121,9 @@ impl App {
                 }
             }
             s.last_phase = phase;
+        }
+        if titles_changed {
+            self.emit("layout", None, Json::obj());
         }
         if !self.screen_emit_due.is_empty() && self.last_screen_emit.elapsed() > Duration::from_millis(33) {
             let due = std::mem::take(&mut self.screen_emit_due);
@@ -2933,7 +2934,11 @@ impl App {
     pub fn start_plugins(&mut self) {
         let Some(api) = &self.api else { return };
         let sock = api.socket_path.clone();
-        let Some(python) = platform::find_python() else {
+        let found = match self.python.take() {
+            Some(search) => search.join().ok().flatten(),
+            None => platform::find_python(),
+        };
+        let Some(python) = found else {
             eprintln!("zenteru: no python 3.11+ found; plugins disabled (set ZENTERU_PYTHON)");
             return;
         };
@@ -3317,7 +3322,7 @@ impl App {
                         drop(t);
                         return ok(Json::obj().with("value", sess.s.cwd()));
                     }
-                    "session.hostname" => std::env::var("HOST").ok().or_else(hostname).into(),
+                    "session.hostname" => std::env::var("HOST").ok().or_else(platform::hostname).into(),
                     "session.username" => std::env::var("USER").ok().into(),
                     "session.lastCommand" => sess.s.history.last().cloned().into(),
                     "session.jobName" => {
@@ -3854,8 +3859,22 @@ fn phase_name(p: PromptPhase) -> &'static str {
     }
 }
 
-fn hostname() -> Option<String> {
-    std::process::Command::new("/bin/hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+/// What a changed screen is checked for (the password warnings): the text
+/// before the cursor on its row and, `with_command_line`, the command line
+/// being edited. That one is the whole logical line, megabytes of it when
+/// a program prints one very long line, so it is read only when there is
+/// a remembered password to look for in it.
+pub fn screen_texts(t: &zenteru_term::term::Terminal, with_command_line: bool) -> (String, String) {
+    let row = t.screen().get(t.cursor.y).map(|r| {
+        let mut txt = String::new();
+        for c in r.cells.iter().take(t.cursor.x) {
+            if !c.is_spacer() {
+                c.push_text(&mut txt);
+            }
+        }
+        txt
+    });
+    (row.unwrap_or_default(), if with_command_line { t.edit_text() } else { String::new() })
 }
 
 fn set_private(p: &std::path::Path) {

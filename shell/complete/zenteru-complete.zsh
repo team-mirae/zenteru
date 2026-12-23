@@ -176,9 +176,11 @@ _zenteru_cc_emit() {
   local jp
   _zenteru_cc_jstr "$1"; jp=$REPLY
   local json="{\"prefix\":$jp,\"candidates\":[${(j:,:)_zenteru_cc_json}]}"
+  # One program to start, not two: base64 that wraps its output (GNU) has
+  # the newlines taken out here.
   local b64
-  b64=$(print -rn -- "$json" | command base64 | command tr -d '\n')
-  print -rn -- $'\e]1337;ZenteruCompletions='"$b64"$'\a' >/dev/tty 2>/dev/null
+  b64=$(print -rn -- "$json" | command base64)
+  print -rn -- $'\e]1337;ZenteruCompletions='"${b64//$'\n'/}"$'\a' >/dev/tty 2>/dev/null
 }
 
 _zenteru_cc_run() {

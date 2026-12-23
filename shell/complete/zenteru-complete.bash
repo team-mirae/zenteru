@@ -46,9 +46,11 @@ _zenteru_cc_emit() {
     items+="${items:+,}{\"text\":$jt,\"description\":null,\"kind\":$jk}"
   done
   json+="$items]}"
+  # One program to start, not two: base64 that wraps its output (GNU) has
+  # the newlines taken out here.
   local b64
-  b64=$(printf '%s' "$json" | command base64 | command tr -d '\n')
-  printf '\033]1337;ZenteruCompletions=%s\007' "$b64" >/dev/tty 2>/dev/null
+  b64=$(printf '%s' "$json" | command base64)
+  printf '\033]1337;ZenteruCompletions=%s\007' "${b64//$'\n'/}" >/dev/tty 2>/dev/null
 }
 
 # Shell-quote a candidate for insertion. After an open quote it stays inside

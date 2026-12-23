@@ -234,6 +234,7 @@ impl ApiServer {
                     let _ = stream.write_all(line.as_bytes());
                     continue;
                 }
+                roomy(&stream);
                 let id = next;
                 next += 1;
                 let stream = Arc::new(stream);
@@ -304,15 +305,23 @@ impl ApiServer {
     }
 
     fn deliver(&self, only: Option<ConnId>, kind: &str, session_id: Option<&str>, data: Json) {
-        let subs: Vec<Subscription> = self.shared.subs.lock().unwrap().iter().filter(|s| s.kind == kind && only.is_none_or(|c| c == s.conn)).cloned().collect();
-        for s in subs {
-            if let (Some(want), Some(have)) = (&s.session_id, session_id) {
-                if want != have && want != "all" {
-                    continue;
-                }
+        let wanted = |s: &&Subscription| match (&s.session_id, session_id) {
+            (Some(want), Some(have)) => want == have || want == "all",
+            _ => true,
+        };
+        let to: Vec<(ConnId, u64)> =
+            self.shared.subs.lock().unwrap().iter().filter(|s| s.kind == kind && only.is_none_or(|c| c == s.conn)).filter(wanted).map(|s| (s.conn, s.id)).collect();
+        if to.is_empty() {
+            return;
+        }
+        // {"data":…,"event":…,"subscription":N}: the same for every
+        // subscriber up to its number, so that much is written once.
+        let head = format!("{{\"data\":{},\"event\":{},\"subscription\":", data.to_string(), Json::from(kind).to_string());
+        for (conn, id) in to {
+            let c = self.shared.conns.lock().unwrap().get(&conn).cloned();
+            if let Some(c) = c {
+                send_line(&self.shared, &c, format!("{head}{id}}}\n"));
             }
-            let msg = Json::obj().with("event", kind).with("subscription", s.id).with("data", data.clone());
-            send(&self.shared, s.conn, &msg);
         }
     }
 
@@ -355,21 +364,37 @@ fn send(sh: &Shared, conn: ConnId, msg: &Json) {
     if let Some(c) = c {
         let mut line = msg.to_string();
         line.push('\n');
-        let limit = if c.authed.load(Ordering::Acquire) { sh.limits.outbox } else { sh.limits.outbox.min(UNAUTHED_OUTBOX) };
-        let waiting = c.queued.fetch_add(line.len(), Ordering::AcqRel);
-        if waiting > limit {
-            let _ = c.stream.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        let _ = c.out.lock().unwrap().send(line);
+        send_line(sh, &c, line);
     }
 }
 
+/// Queue one finished line (its newline included) for a connection.
+fn send_line(sh: &Shared, c: &Conn, line: String) {
+    let limit = if c.authed.load(Ordering::Acquire) { sh.limits.outbox } else { sh.limits.outbox.min(UNAUTHED_OUTBOX) };
+    let waiting = c.queued.fetch_add(line.len(), Ordering::AcqRel);
+    if waiting > limit {
+        let _ = c.stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    let _ = c.out.lock().unwrap().send(line);
+}
+
 /// A connection's writer thread: the only place that waits for the client.
+/// Lines go out in the order they were queued, as many as are waiting (up
+/// to 64 KiB) in one write.
 fn write_lines(mut stream: &UnixStream, lines: Receiver<String>, queued: &AtomicUsize) {
-    for line in lines {
-        queued.fetch_sub(line.len(), Ordering::AcqRel);
-        if stream.write_all(line.as_bytes()).is_err() {
+    for mut buf in lines.iter() {
+        queued.fetch_sub(buf.len(), Ordering::AcqRel);
+        while buf.len() < 64 << 10 {
+            match lines.try_recv() {
+                Ok(more) => {
+                    queued.fetch_sub(more.len(), Ordering::AcqRel);
+                    buf.push_str(&more);
+                }
+                Err(_) => break,
+            }
+        }
+        if stream.write_all(buf.as_bytes()).is_err() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             break;
         }
@@ -566,6 +591,24 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Give a connection socket buffers of 1 MiB. The default is 8 KiB each
+/// way: a screen of text crossed in ten pieces and a dropped image in a
+/// thousand, each piece a wake-up of the writer here and of the plugin's
+/// event loop.
+fn roomy(s: &UnixStream) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    let size: i32 = 1 << 20;
+    for name in [SO_SNDBUF, SO_RCVBUF] {
+        unsafe { setsockopt(s.as_raw_fd(), SOL_SOCKET, name, &size, 4) };
+    }
 }
 
 /// Only accept peers running as our own user.
@@ -978,6 +1021,84 @@ mod tests {
         l.clear();
         r.read_line(&mut l).unwrap();
         assert_eq!(Json::parse(&l).unwrap().get("event").as_str(), Some("layout"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Connect, say hello and subscribe to `kind`; every answer is read.
+    fn subscriber(srv: &ApiServer, kind: &str) -> (UnixStream, BufReader<UnixStream>) {
+        let s = UnixStream::connect(&srv.socket_path).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        for msg in [r#"{"id":1,"method":"auth.hello","params":{"cookie":"secret","name":"t"}}"#.to_string(), format!(r#"{{"id":2,"method":"notify.subscribe","params":{{"kind":"{kind}"}}}}"#)] {
+            w.write_all(msg.as_bytes()).unwrap();
+            w.write_all(b"\n").unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            assert!(Json::parse(&line).unwrap().get("error").is_null(), "{line}");
+        }
+        (w, r)
+    }
+
+    #[test]
+    fn a_peer_that_stops_reading_holds_nobody_up() {
+        let dir = std::env::temp_dir().join(format!("zt-api-stall-{}", std::process::id()));
+        // A small limit, so the test reaches it: 64 KiB may wait.
+        let srv = ApiServer::start_with(&dir, "secret".into(), "0.1.0", Limits { outbox: 64 << 10, ..Limits::default() }).unwrap();
+        let (_stalled, _unread) = subscriber(&srv, "layout");
+        let (_w, mut healthy) = subscriber(&srv, "layout");
+        assert!(matches!(srv.poll().as_slice(), []));
+        // 5 MB: far more than the socket buffers (1 MiB each way) and the
+        // limit hold. Sending used to block here for good.
+        let pad = "x".repeat(1000);
+        let t = std::time::Instant::now();
+        let mut line = String::new();
+        for i in 0..5000 {
+            srv.emit("layout", None, Json::obj().with("n", i).with("pad", pad.as_str()));
+            // The subscriber that reads gets every event, in order.
+            line.clear();
+            healthy.read_line(&mut line).unwrap();
+            assert_eq!(Json::parse(&line).unwrap().get("data").get("n").as_i64(), Some(i));
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(20), "emitting took {:?}", t.elapsed());
+        // The one that doesn't was hung up on at the limit, and is gone.
+        let mut closed = false;
+        for _ in 0..200 {
+            closed |= srv.poll().iter().any(|i| matches!(i, Incoming::Closed(1)));
+            if closed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(closed, "the stalled connection was not closed");
+        assert_eq!(srv.shared.subs.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_and_small_messages_arrive_whole_and_in_order() {
+        let dir = std::env::temp_dir().join(format!("zt-api-order-{}", std::process::id()));
+        let srv = ApiServer::start(&dir, "secret".into(), "0.1.0").unwrap();
+        let (_w, mut r) = subscriber(&srv, "screen_update");
+        let big = "가나다 zenteru ".repeat(40_000);
+        for i in 0..40 {
+            let text = if i % 4 == 0 { big.as_str() } else { "x" };
+            srv.emit("screen_update", None, Json::obj().with("n", i).with("text", text));
+        }
+        let mut line = String::new();
+        for i in 0..40 {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let v = Json::parse(&line).unwrap();
+            assert_eq!(v.get("data").get("n").as_i64(), Some(i));
+            assert_eq!(v.get("data").get("text").as_str().map(str::len), Some(if i % 4 == 0 { big.len() } else { 1 }));
+        }
+        // An event on the wire is the object it always was, key for key.
+        let data = Json::obj().with("session_id", "s1").with("state", "running").with("command", "echo \"한글\"\n");
+        srv.emit("screen_update", Some("s1"), data.clone());
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), Json::obj().with("event", "screen_update").with("subscription", 1).with("data", data).to_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

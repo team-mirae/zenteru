@@ -42,6 +42,26 @@ fn bench_startup_pieces() {
         std::hint::black_box((crate::platform::os_version(), crate::platform::hostname()));
     });
     println!("bench: startup: the same two facts from sysctl and gethostname: first {first:.3} ms, best {best:.3} ms");
+    if let Some(python) = crate::platform::find_python() {
+        // As start_plugins does it, with a script that does nothing.
+        let (first, best) = time_ms(5, || {
+            let children: Vec<std::process::Child> = (0..4)
+                .map(|_| {
+                    std::process::Command::new(&python)
+                        .args(["-c", "pass"])
+                        .env("PYTHONUNBUFFERED", "1")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            std::hint::black_box(&children);
+            std::thread::spawn(move || children.into_iter().for_each(|mut c| drop(c.wait())));
+        });
+        println!("bench: startup: starting four plugin processes (not waiting for them): first {first:.2} ms, best {best:.2} ms");
+    }
     let info = crate::splash::cli_info();
     let (first, best) = time_ms(8, || {
         std::hint::black_box(crate::splash::render(&info));
@@ -58,4 +78,47 @@ fn bench_startup_pieces() {
     r.fonts(1.0);
     let fonts = t.elapsed().as_secs_f64() * 1e3;
     println!("bench: startup: Renderer::new (once, in App::new) {renderer:.1} ms; fonts for one scale {fonts:.1} ms");
+}
+
+/// The launch as App::new and start_plugins order it: the search for a
+/// Python starts first, on its own thread; the renderer and the fonts are
+/// set up meanwhile; then the answer is collected. Run it alone, so the
+/// renderer starts cold:
+///
+///   cargo test --release -p zenteru-app -- --ignored --nocapture bench_python_search
+#[test]
+#[ignore]
+fn bench_python_search_beside_the_launch() {
+    let t = Instant::now();
+    let search = std::thread::spawn(|| {
+        let t = Instant::now();
+        let found = crate::platform::find_python();
+        (found, t.elapsed().as_secs_f64() * 1e3)
+    });
+    let mut r = crate::render::Renderer::new(13.0);
+    r.fonts(1.0);
+    let meanwhile = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let (found, took) = search.join().unwrap();
+    let waited = t.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "bench: startup: the python search took {took:.1} ms on its own thread, beside {meanwhile:.1} ms of renderer and font set-up; collecting its answer then held the main thread {waited:.2} ms (found: {})",
+        found.is_some()
+    );
+}
+
+/// The splash in the order the app reaches it: after the renderer and the
+/// terminal's fonts exist. Run it alone (a fresh process):
+///
+///   cargo test --release -p zenteru-app -- --ignored --nocapture bench_splash_after
+#[test]
+#[ignore]
+fn bench_splash_after_the_fonts() {
+    let mut r = crate::render::Renderer::new(13.0);
+    r.fonts(1.0);
+    let info = crate::splash::cli_info();
+    let (first, best) = time_ms(5, || {
+        std::hint::black_box(crate::splash::render(&info));
+    });
+    println!("bench: startup: splash::render once the fonts are loaded: first {first:.2} ms, best {best:.2} ms");
 }

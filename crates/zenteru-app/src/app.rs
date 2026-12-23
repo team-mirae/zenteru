@@ -407,6 +407,10 @@ pub struct App {
     pub run_dir: PathBuf,
     pub transient_dir: PathBuf,
     plugins: Vec<(String, Child)>,
+    /// The search for a Python to run the plugins with. It has to start
+    /// one to ask its version, so `new` begins it on a thread of its own,
+    /// alongside the rest of the launch; `start_plugins` collects it.
+    python: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     pub cookie: String,
     pub resources: PathBuf,
     pub key_window: Option<String>,
@@ -471,6 +475,7 @@ fn rand_u64() -> u64 {
 
 impl App {
     pub fn new() -> App {
+        let python = std::thread::Builder::new().name("find-python".into()).spawn(platform::find_python).ok();
         let resources = platform::resources_dir();
         let rt = platform::runtime_dir();
         clean_stale_runs(&rt);
@@ -517,6 +522,7 @@ impl App {
             run_dir,
             transient_dir,
             plugins: Vec::new(),
+            python,
             cookie,
             resources,
             key_window: None,
@@ -2887,7 +2893,11 @@ impl App {
     pub fn start_plugins(&mut self) {
         let Some(api) = &self.api else { return };
         let sock = api.socket_path.clone();
-        let Some(python) = platform::find_python() else {
+        let found = match self.python.take() {
+            Some(search) => search.join().ok().flatten(),
+            None => platform::find_python(),
+        };
+        let Some(python) = found else {
             eprintln!("zenteru: no python 3.11+ found; plugins disabled (set ZENTERU_PYTHON)");
             return;
         };

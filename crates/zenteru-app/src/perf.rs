@@ -678,7 +678,14 @@ fn perf_atlas() {
     t.feed(format!("\x1b[?7h\x1b[{};1H{unseen}", ROWS - 3).as_bytes());
     let before = r.counts();
     let t0 = Instant::now();
-    let during = frame(&mut r, &t, &l);
+    // As ui::draw does: a frame that lost rasters while it was built is built again.
+    let epoch = r.epoch();
+    let mut during = frame(&mut r, &t, &l);
+    let rebuilt = r.epoch() != epoch;
+    if rebuilt {
+        r.recycle(during);
+        during = frame(&mut r, &t, &l);
+    }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let after = r.counts();
     let (atlas, asize) = r.atlas_pixels();
@@ -687,7 +694,7 @@ fn perf_atlas() {
     let (atlas, asize) = r.atlas_pixels();
     let correct = composite(&again.insts, &atlas, asize, l.w as usize, l.h as usize, again.clear);
     let wrong = shown.chunks(4).zip(correct.chunks(4)).filter(|(a, b)| a != b).count();
-    println!("the frame in which it fills: {} glyphs and {} ui rasters before, {} glyphs after, {ms:.1} ms; {wrong} of its {} pixels are wrong", before.0, before.1, after.0, shown.len() / 4);
+    println!("the frame in which it fills: {} glyphs and {} ui rasters before, {} glyphs after, {ms:.1} ms{}; {wrong} of its {} pixels are wrong", before.0, before.1, after.0, if rebuilt { " (built twice)" } else { "" }, shown.len() / 4);
     let _ = want;
 }
 

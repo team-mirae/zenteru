@@ -296,7 +296,19 @@ fn background(f: &mut Frame, l: &Layout, py: f32, run: Option<(usize, usize, Rgb
 }
 
 pub fn draw(app: &mut App, wid: &str) {
-    let Some(wi) = app.win_index(wid) else { return };
+    // When the atlas fills, its rasters are dropped and drawn again as
+    // they are needed. The frame being built at that moment has already
+    // queued glyphs at their old places, where others are now drawn, so
+    // it is not shown: it is built once more, from rasters all made anew.
+    if !frame(app, wid, true) {
+        frame(app, wid, false);
+    }
+}
+
+/// Build a window's frame and present it. With `whole`, a frame that lost
+/// rasters while it was built is not presented: false.
+fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
+    let Some(wi) = app.win_index(wid) else { return true };
     let items = app.windows[wi].palette.as_ref().map(|p| app.command_items(&p.text)).unwrap_or_default();
     // A right-⌘W question shows in its tab, the ⌘Q one in every window, the
     // one about several tabs in their window.
@@ -314,11 +326,12 @@ pub fn draw(app: &mut App, wid: &str) {
     // on it.
     let tint = app.tint();
     let App { renderer, windows, sessions, panels, settings_ui, .. } = app;
+    let epoch = renderer.epoch();
     let win = &mut windows[wi];
     win.dirty = false;
     let l: Layout = win.layout.clone();
     if l.w < 10.0 || l.h < 10.0 {
-        return;
+        return true;
     }
     let scale = l.scale;
     let s = scale as f32;
@@ -1088,6 +1101,10 @@ pub fn draw(app: &mut App, wid: &str) {
         f.rect(l.w - t, t, t, l.h - 2.0 * t, edge);
     }
 
+    if whole && renderer.epoch() != epoch {
+        renderer.recycle(f);
+        return false;
+    }
     win.handle.set_tooltips(&hits.tips, scale);
     win.hits = hits;
     if animate {
@@ -1095,6 +1112,7 @@ pub fn draw(app: &mut App, wid: &str) {
     }
     win.handle.present(renderer, &f, (l.w, l.h));
     renderer.recycle(f);
+    true
 }
 
 /// A scratchpad panel: its pads stacked top to bottom, each a label, a

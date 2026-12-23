@@ -310,6 +310,8 @@ pub struct Renderer {
     ui_metrics: HashMap<u32, (f32, f32)>,
     /// The instance buffer of the last frame drawn, for the next one.
     spare: Vec<Inst>,
+    /// How many times rasters have been dropped from the atlas.
+    epoch: u64,
     pub font_size: f64,
     /// The Latin font by name (settings: `latin font`); None: SF Mono.
     pub latin_font: Option<String>,
@@ -358,6 +360,7 @@ impl Renderer {
             ui: HashMap::new(),
             ui_metrics: HashMap::new(),
             spare: Vec::new(),
+            epoch: 0,
             font_size,
             latin_font: None,
         }
@@ -373,6 +376,14 @@ impl Renderer {
         }
         insts.clear();
         Frame { insts, clear }
+    }
+
+    /// Changes whenever rasters are dropped from the atlas (it filled, or
+    /// `reset`). Instances queued before that point at where rasters were,
+    /// and other rasters are drawn there next: a frame built across a
+    /// change has to be built again before it is shown.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Keep a frame's buffer, once it has been drawn, for the next frame.
@@ -414,6 +425,7 @@ impl Renderer {
 
     /// Forget every font, glyph and image, so all are rasterized afresh.
     pub fn reset(&mut self) {
+        self.epoch += 1;
         self.fonts.clear();
         self.glyphs.clear();
         self.clusters.clear();
@@ -494,6 +506,7 @@ impl Renderer {
             self.shelf_h = 0;
         }
         if self.shelf_y + h > self.atlas_size {
+            self.epoch += 1;
             self.glyphs.clear();
             self.clusters.clear();
             self.images.clear();

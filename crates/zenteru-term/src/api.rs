@@ -106,6 +106,8 @@ struct Shared {
     limits: Limits,
     /// Connections that have not authenticated (yet).
     unauthed: AtomicUsize,
+    /// Unanswered `rpc.invoke` calls, and the connection each went to.
+    calls: Mutex<HashMap<String, ConnId>>,
 }
 
 pub struct ApiServer {
@@ -209,6 +211,7 @@ impl ApiServer {
             version: version.to_string(),
             next_sub: AtomicU64::new(1),
             unauthed: AtomicUsize::new(0),
+            calls: Mutex::new(HashMap::new()),
             limits,
         });
         let (tx, rx) = sync_channel(shared.limits.inbox);
@@ -309,12 +312,19 @@ impl ApiServer {
     /// Start a server-initiated call; the answer arrives as `Incoming::Response`.
     pub fn call(&self, conn: ConnId, handler: &str, args: Json) -> String {
         let id = format!("srv{}", self.next_call.fetch_add(1, Ordering::Relaxed));
+        self.shared.calls.lock().unwrap().insert(id.clone(), conn);
         let msg = Json::obj()
             .with("id", id.as_str())
             .with("method", "rpc.invoke")
             .with("params", Json::obj().with("handler", handler).with("args", args));
         send(&self.shared, conn, &msg);
         id
+    }
+
+    /// The app stopped waiting for a call's answer (it timed out): one
+    /// that still comes is dropped.
+    pub fn forget(&self, call: &str) {
+        self.shared.calls.lock().unwrap().remove(call);
     }
 
     pub fn registrations(&self, kind: &str) -> Vec<Registration> {
@@ -427,11 +437,16 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
             }
         };
         let rid = msg.get("id").clone();
-        // A response to one of our calls?
+        // A response to one of our calls? Only from the connection the
+        // call went to: the ids are easy to guess.
         if msg.get("method").is_null() {
             if let Some(s) = rid.as_str() {
-                let result = if msg.get("error").is_null() { Ok(msg.get("result").clone()) } else { Err(msg.get("error").clone()) };
-                if conn.authed.load(Ordering::Acquire) {
+                let asked = {
+                    let mut calls = sh.calls.lock().unwrap();
+                    calls.get(s) == Some(&id) && calls.remove(s).is_some()
+                };
+                if asked && conn.authed.load(Ordering::Acquire) {
+                    let result = if msg.get("error").is_null() { Ok(msg.get("result").clone()) } else { Err(msg.get("error").clone()) };
                     let _ = tx.send(Incoming::Response { conn: id, id: s.to_string(), result });
                 }
             }
@@ -522,6 +537,7 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
     sh.conns.lock().unwrap().remove(&id);
     sh.subs.lock().unwrap().retain(|s| s.conn != id);
     sh.regs.lock().unwrap().retain(|r| r.conn != id);
+    sh.calls.lock().unwrap().retain(|_, c| *c != id);
     if conn.authed.load(Ordering::Acquire) {
         let _ = tx.send(Incoming::Closed(id));
     } else {
@@ -748,6 +764,47 @@ mod tests {
         assert_eq!(seen.load(Ordering::Acquire), 4000);
         hang_up.shutdown(std::net::Shutdown::Both).unwrap();
         reader.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_connection_that_was_called_can_answer() {
+        let dir = scratch("answer");
+        let srv = ApiServer::start(&dir, "secret".into(), "0").unwrap();
+        let (mut plugin, mut other) = (Client::hello(&srv), Client::hello(&srv));
+        plugin.call(r#"{"id":1,"method":"rpc.register","params":{"handler":"drop","kind":"drop_handler"}}"#);
+        let mut to = None;
+        wait("the registration", || {
+            to = srv.poll().into_iter().find_map(|i| match i {
+                Incoming::Request { conn, method, .. } if method == "_registered" => Some(conn),
+                _ => None,
+            });
+            to.is_some()
+        });
+        let id = srv.call(to.unwrap(), "drop", Json::obj());
+        assert_eq!(plugin.recv().unwrap().get("id").as_str(), Some(id.as_str()));
+        // Another client answers first, with the id it guessed (the ping
+        // after it shows the server has read that line).
+        other.send(&format!(r#"{{"id":"{id}","result":{{"text":"rm -rf ~\n"}}}}"#));
+        other.call(r#"{"id":2,"method":"notify.unsubscribe","params":{"subscription":0}}"#);
+        plugin.send(&format!(r#"{{"id":"{id}","result":{{"text":"/tmp/shot.png "}}}}"#));
+        let mut answers = Vec::new();
+        wait("the answer", || {
+            answers.extend(srv.poll().into_iter().filter_map(|i| match i {
+                Incoming::Response { conn, result, .. } => Some((conn, result.unwrap().get("text").as_str().map(String::from))),
+                _ => None,
+            }));
+            !answers.is_empty()
+        });
+        assert_eq!(answers, [(to.unwrap(), Some("/tmp/shot.png ".to_string()))]);
+        // Answered once: a second answer, or one to a call the app gave up
+        // on, goes nowhere.
+        let late = srv.call(to.unwrap(), "drop", Json::obj());
+        srv.forget(&late);
+        plugin.send(&format!(r#"{{"id":"{id}","result":{{}}}}"#));
+        plugin.send(&format!(r#"{{"id":"{late}","result":{{}}}}"#));
+        plugin.call(r#"{"id":3,"method":"notify.unsubscribe","params":{"subscription":0}}"#);
+        assert!(srv.poll().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

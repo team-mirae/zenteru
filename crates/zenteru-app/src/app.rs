@@ -1146,6 +1146,9 @@ impl App {
         let now = Instant::now();
         let expired: Vec<String> = self.calls.iter().filter(|(_, c)| c.deadline <= now).map(|(k, _)| k.clone()).collect();
         for id in expired {
+            if let Some(api) = &self.api {
+                api.forget(&id);
+            }
             self.call_done(&id, Ok(Json::Null));
         }
         let mut i = 0;

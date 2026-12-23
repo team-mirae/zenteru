@@ -255,7 +255,16 @@ integration, which prints it with `zle -I`).
 
 With `ZENTERU_DEBUG` set, `debug.type {text}`, `debug.key {key}` and
 `debug.flags {flags}` (raw modifier flags, for the chords) drive zenteru's
-own keyboard path (for tests); they don't exist otherwise.
+own keyboard path (for tests); they don't exist otherwise. Each answers
+with the window's state, as `debug.state` does alone. Its `perf` holds
+counters since launch for measuring the frame loop: `ticks` and
+`tick_ns` (passes of the main loop and the time in them), `frames` and
+`presented`, `build_ns`, `render_ns`, `drawable_ns` and
+`drawable_max_ns` (the wait in nextDrawable), `insts`, `bytes` and
+`buffers`, and `waits` / `wait_ns` / `wait_max_ns` (a program's output
+arriving to its frame being committed; `glass*`: to that frame being on
+screen). `debug.state {perf_reset: true}` starts the `*_max_ns` over.
+`scripts/vm/perf.py` turns two readings into rates.
 
 ### Password safety (core behaviour)
 * **Password fields** (tty echo off + canonical mode: sudo, ssh, `read -s`,

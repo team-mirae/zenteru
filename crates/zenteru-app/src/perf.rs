@@ -723,6 +723,40 @@ fn perf_atlas() {
         if rebuilt { " (built twice)" } else { "" },
         shown.len() / 4
     );
+    // Glyphs alone filling it: every hangul syllable and kanji in four
+    // styles, a screen at a time. Each frame is built as ui::draw builds
+    // it and compared with the reference walk drawn straight after.
+    let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
+    let (cols, rows) = (COLS, 40);
+    let l = layout(&mut r, cols, rows, 1.0);
+    let all: Vec<char> = (0xAC00..=0xD7A3u32).chain(0x4E00..=0x9FFFu32).filter_map(char::from_u32).collect();
+    let (mut pages, mut drops, mut wrong) = (0, 0, 0);
+    let t0 = Instant::now();
+    for sgr in ["\x1b[0m", "\x1b[1m", "\x1b[0;3m", "\x1b[1;3m"] {
+        for page in all.chunks(rows * cols / 2) {
+            let t = screen(&format!("{sgr}\x1b[H{}", page.iter().collect::<String>()), cols, rows);
+            let epoch = r.epoch();
+            let mut f = frame(&mut r, &t, &l);
+            if r.epoch() != epoch {
+                drops += 1;
+                r.recycle(f);
+                f = frame(&mut r, &t, &l);
+            }
+            // Every eighth page, and every page that saw a drop, is checked.
+            if pages % 8 == 0 || r.epoch() != epoch {
+                let mut want = Frame::new(rgba(pal::BG, 1.0));
+                reference_cells(&mut r, &mut want, &t, &l, None, pal::FG, pal::BG);
+                let (atlas, asize) = r.atlas_pixels();
+                let (a, b) = (composite(&f.insts, &atlas, asize, l.w as usize, l.h as usize, f.clear), composite(&want.insts, &atlas, asize, l.w as usize, l.h as usize, want.clear));
+                wrong += a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
+            }
+            r.recycle(f);
+            pages += 1;
+        }
+    }
+    println!("{} glyphs in four styles over {pages} screens ({:.1} s): the glyphs were dropped {drops} times; {wrong} wrong pixels in the frames checked", all.len() * 4, t0.elapsed().as_secs_f64());
+    assert_eq!(wrong, 0);
+    assert!(drops >= 1, "the atlas never filled");
 }
 
 #[test]

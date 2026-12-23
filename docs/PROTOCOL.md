@@ -221,7 +221,8 @@ block that can't be read or decoded fails the call with `bad_request`.
 are stacked multi-line text areas, each with **append all to terminal** and
 **append selection to terminal** buttons. zenteru handles those itself: the
 text goes to the focused tab's command line as a paste (bracketed when the
-program asked for it, so nothing runs), without Enter; into a password
+program asked for it, so nothing runs: inside the brackets, control
+characters other than tab and line breaks are left out), without Enter; into a password
 field, only the first line is typed. Enter in a pad is a newline, ⇥ / ⇧⇥
 move between pads, ↑/↓ move by line. A `secret` pad is drawn as ●, ⌘C / ⌘X
 never copy it, and its text is never sent to plugins. Pads emit no events.

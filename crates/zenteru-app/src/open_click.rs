@@ -121,7 +121,9 @@ fn has_scheme(s: &str) -> bool {
 
 /// What a word (or link URI) is, if anything.
 pub fn classify(raw: &str, cwd: Option<&Path>) -> Option<Target> {
-    if let Some(rest) = raw.strip_prefix("file://") {
+    // Schemes have no case: FILE:// is a file URL too, not some other
+    // scheme for `open` to make sense of.
+    if let Some(rest) = raw.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &raw[7..]) {
         // file://host/path: the host is ours (or empty).
         let path = &rest[rest.find('/')?..];
         return path_target(Path::new(&percent_decode(path)));
@@ -338,6 +340,24 @@ mod tests {
         let url = format!("file://localhost{}", d.join("notes.txt").display()).replace("notes", "%6Eotes");
         assert_eq!(classify(&url, None), Some(Target::File(d.join("notes.txt"))));
         assert_eq!(classify("missing.txt", c), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zt-click-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    #[test]
+    fn a_file_url_is_a_file_whatever_its_case() {
+        // FILE:// was taken for some other scheme and handed to `open` as a
+        // URL: a script behind it ran in Terminal, with no countdown.
+        let d = scratch("case");
+        std::fs::write(d.join("run.command"), "echo hi").unwrap();
+        for scheme in ["file", "FILE", "File"] {
+            assert_eq!(classify(&format!("{scheme}://{}/run.command", d.display()), None), Some(Target::Script(d.join("run.command"))), "{scheme}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 

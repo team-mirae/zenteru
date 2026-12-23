@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,10 @@ pub struct Limits {
     /// Requests waiting for the app, and the most one `poll` hands over;
     /// clients that send faster wait.
     pub inbox: usize,
+    /// Bytes that may wait for a client to read them. One message of any
+    /// size may always wait; a client with more than this behind it has
+    /// stopped reading, and is disconnected.
+    pub outbox: usize,
 }
 
 impl Default for Limits {
@@ -73,15 +77,24 @@ impl Default for Limits {
             subscriptions: 256,
             registrations: 256,
             inbox: 1024,
+            outbox: 64 << 20,
         }
     }
 }
 
 struct Conn {
-    stream: Mutex<UnixStream>,
+    stream: Arc<UnixStream>,
+    /// Lines for the connection's writer thread: sending never waits for
+    /// the client (the app sends from its main thread).
+    out: Mutex<Sender<String>>,
+    /// Bytes handed to the writer and not yet taken by the client.
+    queued: Arc<AtomicUsize>,
     authed: AtomicBool,
     name: Mutex<String>,
 }
+
+/// Until auth.hello succeeds there are only short error replies to queue.
+const UNAUTHED_OUTBOX: usize = 64 << 10;
 
 struct Shared {
     conns: Mutex<HashMap<ConnId, Arc<Conn>>>,
@@ -219,12 +232,25 @@ impl ApiServer {
                 }
                 let id = next;
                 next += 1;
-                let Ok(w) = stream.try_clone() else { continue };
-                let conn = Arc::new(Conn { stream: Mutex::new(w), authed: AtomicBool::new(false), name: Mutex::new(String::new()) });
+                let stream = Arc::new(stream);
+                let (out, lines) = channel();
+                let queued = Arc::new(AtomicUsize::new(0));
+                let conn = Arc::new(Conn {
+                    stream: stream.clone(),
+                    out: Mutex::new(out),
+                    queued: queued.clone(),
+                    authed: AtomicBool::new(false),
+                    name: Mutex::new(String::new()),
+                });
                 sh.conns.lock().unwrap().insert(id, conn.clone());
                 sh.unauthed.fetch_add(1, Ordering::AcqRel);
                 let (sh2, tx2) = (sh.clone(), tx.clone());
-                let spawned = std::thread::Builder::new().name(format!("api-conn-{id}")).spawn(move || serve(id, stream, conn, sh2, tx2));
+                // One thread writes to the client, one reads from it. The
+                // writer ends when the reader has, and `conn` is gone.
+                let spawned = std::thread::Builder::new()
+                    .name(format!("api-out-{id}"))
+                    .spawn(move || write_lines(&stream, lines, &queued))
+                    .and_then(|_| std::thread::Builder::new().name(format!("api-conn-{id}")).spawn(move || serve(id, conn, sh2, tx2)));
                 if spawned.is_err() {
                     sh.conns.lock().unwrap().remove(&id);
                     sh.unauthed.fetch_sub(1, Ordering::AcqRel);
@@ -300,14 +326,31 @@ impl ApiServer {
     }
 }
 
+/// Queue `msg` for `conn`. Never waits for the client: one that has let
+/// more than its outbox pile up is disconnected instead.
 fn send(sh: &Shared, conn: ConnId, msg: &Json) {
     let c = sh.conns.lock().unwrap().get(&conn).cloned();
     if let Some(c) = c {
         let mut line = msg.to_string();
         line.push('\n');
-        let mut s = c.stream.lock().unwrap();
-        if s.write_all(line.as_bytes()).is_err() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+        let limit = if c.authed.load(Ordering::Acquire) { sh.limits.outbox } else { sh.limits.outbox.min(UNAUTHED_OUTBOX) };
+        let waiting = c.queued.fetch_add(line.len(), Ordering::AcqRel);
+        if waiting > 0 && waiting + line.len() > limit {
+            let _ = c.stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let _ = c.out.lock().unwrap().send(line);
+    }
+}
+
+/// A connection's writer thread: the only place that waits for the client.
+fn write_lines(mut stream: &UnixStream, lines: Receiver<String>, queued: &AtomicUsize) {
+    for line in lines {
+        let written = stream.write_all(line.as_bytes());
+        queued.fetch_sub(line.len(), Ordering::AcqRel);
+        if written.is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            break;
         }
     }
 }
@@ -324,7 +367,7 @@ enum Line {
 
 /// The next line (without its newline) into `line`, never holding more
 /// than `max` bytes of it. With `until`, reading stops at that moment.
-fn read_line(r: &mut BufReader<UnixStream>, max: usize, until: Option<Instant>, line: &mut Vec<u8>) -> io::Result<Line> {
+fn read_line(r: &mut BufReader<&UnixStream>, max: usize, until: Option<Instant>, line: &mut Vec<u8>) -> io::Result<Line> {
     line.clear();
     loop {
         if let Some(until) = until {
@@ -357,8 +400,8 @@ fn read_line(r: &mut BufReader<UnixStream>, max: usize, until: Option<Instant>, 
     }
 }
 
-fn serve(id: ConnId, stream: UnixStream, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>) {
-    let mut reader = BufReader::new(stream);
+fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>) {
+    let mut reader = BufReader::new(&*conn.stream);
     // Until auth.hello succeeds: short lines only, and not for long.
     let hello_by = Instant::now() + sh.limits.hello_timeout;
     let mut line = Vec::new();
@@ -661,6 +704,50 @@ mod tests {
             got += batch.iter().filter(|i| matches!(i, Incoming::Request { method, .. } if method == "app.get")).count();
             got == 50
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_is_dropped_not_waited_for() {
+        let dir = scratch("stall");
+        let limits = Limits { outbox: 256 << 10, ..Limits::default() };
+        let srv = ApiServer::start_with(&dir, "secret".into(), "0", limits).unwrap();
+        let sub = r#"{"id":1,"method":"notify.subscribe","params":{"kind":"screen_update"}}"#;
+        let (mut stalled, mut reading) = (Client::hello(&srv), Client::hello(&srv));
+        assert!(stalled.call(sub).get("error").is_null() && reading.call(sub).get("error").is_null());
+        // One subscriber reads its events (counting them), the other
+        // doesn't. Should the server wait for that one, it is let off
+        // after 3 s: the test then fails instead of hanging.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (seen2, hang_up) = (seen.clone(), reading.w.try_clone().unwrap());
+        let reader = std::thread::spawn(move || {
+            while reading.recv().is_some() {
+                seen2.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        let waited_for = Arc::new(AtomicBool::new(false));
+        let (flag, mut unread) = (waited_for.clone(), stalled.r);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            flag.store(true, Ordering::Release);
+            let _ = std::io::Read::read_to_end(&mut unread, &mut Vec::new());
+        });
+        // 4 MiB of events, in bursts the reading client keeps up with.
+        let event = Json::obj().with("pad", "x".repeat(1000));
+        for burst in 1..=40 {
+            for _ in 0..100 {
+                srv.emit("screen_update", None, event.clone());
+            }
+            if !waited_for.load(Ordering::Acquire) {
+                wait("the reading client", || seen.load(Ordering::Acquire) >= burst * 100);
+            }
+        }
+        assert!(!waited_for.load(Ordering::Acquire), "emit waited for a client that wasn't reading");
+        // The silent one was disconnected along the way; the other got it all.
+        wait("the stalled client to be dropped", || srv.poll().iter().any(|i| matches!(i, Incoming::Closed(_))));
+        assert_eq!(seen.load(Ordering::Acquire), 4000);
+        hang_up.shutdown(std::net::Shutdown::Both).unwrap();
+        reader.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

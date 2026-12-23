@@ -24,7 +24,9 @@ iTerm2's Python API so iTerm2 scripts port with minimal changes (see
   (which must happen within 10 s of connecting) only 8 KiB. A longer line
   is answered with `bad_request` and the connection is closed. One
   connection may hold 256 subscriptions and 256 registrations. A client
-  that sends requests faster than zenteru handles them waits.
+  that sends requests faster than zenteru handles them waits. zenteru
+  never waits for a client to read: one that lets more than 64 MiB of
+  replies and events pile up is disconnected.
 
 ## Message kinds
 

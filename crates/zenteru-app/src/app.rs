@@ -1891,7 +1891,10 @@ impl App {
         s.line_typed = len > 0;
         s.s.term.lock().unwrap().scroll_to_bottom();
         if let Some(api) = &self.api {
-            if !s.pwd.active && api.has_subscribers("keystroke") {
+            // `pwd.active` is as of the last tick. The tty may have turned
+            // echo off since (sudo has just printed its prompt): ask it, so
+            // the first keys of a password never reach a keystroke monitor.
+            if !s.pwd.active && api.has_subscribers("keystroke") && !s.s.password_mode() {
                 api.emit(
                     "keystroke",
                     Some(sid),

@@ -1,0 +1,38 @@
+{
+  "zenteru_theme": 1,
+  "name": "bisaek",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#111e1b",
+    "foreground": "#e0f1e9",
+    "accent": [
+      "#8acfb4",
+      "#53a092"
+    ],
+    "label": "#bacbc4",
+    "bar_text": "#f4faf7",
+    "alert": "#632521",
+    "selection": "#2b594f",
+    "cursor": "#cd853f",
+    "fullwidth_space": "#563c26",
+    "info": "#9cbaf8"
+  },
+  "ansi": [
+    "#22322f",
+    "#ec8478",
+    "#8fdcb4",
+    "#dfbb73",
+    "#80a3ec",
+    "#cc98be",
+    "#6ec0cd",
+    "#e0f1e9",
+    "#778b84",
+    "#f9a291",
+    "#9feabe",
+    "#f1d398",
+    "#9cbaf8",
+    "#deb1d1",
+    "#92d4df",
+    "#f1f9f5"
+  ]
+}

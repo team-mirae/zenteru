@@ -1,0 +1,43 @@
+{
+  "zenteru_theme": 1,
+  "name": "noerok",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#e1ede8",
+    "foreground": "#000006",
+    "accent": [
+      "#366e52",
+      "#1d6a81"
+    ],
+    "surface": "#d6e4df",
+    "raised": "#cfddd8",
+    "line": "#a3b8b2",
+    "border": "#5f847d",
+    "label": "#28443f",
+    "hint": "#4b645f",
+    "bar_text": "#061b18",
+    "alert": "#e3b7ae",
+    "selection": "#95c3b9",
+    "cursor": "#00655a",
+    "fullwidth_space": "#a4d7cb",
+    "on_accent": "#ffffff"
+  },
+  "ansi": [
+    "#070c0b",
+    "#b81a10",
+    "#006a4a",
+    "#775a00",
+    "#1f449c",
+    "#8f326a",
+    "#006685",
+    "#c3cdc9",
+    "#5e6a67",
+    "#c61a13",
+    "#007753",
+    "#836300",
+    "#2a55ba",
+    "#a6387b",
+    "#007092",
+    "#fbfdfc"
+  ]
+}

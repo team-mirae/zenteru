@@ -167,6 +167,7 @@ impl Label {
 /// the rect of the offer to set Touch ID up, if that is its label.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(r: &mut Renderer, f: &mut Frame, place: Place, count: usize, label: Label, focused: bool, x0: f32, y: f32, (cw, ch): (f32, f32), scale: f64) -> Option<[f32; 4]> {
+    let pal = pal::current();
     let s = scale as f32;
     let line = s.max(1.0).round();
     let side = (2.0 * cw - 4.0 * s).min(ch - 6.0 * s).max(4.0 * line).floor();
@@ -176,11 +177,11 @@ pub fn draw(r: &mut Renderer, f: &mut Frame, place: Place, count: usize, label: 
     for i in 0..place.slots {
         let x = (left + i as f32 * 2.0 * cw).floor();
         if i < count {
-            let fill = pal::GRADIENT_FROM.lerp(pal::GRADIENT_TO, i as f32 / (SLOTS - 1) as f32);
+            let fill = pal.gradient(i as f32 / (SLOTS - 1) as f32);
             f.rect(x, top, side, side, rgba(fill, 1.0));
         } else {
             let next = i == count;
-            let (border, fill) = if next { (rgba(pal::CURSOR, 1.0), rgba(pal::CURSOR, 0.24)) } else { (rgba(pal::FG, 0.5), rgba(pal::BG, 0.35)) };
+            let (border, fill) = if next { (rgba(pal.cursor, 1.0), rgba(pal.cursor, 0.24)) } else { (rgba(pal.foreground, 0.5), rgba(pal.background, 0.35)) };
             // Like the cursor, it is hollow in a window that isn't typed in.
             if !next || focused {
                 f.rect(x + line, top + line, side - 2.0 * line, side - 2.0 * line, fill);
@@ -195,14 +196,14 @@ pub fn draw(r: &mut Renderer, f: &mut Frame, place: Place, count: usize, label: 
     if place.more > 0 {
         let text = format!("+{}", place.more);
         end += 6.0 * s;
-        end += cw * r.text(f, &text, end, y, rgba(pal::FG, 1.0), Style::Regular, MORE + 2, None, scale) as f32;
+        end += cw * r.text(f, &text, end, y, rgba(pal.foreground, 1.0), Style::Regular, MORE + 2, None, scale) as f32;
     }
     let text = label.text();
     let (x, w) = (end + 12.0 * s, str_width(text) as f32 * cw);
     if text.is_empty() || x + w > x0 + place.end as f32 * cw {
         return None;
     }
-    let colour = if label == Label::CapsLock { pal::ACCENT_GOLD } else { pal::FG };
+    let colour = if label == Label::CapsLock { pal.warning } else { pal.foreground };
     r.text(f, text, x, y, rgba(colour, 1.0), Style::Regular, text.len(), None, scale);
     (label == Label::TouchId).then(|| {
         f.rect(x, y + ch - 2.0 * line, w, line, rgba(colour, 1.0));

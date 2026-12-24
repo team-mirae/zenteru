@@ -25,15 +25,21 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
   glyphs centred in exactly two cells. Settings → font size and latin
   font change them live; `ZENTERU_FONT`, `ZENTERU_FONT_SIZE` (used until
   you save one) and `ZENTERU_CJK_FONT` set them from the environment.
-- **See-through windows.** The window is sumi over a blur of whatever is
-  behind it, like Terminal's translucent profiles, and the status bar,
-  side panel and top bar are the same glass, a little denser. Settings →
-  window → `solid | frosted | glass | clear` chooses how much shows
-  through (`glass` is the default; `solid` is opaque sumi, with no blur
-  for the window server to do). The sumi follows what is behind the
-  window: over something bright it thickens, so that text stays readable,
-  and over something dark it thins again, always gradually.
-  `ZENTERU_GLASS` sets it until you save one.
+- **Themes.** Nine come with zenteru, two of them light. Settings → theme
+  has a card for each, in its own colours; a click changes every window at
+  once. A theme is one JSON file: `import a file…`, or drop it on the
+  settings page. A ground, a text colour, an accent and the 16 ANSI colours
+  are enough, and the rest is worked out from them.
+  [docs/THEMES.md](docs/THEMES.md) has the format.
+- **See-through windows.** The window is the theme's ground over a blur of
+  whatever is behind it, like Terminal's translucent profiles, and the
+  status bar, side panel and top bar are the same glass, a little denser.
+  Settings → window → `solid | frosted | glass | clear` chooses how much
+  shows through (`glass` is the default; `solid` is opaque, with no blur
+  for the window server to do). The tint follows what is behind the
+  window: over something bright it thickens (in a light theme, over
+  something dark), so that text stays readable, and then thins again,
+  always gradually. `ZENTERU_GLASS` sets it until you save one.
 - **Settings on one page.** ⌘, (or the header's `settings` button, or
   `settings` in the command palette) opens a settings tab: every setting
   is on screen with all its values named, changes apply to every window
@@ -103,7 +109,7 @@ plugin API. The name is [zencode](https://github.com/team-mirae/zencode) +
     with its shortcut. A narrow window leaves out the `settings` button,
     then `new tab`, so that its tabs have room; `commands` always stays,
     and has both.
-  - The top bar is the window's glass stained with the zencode gradient;
+  - The top bar is the window's glass stained with the theme's accent;
     the active tab is a gap in the stain, one sheet with the terminal
     under it. The window corners are square.
 - **Command palette.** ⌘⇧P or the header's `commands` button opens it
@@ -267,7 +273,7 @@ crates/zenteru-app    AppKit + Metal + CoreText app (tabs, panels, IME, overlays
 python/zenteru        plugin client package       python/iterm2   iTerm2 compatibility shim
 plugins/              fileholder, setenvvar, holdmytext, complete
 shell/                zsh / bash integration
-docs/                 PROTOCOL, PYTHON_API, AGENTIC_HELPERS, IME_CONTRACT
+docs/                 THEMES, PROTOCOL, PYTHON_API, AGENTIC_HELPERS, IME_CONTRACT
 scripts/vm/           zvm: test zenteru end to end in a disposable macOS VM (agents use this, never the host)
 ```
 

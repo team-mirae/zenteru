@@ -2,8 +2,10 @@
 //! The settings tab (settings_page.rs) shows and edits them; every change
 //! is saved at once.
 //!
-//! Keys: `sino_display` (ja | ko | sg), `font_size` (9–32), `font` (Latin
-//! font name, empty: SF Mono), `window` (solid | frosted | glass | clear),
+//! Keys: `theme` (the name of a file in `themes` beside this one, or one of
+//! zenteru's own, by its id), `sino_display` (ja | ko | sg), `font_size`
+//! (9–32), `font` (Latin font name, empty: SF Mono), `window` (solid |
+//! frosted | glass | clear),
 //! `splash` (bool), `command_chord` (bool), `option_chord` (agent |
 //! commands | nothing), `default_agent` (helper name, null: last used),
 //! `right_cmd_w` (ask | close), `panel_width`, `recent_agent`.
@@ -73,11 +75,12 @@ pub fn font_size_text(v: f64) -> String {
     if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }
 }
 
-/// How see-through the window is (settings: `window`): sumi over a blur of
-/// whatever is behind the window, as much of it as that takes (glass.rs).
+/// How see-through the window is (settings: `window`): the theme's ground
+/// over a blur of whatever is behind the window, as much of it as that takes
+/// (glass.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Glass {
-    /// Opaque sumi, nothing shows through.
+    /// Opaque: nothing shows through.
     Solid,
     Frosted,
     #[default]
@@ -105,7 +108,7 @@ impl Glass {
         }
     }
 
-    /// Opacity of the sumi (1: opaque) over a middling backdrop, and over
+    /// Opacity of the ground (1: opaque) over a middling backdrop, and over
     /// any where it isn't known how bright it is behind the window.
     pub fn tint(self) -> f32 {
         match self {
@@ -116,10 +119,11 @@ impl Glass {
         }
     }
 
-    /// The same over a backdrop this bright (0 black, 1 white): what lets
-    /// as much light through as `tint` does over a middling one. Over
-    /// something dark hardly any light comes through whatever the sumi,
-    /// so there it stops thinning at some point and stays a tint.
+    /// The same over a backdrop this bright (0 black, 1 white; in a light
+    /// theme, this dark): what lets as much light through as `tint` does
+    /// over a middling one. Over something dark hardly any light comes
+    /// through whatever the tint, so there it stops thinning at some point
+    /// and stays a tint.
     pub fn tint_over(self, brightness: f32) -> f32 {
         const MIDDLING: f32 = 0.5;
         let least = match self {

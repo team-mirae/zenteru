@@ -3,16 +3,18 @@
 //! window and application delegates, menus and the main loop.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
+    NSAlert, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
     NSColor, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
+    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
     NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSResponder,
     NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
     NSWindowTabbingMode, NSWindowButton, NSWindowOrderingMode, NSWindowCollectionBehavior, NSAutoresizingMaskOptions,
@@ -166,7 +168,7 @@ impl WinHandle {
         let fns = blur_fns();
         let clear = glass.blur() > 0 && fns.is_some();
         self.window.setOpaque(!clear);
-        let bg = zenteru_text::palette::BG;
+        let bg = zenteru_text::palette::current().background;
         let colour = if clear { NSColor::clearColor() } else { NSColor::colorWithSRGBRed_green_blue_alpha(bg.0 as f64 / 255.0, bg.1 as f64 / 255.0, bg.2 as f64 / 255.0, 1.0) };
         self.window.setBackgroundColor(Some(&colour));
         self.layer.setOpaque(!clear);
@@ -177,6 +179,16 @@ impl WinHandle {
             b.watch(clear);
         }
         self.window.invalidateShadow();
+    }
+
+    /// Take on what AppKit has to know of the theme in use: the window's
+    /// background, and whether what macOS draws in it is light or dark.
+    pub fn set_theme(&self, glass: crate::settings::Glass) {
+        let name = if zenteru_text::palette::current().light { unsafe { NSAppearanceNameAqua } } else { unsafe { NSAppearanceNameDarkAqua } };
+        if let Some(a) = NSAppearance::appearanceNamed(name) {
+            self.window.setAppearance(Some(&a));
+        }
+        self.set_glass(glass);
     }
 
     /// Have what is behind the window measured again.
@@ -302,11 +314,6 @@ pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObje
     window.setHasShadow(true);
     window.setMovable(true);
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary | NSWindowCollectionBehavior::Managed);
-    let bg = zenteru_text::palette::BG;
-    window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(bg.0 as f64 / 255.0, bg.1 as f64 / 255.0, bg.2 as f64 / 255.0, 1.0)));
-    if let Some(a) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        window.setAppearance(Some(&a));
-    }
     match origin {
         Some((x, y)) => {
             window.setFrameTopLeftPoint(NSPoint::new(x, y));
@@ -371,7 +378,7 @@ pub fn create_window(id: &str, origin: Option<(f64, f64)>, device: &ProtocolObje
         eprintln!("zenteru: window {id} number {}", window.windowNumber());
     }
     let handle = WinHandle { window, view, layer, ring, backdrop, _delegate: delegate };
-    handle.set_glass(glass);
+    handle.set_theme(glass);
     handle
 }
 
@@ -989,8 +996,15 @@ define_class!(
 
     unsafe impl NSDraggingDestination for TermView {
         #[unsafe(method(draggingEntered:))]
-        fn dragging_entered(&self, _info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let file = info.draggingPasteboard().availableTypeFromArray(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }])).is_some();
+            self.drag_over(file);
             NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            self.drag_over(false);
         }
 
         #[unsafe(method(performDragOperation:))]
@@ -999,8 +1013,12 @@ define_class!(
             let items = crate::platform::pasteboard_items(&pb);
             let wid = self.wid();
             let text = unsafe { pb.stringForType(NSPasteboardTypeString) }.map(|t| t.to_string());
+            self.drag_over(false);
             with_app(|a| {
-                if items.is_empty() {
+                let paths: Vec<PathBuf> = items.iter().filter_map(|i| i.get("path").as_str()).map(PathBuf::from).collect();
+                if !paths.is_empty() && a.win(&wid).is_some_and(|w| w.on_settings()) {
+                    a.drop_on_settings(&paths);
+                } else if items.is_empty() {
                     if let Some(t) = &text {
                         a.drop_text(&wid, t);
                     }
@@ -1047,6 +1065,7 @@ impl TermView {
         let has_marked = !self.ivars().marked.borrow().is_empty();
         let wid = self.wid();
         let handled = with_app(|a| a.key_down(&wid, key, mods, has_marked)).unwrap_or(true);
+        self.choose_themes();
         if handled {
             return;
         }
@@ -1093,6 +1112,43 @@ impl TermView {
                 menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(at.x + 2.0, at.y + 8.0), Some(self));
             }
         }
+        self.choose_themes();
+    }
+
+    /// A file is over the window (or no longer): the settings page shows
+    /// where it would go.
+    fn drag_over(&self, file: bool) {
+        let wid = self.wid();
+        with_app(|a| {
+            a.settings_ui.drag = file;
+            if let Some(w) = a.win(&wid).filter(|w| w.on_settings()) {
+                w.dirty = true;
+            }
+        });
+    }
+
+    /// `import a file…` was asked for on the settings page: macOS's own
+    /// panel, on this window. Like a tab's menu it comes up only now that
+    /// the app is not borrowed.
+    fn choose_themes(&self) {
+        if with_app(|a| std::mem::take(&mut a.import_asked)) != Some(true) {
+            return;
+        }
+        let Some(window) = self.window() else { return };
+        let panel = NSOpenPanel::openPanel(mtm());
+        panel.setAllowsMultipleSelection(true);
+        panel.setMessage(Some(&NSString::from_str("Choose zenteru themes (.json)")));
+        panel.setPrompt(Some(&NSString::from_str("Import")));
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str("json")])));
+        let chosen = panel.clone();
+        let done = RcBlock::new(move |answer: NSModalResponse| {
+            if answer == NSModalResponseOK {
+                let paths: Vec<PathBuf> = chosen.URLs().iter().filter_map(|u| u.path()).map(|p| PathBuf::from(p.to_string())).collect();
+                with_app_or_later(move |a| a.import_themes(&paths));
+            }
+        });
+        panel.beginSheetModalForWindow_completionHandler(&window, &done);
     }
 }
 
@@ -1489,6 +1545,7 @@ define_class!(
                 if let Some(w) = a.win(&id) {
                     w.dirty = true;
                 }
+                a.themes_stirred(&id);
                 a.focus_event(&id, true);
             });
         }

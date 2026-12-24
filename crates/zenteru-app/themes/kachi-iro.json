@@ -1,0 +1,45 @@
+{
+  "zenteru_theme": 1,
+  "name": "kachi iro",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#0b121f",
+    "foreground": "#e8e3d5",
+    "accent": [
+      "#5cb5df",
+      "#5086d7"
+    ],
+    "surface": "#141f30",
+    "raised": "#1a283c",
+    "panel": "#101928",
+    "line": "#233248",
+    "border": "#526d8b",
+    "label": "#abc1d4",
+    "hint": "#8aa3ba",
+    "bar_text": "#e2eff7",
+    "alert": "#5d201e",
+    "cursor": "#9fe1f1",
+    "fullwidth_space": "#173859",
+    "info": "#9fe1f1",
+    "on_accent": "#000000",
+    "selection": "#2b4978"
+  },
+  "ansi": [
+    "#1c2a3f",
+    "#e7786d",
+    "#87d59c",
+    "#e0c675",
+    "#69a1e9",
+    "#cb90b6",
+    "#61c1d1",
+    "#e8e3d5",
+    "#6a8098",
+    "#f49786",
+    "#a9e9b9",
+    "#f0da98",
+    "#89b8f5",
+    "#ddaaca",
+    "#8ad6e3",
+    "#faf8f2"
+  ]
+}

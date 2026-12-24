@@ -499,6 +499,14 @@ pub struct App {
     pub default_agent: Option<String>,
     /// The helper last opened or handed a line from the palette.
     pub recent_agent: Option<String>,
+    /// Every theme there is, and the chosen one by id (settings: `theme`).
+    pub themes: std::rc::Rc<crate::themes::Themes>,
+    pub theme: String,
+    /// Why that one isn't in use, as a notice says it.
+    pub theme_missed: Option<String>,
+    /// Theme files are to be chosen: the view shows the panel for it once
+    /// the app is no longer borrowed.
+    pub import_asked: bool,
     /// How see-through the windows are (settings: `window`).
     pub glass: Glass,
     /// A tab was right-clicked: the view pops its menu up once the app is
@@ -595,6 +603,9 @@ impl App {
         let mut renderer = Renderer::new(font_size);
         renderer.latin_font = saved.get("font").as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         let splash_on = saved.get("splash").as_bool().unwrap_or(true);
+        let themes = crate::themes::Themes::read(&crate::themes::dir());
+        let theme = saved.get("theme").as_str().unwrap_or(&themes.all[0].id).to_string();
+        zenteru_text::palette::set(themes.chosen(&theme).colors);
         App {
             last_minute: 0,
             renderer,
@@ -627,6 +638,10 @@ impl App {
             default_agent: saved.get("default_agent").as_str().map(String::from),
             recent_agent: saved.get("recent_agent").as_str().map(String::from),
             cmd_chord_on: crate::settings::cmd_chord(&saved),
+            themes: std::rc::Rc::new(themes),
+            theme,
+            theme_missed: None,
+            import_asked: false,
             glass: Glass::from_settings(&saved),
             tab_menu: None,
             jobs_tx: jobs.0,
@@ -1752,13 +1767,13 @@ impl App {
 
     /// The chosen glass, or solid where the blur behind a window can't be
     /// had.
-    fn glass_here(&self) -> Glass {
+    pub fn glass_here(&self) -> Glass {
         if crate::view::blur_available() { self.glass } else { Glass::Solid }
     }
 
-    /// A new window's sumi: it starts as the window in front has it.
+    /// A new window's tint: it starts as the window in front has it.
     fn new_shade(&self) -> Shade {
-        let shade = Shade::new(self.glass_here(), Instant::now());
+        let shade = Shade::new(self.glass_here(), zenteru_text::palette::current().light, Instant::now());
         match self.windows.iter().find(|w| w.handle.is_key()).or(self.windows.last()) {
             Some(w) => shade.starting_from(&w.shade),
             None => shade,
@@ -1886,7 +1901,7 @@ impl App {
         let here = self.glass_here();
         for w in &mut self.windows {
             w.handle.set_glass(glass);
-            w.shade.set(here, Instant::now());
+            w.shade.set(here, zenteru_text::palette::current().light, Instant::now());
             w.dirty = true;
         }
         self.save_setting("window", glass.as_str());
@@ -4193,6 +4208,8 @@ impl App {
                             _ => None,
                         },
                     )
+                    .with("theme", self.theme.as_str())
+                    .with("themes", Json::Arr(self.themes.all.iter().map(|t| Json::from(t.id.as_str())).collect()))
                     .with("glass", self.glass.as_str())
                     .with("tint", w.map(|w| w.shade.tint() as f64))
                     .with("behind", Json::Arr(w.map(|w| w.shade.behind().map(|b| b.map_or(Json::Null, |b| Json::from(b as f64))).collect()).unwrap_or_default()))

@@ -386,8 +386,8 @@ fn screen(text: &str, cols: usize, rows: usize) -> Terminal {
 }
 
 fn frame(r: &mut Renderer, t: &Terminal, l: &Layout) -> Frame {
-    let mut f = r.frame(rgba(pal::BG, 1.0));
-    crate::ui::cells(r, &mut f, t, l, None, None, pal::FG, pal::BG);
+    let mut f = r.frame(rgba(pal::current().background, 1.0));
+    crate::ui::cells(r, &mut f, t, l, None, None, pal::current().foreground, pal::current().background);
     f
 }
 
@@ -542,7 +542,7 @@ fn reference_cells(renderer: &mut Renderer, f: &mut Frame, t: &Terminal, l: &Lay
             if bold_bright && i < 8 {
                 i += 8;
             }
-            t.palette[i as usize].map_or(pal::ansi256(i), |(r, g, b)| pal::Rgb(r, g, b))
+            t.palette[i as usize].map_or(pal::current().ansi256(i), |(r, g, b)| pal::Rgb(r, g, b))
         }
         Color::Rgb(r, g, b) => pal::Rgb(r, g, b),
     };
@@ -572,7 +572,7 @@ fn reference_cells(renderer: &mut Renderer, f: &mut Frame, t: &Terminal, l: &Lay
                 fg = fg.lerp(bg, 0.45);
             }
             if sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col) && !(a.line == b.line && a.col == b.col)) {
-                bg = pal::SELECT_BG;
+                bg = pal::current().selection;
                 bg_set = true;
             }
             let px = l.term_x + x as f32 * cw;
@@ -580,7 +580,7 @@ fn reference_cells(renderer: &mut Renderer, f: &mut Frame, t: &Terminal, l: &Lay
                 f.rect(px, py, cw * span as f32, ch, rgba(bg, 1.0));
             }
             if cell.c == '\u{3000}' {
-                f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, rgba(pal::ZENKAKU_SPACE_BG, 1.0));
+                f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, rgba(pal::current().fullwidth_space, 1.0));
             }
             if cell.flags & flags::HIDDEN == 0 && (cell.c != ' ' || cell.extra.is_some()) {
                 renderer.push_glyph(f, &cell.text(), Style::from(bold, cell.flags & flags::ITALIC != 0), span as u32, px, py, rgba(fg, 1.0), None, scale);
@@ -639,10 +639,10 @@ fn perf_cells_match_reference() {
             let base = t.view_abs(0);
             let sels = [None, Some((Pos { line: base + 1, col: 5 }, Pos { line: base + 4, col: 30 })), Some((Pos { line: base, col: 0 }, Pos { line: base + rows as u64, col: 0 })), Some((Pos { line: base + 2, col: 7 }, Pos { line: base + 2, col: 7 }))];
             for sel in sels {
-                let mut want = Frame::new(rgba(pal::BG, 1.0));
-                reference_cells(&mut r, &mut want, &t, &l, sel, pal::FG, pal::BG);
-                let mut got = Frame::new(rgba(pal::BG, 1.0));
-                crate::ui::cells(&mut r, &mut got, &t, &l, sel, None, pal::FG, pal::BG);
+                let mut want = Frame::new(rgba(pal::current().background, 1.0));
+                reference_cells(&mut r, &mut want, &t, &l, sel, pal::current().foreground, pal::current().background);
+                let mut got = Frame::new(rgba(pal::current().background, 1.0));
+                crate::ui::cells(&mut r, &mut got, &t, &l, sel, None, pal::current().foreground, pal::current().background);
                 let (atlas, asize) = r.atlas_pixels();
                 let (w, h) = (l.w as usize, l.h as usize);
                 let a = composite(&want.insts, &atlas, asize, w, h, want.clear);
@@ -672,7 +672,7 @@ fn perf_atlas() {
     let glyphs = r.counts().0;
     // Titles that keep changing (a build's progress, a spinner): each is a
     // raster that is never used again.
-    let mut f = Frame::new(rgba(pal::BG, 1.0));
+    let mut f = Frame::new(rgba(pal::current().background, 1.0));
     let t0 = Instant::now();
     let (mut n, mut most) = (0, 0);
     while r.counts().1 >= most && r.counts().0 >= glyphs && n < 100_000 {
@@ -746,8 +746,8 @@ fn perf_atlas() {
             }
             // Every eighth page, and every page that saw a drop, is checked.
             if pages % 8 == 0 || r.epoch() != epoch {
-                let mut want = Frame::new(rgba(pal::BG, 1.0));
-                reference_cells(&mut r, &mut want, &t, &l, None, pal::FG, pal::BG);
+                let mut want = Frame::new(rgba(pal::current().background, 1.0));
+                reference_cells(&mut r, &mut want, &t, &l, None, pal::current().foreground, pal::current().background);
                 let (atlas, asize) = r.atlas_pixels();
                 let (a, b) = (composite(&f.insts, &atlas, asize, l.w as usize, l.h as usize, f.clear), composite(&want.insts, &atlas, asize, l.w as usize, l.h as usize, want.clear));
                 wrong += a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
@@ -767,7 +767,7 @@ fn perf_chrome() {
     use crate::font::{Style, UiWeight};
     let mut r = Renderer::new(crate::settings::FONT_DEFAULT);
     let l = layout(&mut r, 160, 48, 1.0);
-    let mut f = Frame::new(rgba(pal::BG, 1.0));
+    let mut f = Frame::new(rgba(pal::current().background, 1.0));
     let per = |n: usize, ms: f64| ms * 1e6 / n as f64;
     // Measuring a label (the three header buttons do it every frame).
     let (min, _) = time(20, || {
@@ -816,6 +816,8 @@ fn perf_chrome() {
     println!("text of a {}-cell status line: {:.0} ns, {} allocations", status.len(), per(100, min), a1.0 - a0.0);
     // The settings page: every label measured and drawn, every frame.
     let snap = crate::settings_page::Snap {
+        themes: std::rc::Rc::new(crate::themes::Themes::built_in()),
+        theme: "sakura-night".into(),
         glass: crate::settings::Glass::Glass,
         glass_ok: true,
         sino: zenteru_text::sino::SinoDisplay::Ja,
@@ -834,7 +836,7 @@ fn perf_chrome() {
         editing: None,
     };
     let mut ui = crate::settings_page::SettingsUi::default();
-    let mut page = Frame::new(rgba(pal::BG, 1.0));
+    let mut page = Frame::new(rgba(pal::current().background, 1.0));
     crate::settings_page::draw(&mut r, &mut page, &l, &snap, &mut ui, true);
     let n = page.insts.len();
     let a0 = allocs();

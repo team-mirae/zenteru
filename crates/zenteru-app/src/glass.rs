@@ -1,19 +1,22 @@
-//! The sumi over a see-through window, by what is behind it.
+//! The tint of a see-through window, by what is behind it: how much of the
+//! theme's ground lies over the blur.
 //!
 //! One tint can't suit every backdrop: what looks like glass over a dark
 //! desktop leaves light text on pale grey over a white page. Text stays
 //! readable as long as only so much light comes through, so that is what
 //! stays the same (`Glass::tint_over`): over something bright a window
-//! takes on more sumi, over something dark less.
+//! takes on more of its ground, over something dark less. In a light theme
+//! it is the other way round: the text is dark, and what is dark behind it
+//! is in its way.
 //!
 //! How bright it is behind a window is measured by the window server, for
 //! each of its quarters and for its middle (`PIECES`), and told as one
 //! number each (`Backdrop`). No picture of the screen is taken, and no
-//! permission is needed. The brightest piece decides: text has to be
-//! readable there too.
+//! permission is needed. The brightest piece decides (the darkest, in a
+//! light theme): text has to be readable there too.
 //!
 //! The tint gets to where it should be gradually (`Shade`). It thickens as
-//! soon as it has to, and thins only once the backdrop has been darker for
+//! soon as it has to, and thins only once less would have done for
 //! `HOLD`, so that a video behind the window doesn't make it breathe.
 //! Where the server tells nothing, the tint stays the level's own.
 
@@ -35,7 +38,7 @@ const PIECES: [(f64, f64, f64, f64); 5] = [(0.0, 0.0, 0.5, 0.5), (0.5, 0.0, 0.5,
 
 /// Tints this close look the same: not worth a shift.
 const SAME: f32 = 0.015;
-/// How long the backdrop has to have been darker before the sumi thins.
+/// How long less of a tint has to have been enough before it thins.
 const HOLD: Duration = Duration::from_millis(1500);
 /// How fast a shift is (a critically damped spring's, per second: it is as
 /// good as there after five of these). Thickening is the quicker one: the
@@ -90,8 +93,11 @@ impl Behind {
         Behind { pieces: Default::default(), changed: now, looks: 0, measured: now, asked: None, tries: 0 }
     }
 
-    fn brightest(&self) -> Option<f32> {
-        self.pieces.iter().filter_map(|p| p.brightness).reduce(f32::max)
+    /// How far the backdrop is from the theme's ground where it is
+    /// furthest: how bright the brightest piece is, and how dark the
+    /// darkest in a light theme.
+    fn worst(&self, light: bool) -> Option<f32> {
+        self.pieces.iter().filter_map(|p| p.brightness).map(|b| if light { 1.0 - b } else { b }).reduce(f32::max)
     }
 
     fn stir(&mut self, now: Instant) {
@@ -157,36 +163,38 @@ pub struct Step {
 /// A window's tint: where it is, and where it is going.
 pub struct Shade {
     glass: Glass,
+    /// The theme's ground is light.
+    light: bool,
     behind: Behind,
     tint: f32,
     goal: f32,
     /// How fast the tint is moving, per second.
     speed: f32,
-    /// Less sumi would do: when that will have held for `HOLD`, and the
-    /// most that was needed meanwhile.
+    /// Less would do: when that will have held for `HOLD`, and the most
+    /// that was needed meanwhile.
     thin: Option<(Instant, f32)>,
     /// A shift is under way: when it last moved.
     moved: Option<Instant>,
 }
 
 impl Shade {
-    pub fn new(glass: Glass, now: Instant) -> Shade {
-        Shade { glass, behind: Behind::new(now), tint: glass.tint(), goal: glass.tint(), speed: 0.0, thin: None, moved: None }
+    pub fn new(glass: Glass, light: bool, now: Instant) -> Shade {
+        Shade { glass, light, behind: Behind::new(now), tint: glass.tint(), goal: glass.tint(), speed: 0.0, thin: None, moved: None }
     }
 
     /// Start with another window's tint, until it is known what is behind
     /// this one.
     pub fn starting_from(mut self, other: &Shade) -> Shade {
-        if self.glass == other.glass {
+        if (self.glass, self.light) == (other.glass, other.light) {
             (self.tint, self.goal) = (other.goal, other.goal);
         }
         self
     }
 
-    /// Another level was chosen (settings → window): that shows at once.
-    pub fn set(&mut self, glass: Glass, now: Instant) {
+    /// Another level or theme was chosen (settings): that shows at once.
+    pub fn set(&mut self, glass: Glass, light: bool, now: Instant) {
         let known = self.behind.pieces;
-        *self = Shade::new(glass, now);
+        *self = Shade::new(glass, light, now);
         // A solid window isn't measured, so what was known goes stale.
         if glass != Glass::Solid {
             self.behind.pieces = known;
@@ -195,7 +203,7 @@ impl Shade {
         }
     }
 
-    /// The opacity of the window's sumi now.
+    /// The opacity of the window's ground now.
     pub fn tint(&self) -> f32 {
         self.tint
     }
@@ -224,7 +232,7 @@ impl Shade {
     }
 
     fn wanted(&self) -> Option<f32> {
-        self.behind.brightest().map(|b| self.glass.tint_over(b))
+        self.behind.worst(self.light).map(|b| self.glass.tint_over(b))
     }
 
     /// Decide where the tint should go.
@@ -426,7 +434,8 @@ mod tests {
     /// The window's ground over a backdrop of this brightness.
     fn ground(glass: Glass, brightness: f32) -> [f32; 3] {
         let t = glass.tint_over(brightness);
-        [pal::BG.0, pal::BG.1, pal::BG.2].map(|c| c as f32 * t + 255.0 * brightness * (1.0 - t))
+        let bg = pal::SAKURA_NIGHT.background;
+        [bg.0, bg.1, bg.2].map(|c| c as f32 * t + 255.0 * brightness * (1.0 - t))
     }
 
     /// Let the shade do what it has to until `end`, with every piece but
@@ -460,20 +469,21 @@ mod tests {
 
     #[test]
     fn text_is_readable_over_any_backdrop() {
-        let fg = [pal::FG.0, pal::FG.1, pal::FG.2].map(|c| c as f32);
+        let pal::Colors { foreground: fg, background: bg, .. } = pal::SAKURA_NIGHT;
+        let (fg, bg) = ([fg.0, fg.1, fg.2].map(|c| c as f32), [bg.0, bg.1, bg.2].map(|c| c as f32));
         for glass in SEE_THROUGH {
             for b in 0..=20 {
                 let g = ground(glass, b as f32 / 20.0);
                 assert!(contrast(fg, g) >= 6.5, "{glass:?} over {b}/20: {:.1}", contrast(fg, g));
             }
         }
-        // Faint text (SGR 2, half way to the ground's own sumi) too.
-        let faint = [0, 1, 2].map(|i| (fg[i] + [pal::BG.0, pal::BG.1, pal::BG.2][i] as f32) / 2.0);
+        // Faint text (SGR 2, half way to the ground itself) too.
+        let faint = [0, 1, 2].map(|i| (fg[i] + bg[i]) / 2.0);
         assert!(contrast(faint, ground(Glass::Glass, 1.0)) >= 2.5, "{:.1}", contrast(faint, ground(Glass::Glass, 1.0)));
     }
 
     #[test]
-    fn more_sumi_over_something_bright() {
+    fn more_ground_over_something_bright() {
         for glass in SEE_THROUGH {
             let over = |b: f32| glass.tint_over(b);
             assert!(over(0.0) < over(0.5) && over(0.5) < over(1.0), "{glass:?}");
@@ -489,7 +499,7 @@ mod tests {
     #[test]
     fn thickens_at_once_but_gradually() {
         let now = Instant::now();
-        let mut s = Shade::new(Glass::Glass, now);
+        let mut s = Shade::new(Glass::Glass, false, now);
         run(&mut s, now + SEC * 20);
         assert_eq!((s.tint(), s.next()), (Glass::Glass.tint(), None), "nothing told: the level's own, and idle");
         let now = now + SEC * 20;
@@ -503,7 +513,7 @@ mod tests {
         assert!(drawn.windows(2).all(|d| d[0] <= d[1]), "one way: {drawn:?}");
         assert!(drawn.windows(2).all(|d| d[1] - d[0] < 0.015), "no jumps: {drawn:?}");
         assert!((20..90).contains(&drawn.len()), "{} frames", drawn.len());
-        let mut s = Shade::new(Glass::Glass, now);
+        let mut s = Shade::new(Glass::Glass, false, now);
         all(&mut s, 1.0, now);
         run(&mut s, now + Duration::from_millis(700));
         assert!((goal - s.tint()).abs() < 0.02, "readable within a moment: {}", s.tint());
@@ -512,7 +522,7 @@ mod tests {
     #[test]
     fn thins_only_after_a_rest() {
         let now = Instant::now();
-        let mut s = Shade::new(Glass::Glass, now);
+        let mut s = Shade::new(Glass::Glass, false, now);
         all(&mut s, 1.0, now);
         run(&mut s, now + SEC * 20);
         let (now, bright) = (now + SEC * 20, s.tint());
@@ -527,7 +537,7 @@ mod tests {
     #[test]
     fn a_piece_that_stops_answering_no_longer_counts() {
         let now = Instant::now();
-        let mut s = Shade::new(Glass::Glass, now);
+        let mut s = Shade::new(Glass::Glass, false, now);
         all(&mut s, 0.1, now);
         s.told(3, 1.0, now);
         // It answered every look: bright it stays.
@@ -585,7 +595,7 @@ mod tests {
     #[test]
     fn a_flickering_backdrop_does_not_make_it_breathe() {
         let start = Instant::now();
-        let mut s = Shade::new(Glass::Glass, start);
+        let mut s = Shade::new(Glass::Glass, false, start);
         // A video: a bright moment every second, for ten seconds.
         let mut frames = [0, 0];
         for i in 0..80u32 {
@@ -601,26 +611,26 @@ mod tests {
     #[test]
     fn a_solid_window_never_moves() {
         let now = Instant::now();
-        let mut s = Shade::new(Glass::Solid, now);
+        let mut s = Shade::new(Glass::Solid, false, now);
         all(&mut s, 1.0, now);
         assert_eq!((s.next(), s.step(now + SEC), s.tint()), (None, Step::default(), 1.0));
         // Made glass, it starts from the level's own tint until told.
-        s.set(Glass::Clear, now);
+        s.set(Glass::Clear, false, now);
         assert_eq!(s.tint(), Glass::Clear.tint());
         all(&mut s, 1.0, now);
         run(&mut s, now + SEC * 20);
         // Another level: at once, for the backdrop that is known.
-        s.set(Glass::Frosted, now + SEC * 20);
+        s.set(Glass::Frosted, false, now + SEC * 20);
         assert_eq!(s.tint(), Glass::Frosted.tint_over(1.0));
     }
 
     #[test]
     fn a_new_window_starts_like_the_one_before_it() {
         let now = Instant::now();
-        let mut a = Shade::new(Glass::Glass, now);
+        let mut a = Shade::new(Glass::Glass, false, now);
         all(&mut a, 1.0, now);
         run(&mut a, now + SEC * 20);
-        assert_eq!(Shade::new(Glass::Glass, now).starting_from(&a).tint(), a.tint());
-        assert_eq!(Shade::new(Glass::Clear, now).starting_from(&a).tint(), Glass::Clear.tint());
+        assert_eq!(Shade::new(Glass::Glass, false, now).starting_from(&a).tint(), a.tint());
+        assert_eq!(Shade::new(Glass::Clear, false, now).starting_from(&a).tint(), Glass::Clear.tint());
     }
 }

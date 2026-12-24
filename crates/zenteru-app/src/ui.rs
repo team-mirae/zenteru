@@ -1,8 +1,9 @@
 //! Drawing: tab bar, terminal grid, IME preedit, password overlays,
 //! completion menu, side panel and command palette — all through one
-//! Metal frame, in the zencode palette, on the window's glass: sumi at
-//! the opacity chosen in settings → window, over a blur of whatever is
-//! behind the window (view.rs sets that up).
+//! Metal frame, in the colours of the theme in use (`pal::current`), on the
+//! window's glass: the theme's ground at the opacity chosen in settings →
+//! window, over a blur of whatever is behind the window (view.rs sets that
+//! up).
 
 use zenteru_term::cell::{Color, flags};
 use zenteru_text::palette::{self as pal, Rgb};
@@ -13,9 +14,6 @@ use crate::close_guard::{Question, Words};
 use crate::font::{Style, UiWeight};
 use crate::render::{Corner, Frame, Grad, Rgba, Span, rgba};
 
-/// Decorative 1px hairlines (dividers), never control borders.
-const LINE: Rgb = Rgb(46, 42, 64);
-const WHITE: Rgb = Rgb(255, 255, 255);
 /// A tab narrower than this (points) has no room for a title beside its ×.
 const NARROW_TAB_PT: f32 = 72.0;
 /// A window narrower than this (points) gives the `settings` button's room to
@@ -23,18 +21,14 @@ const NARROW_TAB_PT: f32 = 72.0;
 /// in `commands`, which always stays.
 const NO_SETTINGS_PT: f32 = 720.0;
 const NO_NEW_TAB_PT: f32 = 600.0;
-/// The tab bar's stain over the window's glass: sumi at this opacity, then
-/// the zencode gradient at this one. Dark enough for light text whatever
-/// is behind the window.
-const BAR_SUMI: f32 = 0.34;
-const BAR_GRADIENT: f32 = 0.36;
-/// Titles and button labels on the bar.
-const ON_BAR: Rgb = Rgb(236, 232, 247);
-/// A floating panel (the command palette) and the quieter text on it.
-const PANEL: Rgb = Rgb(22, 20, 31);
-const DIM: Rgb = Rgb(156, 151, 189);
-/// The password banner's ground.
-const ALERT_BG: Rgb = Rgb(90, 31, 42);
+/// The tab bar's stain over the window's glass: the theme's ground at this
+/// opacity, then its accent at this one. Enough of both for the titles to
+/// be readable whatever is behind the window.
+const BAR_GROUND: f32 = 0.34;
+const BAR_ACCENT: f32 = 0.36;
+/// How much of the accent the chosen row of the completion menu has over the
+/// menu's own ground.
+pub const MENU_CHOSEN: f32 = 0.85;
 
 /// A tab's title: its own, the program's, or the job running in it.
 pub fn tab_title(tab: &Tab, sessions: &std::collections::HashMap<String, Sess>) -> String {
@@ -55,19 +49,28 @@ fn c(rgb: Rgb) -> Rgba {
 }
 
 fn grad_to() -> Rgba {
-    c(pal::GRADIENT_TO)
+    c(pal::current().accent[1])
 }
 
-/// The bar's stain as one colour at each end: the gradient over sumi, both
-/// see-through.
+/// The bar's stain as one colour, at `t` from its left end (0) to its right
+/// (1): the accent over the ground, both see-through.
+pub fn stain(pal: &pal::Colors, t: f32) -> Rgba {
+    let (g, bg) = (pal.gradient(t), pal.background);
+    let (ga, sa) = (BAR_ACCENT, BAR_GROUND * (1.0 - BAR_ACCENT));
+    let a = ga + sa;
+    let mix = |g: u8, ground: u8| (g as f32 * ga + ground as f32 * sa) / a / 255.0;
+    [mix(g.0, bg.0), mix(g.1, bg.1), mix(g.2, bg.2), a]
+}
+
+/// The opacity of the bars' surface on a window of this tint: a little more
+/// than the window's own.
+pub fn chrome(tint: f32) -> f32 {
+    (tint + 0.12).min(1.0)
+}
+
 fn bar_span(w: f32) -> Span {
-    let stain = |g: Rgb| {
-        let (ga, sa) = (BAR_GRADIENT, BAR_SUMI * (1.0 - BAR_GRADIENT));
-        let a = ga + sa;
-        let mix = |g: u8, sumi: u8| (g as f32 * ga + sumi as f32 * sa) / a / 255.0;
-        [mix(g.0, pal::BG.0), mix(g.1, pal::BG.1), mix(g.2, pal::BG.2), a]
-    };
-    Span { x0: 0.0, x1: w, from: stain(pal::GRADIENT_FROM), to: stain(pal::GRADIENT_TO) }
+    let pal = pal::current();
+    Span { x0: 0.0, x1: w, from: stain(pal, 0.0), to: stain(pal, 1.0) }
 }
 
 /// Stain the tab bar (`w` × `h`), all but the active tab: `gap` is its
@@ -105,19 +108,21 @@ fn answers_width(r: &mut crate::render::Renderer, go: &str, keep: &str, scale: f
 /// things as they are is the filled one. Returns [go, keep].
 #[allow(clippy::too_many_arguments)]
 fn answers(r: &mut crate::render::Renderer, f: &mut Frame, go: &str, keep: &str, x: f32, y: f32, h: f32, scale: f64) -> [[f32; 4]; 2] {
-    let go = crate::settings_page::outline_button(r, f, go, x, y, h, scale, pal::FG, pal::MUTED);
-    let keep = crate::settings_page::filled_button(r, f, keep, x + go[2] + 8.0 * scale as f32, y, h, scale, pal::FG, pal::ON_GRADIENT);
+    let pal = pal::current();
+    let go = crate::settings_page::outline_button(r, f, go, x, y, h, scale, pal.foreground, pal.border);
+    let keep = crate::settings_page::filled_button(r, f, keep, x + go[2] + 8.0 * scale as f32, y, h, scale);
     [go, keep]
 }
 
 /// The bar under the tabs that asks before quitting, closing several tabs
 /// or running a script (close_guard.rs).
 fn question_bar(r: &mut crate::render::Renderer, f: &mut Frame, hits: &mut Hits, l: &Layout, q: Question, words: &Words, scale: f64) {
+    let pal = pal::current();
     let s = scale as f32;
     let bar = [0.0, l.tabbar_h, l.w, 40.0 * s];
     let [_, y, _, bar_h] = bar;
-    f.rect(0.0, y, l.w, bar_h, c(pal::CUR_LINE_BG));
-    f.rect(0.0, y + bar_h - (1.0 * s).max(1.0), l.w, (1.0 * s).max(1.0), c(LINE));
+    f.rect(0.0, y, l.w, bar_h, c(pal.raised));
+    f.rect(0.0, y + bar_h - (1.0 * s).max(1.0), l.w, (1.0 * s).max(1.0), c(pal.line));
     let bh = 28.0 * s;
     let bx = l.w - 12.0 * s - answers_width(r, words.go, words.keep, scale);
     let tx = 12.0 * s;
@@ -126,10 +131,10 @@ fn question_bar(r: &mut crate::render::Renderer, f: &mut Frame, hits: &mut Hits,
     // the middle, so that the program and the file it runs both stay.
     let script = matches!(q, Question::Script { .. });
     let question = if script { cut_middle(r, &words.question, UiWeight::Semibold, scale, room * 0.6) } else { words.question.clone() };
-    let used = r.ui_text(f, &question, tx, y, bar_h, room, c(pal::FG), UiWeight::Semibold, scale) + 8.0 * s;
+    let used = r.ui_text(f, &question, tx, y, bar_h, room, c(pal.foreground), UiWeight::Semibold, scale) + 8.0 * s;
     let room = (room - used).max(0.0);
     let detail = if script { cut_middle(r, &words.detail, UiWeight::Regular, scale, room) } else { words.detail.clone() };
-    r.ui_text(f, &detail, tx + used, y, bar_h, room, c(pal::LABEL), UiWeight::Regular, scale);
+    r.ui_text(f, &detail, tx + used, y, bar_h, room, c(pal.label), UiWeight::Regular, scale);
     let [go, keep] = answers(r, f, words.go, words.keep, bx, y + (bar_h - bh) / 2.0, bh, scale);
     asked(hits, bar, q, go);
     hits.tips.push((go, words.go_tip.clone()));
@@ -162,7 +167,8 @@ fn cut_middle(r: &mut crate::render::Renderer, text: &str, weight: UiWeight, sca
     cut(fits)
 }
 
-fn resolve(color: Color, default: Rgb, t_palette: &[Option<(u8, u8, u8)>; 256], bold_bright: bool) -> Rgb {
+/// A cell's colour: what the program made of it, else what the theme has.
+fn resolve(pal: &pal::Colors, color: Color, default: Rgb, t_palette: &[Option<(u8, u8, u8)>; 256], bold_bright: bool) -> Rgb {
     match color {
         Color::Default => default,
         Color::Indexed(mut i) => {
@@ -171,7 +177,7 @@ fn resolve(color: Color, default: Rgb, t_palette: &[Option<(u8, u8, u8)>; 256], 
             }
             match t_palette[i as usize] {
                 Some((r, g, b)) => Rgb(r, g, b),
-                None => pal::ansi256(i),
+                None => pal.ansi256(i),
             }
         }
         Color::Rgb(r, g, b) => Rgb(r, g, b),
@@ -248,6 +254,7 @@ pub enum PRow {
 /// scrolled back; what is above that used to be wrapped all the same, for
 /// every frame: 2 ms for a hundred messages, and a panel keeps 2000.
 pub fn transcript(messages: &[PanelMsg], title: &str, reach: usize, inner_cells: usize, inner_x: f32, avail_rows: usize, l: &Layout) -> Vec<PRow> {
+    let pal = pal::current();
     use crate::blocks::{Block, TextColor};
     let (cw, ch, s) = (l.cell_w, l.cell_h, l.scale as f32);
     let max_img_w = inner_cells as f32 * cw;
@@ -261,13 +268,13 @@ pub fn transcript(messages: &[PanelMsg], title: &str, reach: usize, inner_cells:
         }
         let mut rows: Vec<PRow> = Vec::new();
         let (label, color) = match m.role.as_str() {
-            "user" => ("you", pal::ACCENT_MINT),
-            "assistant" => (title, pal::GRADIENT_FROM),
-            "tool" => ("tool", pal::ACCENT_GOLD),
-            _ => ("·", pal::MUTED),
+            "user" => ("you", pal.info),
+            "assistant" => (title, pal.accent[0]),
+            "tool" => ("tool", pal.warning),
+            _ => ("·", pal.hint),
         };
         rows.push(PRow::Text(c(color), Style::Bold, label.to_string(), None, false));
-        let body_color = if m.role == "tool" || m.role == "system" { c(pal::LABEL) } else { c(pal::FG) };
+        let body_color = if m.role == "tool" || m.role == "system" { c(pal.label) } else { c(pal.foreground) };
         if !m.text.is_empty() || m.blocks.is_empty() {
             for wl in wrap(&m.text, inner_cells) {
                 rows.push(PRow::Text(body_color, Style::Regular, wl, None, false));
@@ -279,9 +286,9 @@ pub fn transcript(messages: &[PanelMsg], title: &str, reach: usize, inner_cells:
                     let style = Style::from(*bold, *italic);
                     let (col, grad) = match color {
                         TextColor::Default => (body_color, None),
-                        TextColor::Muted => (c(pal::MUTED), None),
+                        TextColor::Muted => (c(pal.hint), None),
                         TextColor::Rgb(rgb) => (c(*rgb), None),
-                        TextColor::Gradient => (c(pal::GRADIENT_FROM), Some(Grad { x0: inner_x, x1: inner_x + inner_cells as f32 * cw, to: grad_to() })),
+                        TextColor::Gradient => (c(pal.accent[0]), Some(Grad { x0: inner_x, x1: inner_x + inner_cells as f32 * cw, to: grad_to() })),
                     };
                     for wl in wrap(text, inner_cells) {
                         rows.push(PRow::Text(col, style, wl, grad, false));
@@ -289,7 +296,7 @@ pub fn transcript(messages: &[PanelMsg], title: &str, reach: usize, inner_cells:
                 }
                 Block::Code { text } => {
                     for wl in wrap(text, inner_cells.saturating_sub(2)) {
-                        rows.push(PRow::Text(c(pal::FG), Style::Regular, wl, None, true));
+                        rows.push(PRow::Text(c(pal.foreground), Style::Regular, wl, None, true));
                     }
                 }
                 Block::Image(img) => {
@@ -320,8 +327,9 @@ pub fn transcript(messages: &[PanelMsg], title: &str, reach: usize, inner_cells:
 /// The mark of a tab that asks for a password, before its title at `x`: it
 /// stands on the title's baseline. Returns the width it takes.
 fn password_mark(f: &mut Frame, x: f32, top: f32, h: f32, s: f32) -> f32 {
+    let pal = pal::current();
     let side = (8.0 * s).round();
-    f.rect(x.round(), (top + (h - side) / 2.0 + 2.0 * s).round(), side, side, c(pal::CURSOR));
+    f.rect(x.round(), (top + (h - side) / 2.0 + 2.0 * s).round(), side, side, c(pal.cursor));
     side + 8.0 * s
 }
 
@@ -331,6 +339,7 @@ fn password_mark(f: &mut Frame, x: f32, top: f32, h: f32, s: f32) -> f32 {
 /// without a window (perf.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_term::term::Terminal, l: &Layout, sel: Option<(Pos, Pos)>, under: Option<(usize, std::ops::Range<usize>)>, fg_default: Rgb, bg_default: Rgb) {
+    let pal = pal::current();
     let scale = l.scale;
     let s = scale as f32;
     let (cw, ch) = (l.cell_w, l.cell_h);
@@ -361,8 +370,8 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
             let wide = cell.is_wide();
             let span = if wide { 2 } else { 1 };
             let bold = cell.flags & flags::BOLD != 0;
-            let mut fg = resolve(cell.fg, fg_default, &t.palette, bold);
-            let mut bg = resolve(cell.bg, bg_default, &t.palette, false);
+            let mut fg = resolve(pal, cell.fg, fg_default, &t.palette, bold);
+            let mut bg = resolve(pal, cell.bg, bg_default, &t.palette, false);
             let mut bg_set = cell.bg != Color::Default;
             if (cell.flags & flags::INVERSE != 0) != reverse {
                 std::mem::swap(&mut fg, &mut bg);
@@ -373,7 +382,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
             }
             let selected = sel.is_some_and(|(a, b)| (abs, x) >= (a.line, a.col) && (abs, x) < (b.line, b.col));
             if selected {
-                bg = pal::SELECT_BG;
+                bg = pal.selection;
                 bg_set = true;
             }
             let covered = under.contains(&x);
@@ -400,7 +409,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
             }
             if cell.c == '\u{3000}' {
                 // Make 全角スペース visible.
-                f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, c(pal::ZENKAKU_SPACE_BG));
+                f.round_rect(px + 1.0 * s, py + 2.0 * s, cw * 2.0 - 2.0 * s, ch - 4.0 * s, 2.0 * s, c(pal.fullwidth_space));
             }
             if glyph {
                 let style = Style::from(bold, cell.flags & flags::ITALIC != 0);
@@ -409,7 +418,7 @@ pub fn cells(renderer: &mut crate::render::Renderer, f: &mut Frame, t: &zenteru_
             if cell.flags & flags::ANY_UNDERLINE != 0 || cell.link != 0 {
                 let ul = match cell.ul {
                     Color::Default => fg,
-                    other => resolve(other, fg, &t.palette, false),
+                    other => resolve(pal, other, fg, &t.palette, false),
                 };
                 let uy = py + l.cell_h - (l.cell_h - ascent) * 0.55;
                 let th = (1.0 * s).max(1.0);
@@ -447,6 +456,7 @@ pub fn draw(app: &mut App, wid: &str) {
 /// Build a window's frame and present it. With `whole`, a frame that lost
 /// rasters while it was built is not presented: false.
 fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
+    let pal = pal::current();
     let started = std::time::Instant::now();
     let Some(wi) = app.win_index(wid) else { return true };
     let items = app.windows[wi].palette.as_ref().map(|p| app.command_items(&p.text)).unwrap_or_default();
@@ -457,9 +467,9 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
     let page_snap = app.windows[wi].on_settings().then(|| app.settings_snap());
     let active_tab = app.windows[wi].active_tab_id();
     let notices: Vec<crate::notices::Notice> = app.notices.shown(&app.windows[wi].id, active_tab.as_deref()).cloned().collect();
-    // The window is sumi at this opacity over a blur of what is behind it
-    // (1: solid; glass.rs moves it). The clear colour is that tint;
-    // everything else is drawn on it.
+    // The window is the theme's ground at this opacity over a blur of what
+    // is behind it (1: solid; glass.rs moves it). The clear colour is that
+    // tint; everything else is drawn on it.
     let tint = app.windows[wi].shade.tint();
     let App { renderer, windows, sessions, panels, settings_ui, .. } = app;
     let epoch = renderer.epoch();
@@ -479,15 +489,15 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
     let scale = l.scale;
     let s = scale as f32;
     let (cw, ch) = (l.cell_w, l.cell_h);
-    let mut f = renderer.frame(rgba(pal::BG, tint));
+    let mut f = renderer.frame(rgba(pal.background, tint));
     win.shade.drawn(started);
     // The status bar and the side panel are a little denser than the terminal.
-    let chrome = (tint + 0.12).min(1.0);
+    let chrome = chrome(tint);
     let mut hits = Hits::default();
     let mut animate = false;
 
     // ---- tab bar ------------------------------------------------------
-    // The bar is the window's glass stained with the zencode gradient. The
+    // The bar is the window's glass stained with the theme's accent. The
     // active tab is a gap in the stain, so it is one sheet with the
     // terminal below it. Traffic lights sit on the bar.
     let start = (TRAFFIC_LIGHTS_PT as f32 * s).round();
@@ -524,8 +534,8 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         let rect = [bx, btn_y, w, btn_h];
         // `commands` stays lit while its palette is open.
         let lit = *label == "commands" && win.palette.is_some();
-        f.round_rect(rect[0], rect[1], rect[2], rect[3], 4.0 * s, rgba(WHITE, if lit { 0.2 } else { 0.1 }));
-        renderer.ui_text(&mut f, label, bx + btn_pad, btn_y, btn_h, w, c(ON_BAR), UiWeight::Regular, scale);
+        f.round_rect(rect[0], rect[1], rect[2], rect[3], 4.0 * s, rgba(pal.overlay, if lit { 0.2 } else { 0.1 }));
+        renderer.ui_text(&mut f, label, bx + btn_pad, btn_y, btn_h, w, c(pal.bar_text), UiWeight::Regular, scale);
         let keys = match *label {
             "new tab" => {
                 hits.new_tab = (rect[0], rect[1], rect[2], rect[3]);
@@ -554,9 +564,9 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         let sess = tab.session().and_then(|sid| sessions.get(sid));
         if !active {
             if hovered {
-                f.round_rect(x + 3.0 * s, tab_top + 2.0 * s, tab_w - 6.0 * s, tab_h - 7.0 * s, 4.0 * s, rgba(WHITE, 0.1));
+                f.round_rect(x + 3.0 * s, tab_top + 2.0 * s, tab_w - 6.0 * s, tab_h - 7.0 * s, 4.0 * s, rgba(pal.overlay, 0.1));
             } else if i + 1 != win.active && i + 1 < win.tabs.len() {
-                f.rect(x + tab_w - 1.0 * s, tab_top + 9.0 * s, 1.0 * s, tab_h - 18.0 * s, rgba(WHITE, 0.2));
+                f.rect(x + tab_w - 1.0 * s, tab_top + 9.0 * s, 1.0 * s, tab_h - 18.0 * s, rgba(pal.overlay, 0.2));
             }
         }
         let title = tab_title(tab, sessions);
@@ -575,7 +585,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         if active || is_drag {
             // Drawn after the loop so it sits on top.
         } else {
-            let fg = if hovered { c(ON_BAR) } else { rgba(ON_BAR, 0.9) };
+            let fg = if hovered { c(pal.bar_text) } else { rgba(pal.bar_text, 0.9) };
             if pw {
                 tx += password_mark(&mut f, tx, tab_top, tab_h, s);
             } else if bell {
@@ -596,7 +606,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         hits.tips.push(([cx - 4.0 * s, tab_top, close_w, tab_h], "close tab · ⌘W".into()));
         hits.tips.push(([x, tab_top, (cx - 4.0 * s - x).max(0.0), tab_h], tip));
         if !(active || is_drag) {
-            let fg = if hovered { c(ON_BAR) } else { rgba(ON_BAR, 0.9) };
+            let fg = if hovered { c(pal.bar_text) } else { rgba(pal.bar_text, 0.9) };
             renderer.ui_text(&mut f, "×", cx, tab_top, tab_h, close_w, fg, UiWeight::Regular, scale);
         }
     }
@@ -613,14 +623,14 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         }
         let room = x + tab_w - pad - close_w - tx;
         if room >= 1.0 {
-            renderer.ui_text(&mut f, &title, tx, tab_top, tab_h, room, c(pal::FG), UiWeight::Semibold, scale);
+            renderer.ui_text(&mut f, &title, tx, tab_top, tab_h, room, c(pal.foreground), UiWeight::Semibold, scale);
         }
         let cx = x + tab_w - pad - close_w * 0.6;
-        renderer.ui_text(&mut f, "×", cx, tab_top, tab_h, close_w, c(pal::LABEL), UiWeight::Regular, scale);
+        renderer.ui_text(&mut f, "×", cx, tab_top, tab_h, close_w, c(pal.label), UiWeight::Regular, scale);
     }
     // A detached tab being dragged out: a ghost under the pointer.
     if let Some((_, dx, true)) = &dragging {
-        f.gradient_border(*dx, tab_top, tab_w, tab_h, r, 2.0 * s, c(Rgb(255, 255, 255)), c(Rgb(255, 255, 255)));
+        f.gradient_border(*dx, tab_top, tab_w, tab_h, r, 2.0 * s, c(pal.overlay), c(pal.overlay));
     }
     // Something runs in the tab that is about to close: the tab itself asks
     // `close <title>?`. It grows to the right over its neighbours if needed.
@@ -639,13 +649,13 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             let w = want.max(tab_w).min(l.w - start - 8.0 * s);
             // Over the header's buttons only where there is no other room.
             let x = (start + i as f32 * tab_w).min(l.w - buttons_w - w).max(start);
-            f.round_rect(x, tab_top, w, tab_h + r, r, c(pal::BG));
+            f.round_rect(x, tab_top, w, tab_h + r, r, c(pal.background));
             let tx = x + 12.0 * s;
             let bx = x + w - 8.0 * s - buttons;
             let room = (bx - 10.0 * s - tx).max(0.0);
-            let used = renderer.ui_text(&mut f, &q, tx, tab_top, tab_h, room, c(pal::FG), UiWeight::Semibold, scale);
+            let used = renderer.ui_text(&mut f, &q, tx, tab_top, tab_h, room, c(pal.foreground), UiWeight::Semibold, scale);
             if !detail.is_empty() && room - used > 40.0 * s {
-                renderer.ui_text(&mut f, &detail, tx + used + 8.0 * s, tab_top, tab_h, room - used - 8.0 * s, c(pal::LABEL), UiWeight::Regular, scale);
+                renderer.ui_text(&mut f, &detail, tx + used + 8.0 * s, tab_top, tab_h, room - used - 8.0 * s, c(pal.label), UiWeight::Regular, scale);
             }
             let [close, keep] = answers(renderer, &mut f, "close", "keep", bx, tab_top + ((tab_h - bh) / 2.0).round(), bh, scale);
             asked(&mut hits, [x, tab_top, w, tab_h], Question::Tab(tid.clone()), close);
@@ -670,10 +680,10 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             // before asking for this draw; clearing it here could lose
             // output that arrived in between.
             let t = sess.s.term.lock().unwrap();
-            let bg_default = t.bg_override.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal::BG);
-            let fg_default = t.fg_override.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal::FG);
+            let bg_default = t.bg_override.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal.background);
+            let fg_default = t.fg_override.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal.foreground);
             // A background the program chose (OSC 11) is as see-through as ours.
-            if bg_default != pal::BG {
+            if bg_default != pal.background {
                 f.rect(0.0, l.tabbar_h, l.panel_x, l.h - l.tabbar_h, rgba(bg_default, tint));
             }
             let sel = sess.selection.as_ref().map(|s| s.ordered());
@@ -696,8 +706,8 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             let cur_w = if cur_cell.as_ref().is_some_and(|c| c.is_wide()) { 2.0 } else { 1.0 };
             let preedit = sess.preedit.clone();
             if at_bottom && t.modes.cursor_visible && preedit.is_empty() && !pw && cy < rows {
-                let cc = t.cursor_color.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal::CURSOR);
-                let cc = if echoed.is_some() { pal::ACCENT_GOLD } else { cc };
+                let cc = t.cursor_color.map(|(r, g, b)| Rgb(r, g, b)).unwrap_or(pal.cursor);
+                let cc = if echoed.is_some() { pal.warning } else { cc };
                 let style = t.modes.cursor_style;
                 if !focus_term {
                     f.gradient_border(px, py, cw * cur_w, ch, 1.0 * s, 1.0 * s, c(cc), c(cc));
@@ -708,7 +718,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                 } else {
                     f.round_rect(px, py, cw * cur_w, ch, 1.5 * s, c(cc));
                     if let Some(cell) = cur_cell.filter(|c| c.c != ' ') {
-                        renderer.push_glyph(&mut f, &cell.text(), Style::Regular, cur_w as u32, px, py, c(pal::BG), None, scale);
+                        renderer.push_glyph(&mut f, &cell.text(), Style::Regular, cur_w as u32, px, py, c(pal.background), None, scale);
                     }
                 }
             }
@@ -719,9 +729,9 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             // IME preedit (marked text) at the cursor, underlined in the gradient.
             if !preedit.is_empty() && at_bottom && !pw {
                 let w = str_width(&preedit) as f32 * cw;
-                f.rect(px, py, w, ch, c(pal::CUR_LINE_BG));
-                renderer.text(&mut f, &preedit, px, py, c(pal::FG), Style::Regular, 400, None, scale);
-                f.gradient_rect(px, py + ch - 2.0 * s, w.max(cw), 2.0 * s, 0.0, c(pal::GRADIENT_FROM), grad_to());
+                f.rect(px, py, w, ch, c(pal.raised));
+                renderer.text(&mut f, &preedit, px, py, c(pal.foreground), Style::Regular, 400, None, scale);
+                f.gradient_rect(px, py + ch - 2.0 * s, w.max(cw), 2.0 * s, 0.0, c(pal.accent[0]), grad_to());
                 hits_ime(&mut hits, px + w, py, cw, ch);
             }
 
@@ -737,15 +747,15 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             // typed gets underlined, and beside it (or on the row below,
             // when there is no room) it says why.
             if let Some(from) = echoed {
-                f.rect(l.term_x + from as f32 * cw, py + ch, cx.saturating_sub(from) as f32 * cw, 2.0 * s, c(pal::ACCENT_GOLD));
+                f.rect(l.term_x + from as f32 * cw, py + ch, cx.saturating_sub(from) as f32 * cw, 2.0 * s, c(pal.warning));
                 let msg = "this prompt shows what you type";
                 let beside = cx + 3 + msg.len() <= cols;
                 let x = if beside { cx + 3 } else { cols.saturating_sub(msg.len()) };
                 let y = if beside { py } else { py + ch + 2.0 * s };
                 if !beside {
-                    f.rect(l.term_x + x as f32 * cw, y, msg.len() as f32 * cw, ch, c(pal::BG));
+                    f.rect(l.term_x + x as f32 * cw, y, msg.len() as f32 * cw, ch, c(pal.background));
                 }
-                renderer.text(&mut f, msg, l.term_x + x as f32 * cw, y, c(pal::ACCENT_GOLD), Style::Regular, cols, None, scale);
+                renderer.text(&mut f, msg, l.term_x + x as f32 * cw, y, c(pal.warning), Style::Regular, cols, None, scale);
             }
             // A remembered password typed into a normal field: say so, with
             // both ways out as buttons.
@@ -760,7 +770,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                 hits.tips.push((btns[1], "send the line once, password and all · enter again".into()));
                 hits.secret.push((false, btns[0]));
                 hits.secret.push((true, btns[1]));
-                f.gradient_border(l.term_x - 2.0 * s, py - 2.0 * s, cols as f32 * cw + 4.0 * s, ch + 4.0 * s, 2.0 * s, 2.0 * s, c(pal::ERROR), c(pal::ERROR));
+                f.gradient_border(l.term_x - 2.0 * s, py - 2.0 * s, cols as f32 * cw + 4.0 * s, ch + 4.0 * s, 2.0 * s, 2.0 * s, c(pal.error), c(pal.error));
             }
 
             // Completion menu.
@@ -779,21 +789,21 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                 let mx = (px).min(l.term_x + l.cols as f32 * cw - mw).max(l.term_x);
                 let below = py + ch + 4.0 * s;
                 let my = if below + mh < l.h { below } else { (py - mh - 4.0 * s).max(l.term_y) };
-                f.round_rect(mx, my, mw, mh, 8.0 * s, c(Rgb(30, 26, 44)));
-                f.gradient_border(mx, my, mw, mh, 8.0 * s, 1.5 * s, c(pal::GRADIENT_FROM), grad_to());
+                f.round_rect(mx, my, mw, mh, 8.0 * s, c(pal.surface));
+                f.gradient_border(mx, my, mw, mh, 8.0 * s, 1.5 * s, c(pal.accent[0]), grad_to());
                 for (k, item) in menu.items[first..first + visible].iter().enumerate() {
                     let iy = my + 4.0 * s + k as f32 * ch;
                     let sel = first + k == menu.selected;
                     if sel {
-                        f.gradient_rect(mx + 4.0 * s, iy, mw - 8.0 * s, ch, 5.0 * s, rgba(pal::GRADIENT_FROM, 0.85), rgba(pal::GRADIENT_TO, 0.85));
+                        f.gradient_rect(mx + 4.0 * s, iy, mw - 8.0 * s, ch, 5.0 * s, rgba(pal.accent[0], MENU_CHOSEN), rgba(pal.accent[1], MENU_CHOSEN));
                     }
-                    let fg = if sel { c(pal::ON_GRADIENT) } else { c(pal::FG) };
+                    let fg = if sel { c(pal.on_accent) } else { c(pal.foreground) };
                     let tag = match item.source.as_str() {
                         "ime" => "⌨",
                         "history" => "↺",
                         _ => "›",
                     };
-                    let tag_color = if sel { fg } else if item.source == "ime" { c(pal::ACCENT_MINT) } else { c(pal::MUTED) };
+                    let tag_color = if sel { fg } else if item.source == "ime" { c(pal.info) } else { c(pal.hint) };
                     renderer.text(&mut f, tag, mx + 8.0 * s, iy, tag_color, Style::Regular, 2, None, scale);
                     let label_x = mx + 8.0 * s + 2.5 * cw;
                     let ann_w = str_width(&item.annotation);
@@ -801,14 +811,14 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                     renderer.text(&mut f, &elide(&item.display, max_label), label_x, iy, fg, if sel { Style::Bold } else { Style::Regular }, max_label, None, scale);
                     if !item.annotation.is_empty() {
                         let ax = mx + mw - (ann_w as f32 + 1.0) * cw;
-                        renderer.text(&mut f, &item.annotation, ax, iy, if sel { fg } else { c(pal::LABEL) }, Style::Italic, ann_w, None, scale);
+                        renderer.text(&mut f, &item.annotation, ax, iy, if sel { fg } else { c(pal.label) }, Style::Italic, ann_w, None, scale);
                     }
                 }
             }
             // Bell: brief gradient flash along the top of the terminal.
             if sess.bell.is_some_and(|b| b.elapsed().as_millis() < 250) {
                 animate = true;
-                f.gradient_rect(0.0, l.tabbar_h, l.panel_x, 3.0 * s, 0.0, c(pal::GRADIENT_FROM), grad_to());
+                f.gradient_rect(0.0, l.tabbar_h, l.panel_x, 3.0 * s, 0.0, c(pal.accent[0]), grad_to());
             }
             // Scrolled back: show where we are.
             let off = sess.s.term.lock().unwrap().display_offset;
@@ -816,8 +826,8 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                 let label = format!(" ↑ {off} ");
                 let wcells = str_width(&label);
                 let bx = l.term_x + (l.cols - wcells) as f32 * cw;
-                f.round_rect(bx, l.term_y, wcells as f32 * cw, ch, 6.0 * s, c(pal::CUR_LINE_BG));
-                renderer.text(&mut f, &label, bx, l.term_y, c(pal::ACCENT_GOLD), Style::Regular, wcells, None, scale);
+                f.round_rect(bx, l.term_y, wcells as f32 * cw, ch, 6.0 * s, c(pal.raised));
+                renderer.text(&mut f, &label, bx, l.term_y, c(pal.warning), Style::Regular, wcells, None, scale);
             }
         }
     }
@@ -828,8 +838,8 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
     // the zone).
     {
         let top = l.h - l.status_h;
-        f.rect(0.0, top, l.panel_x, l.status_h, rgba(pal::BAR_BG, chrome));
-        f.rect(0.0, top, l.panel_x, (1.0 * s).max(1.0), c(LINE));
+        f.rect(0.0, top, l.panel_x, l.status_h, rgba(pal.surface, chrome));
+        f.rect(0.0, top, l.panel_x, (1.0 * s).max(1.0), c(pal.line));
         let ty = (top + (l.status_h - ch) / 2.0).round();
         let left = if win.on_settings() {
             "settings · ~/Library/Application Support/zenteru/settings.json".to_string()
@@ -855,9 +865,9 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         let total = ((l.panel_x - 2.0 * l.term_x) / cw).max(0.0) as usize;
         let left_cells = total.saturating_sub(clock_cells + 2);
         let (text, colour, tip) = match app.notices.said(&win.id) {
-            Some(said) => (said, pal::FG, said),
-            None if win.on_settings() => (left.as_str(), pal::LABEL, "where settings are saved"),
-            None => (left.as_str(), pal::LABEL, "this tab: the program in front · its folder"),
+            Some(said) => (said, pal.foreground, said),
+            None if win.on_settings() => (left.as_str(), pal.label, "where settings are saved"),
+            None => (left.as_str(), pal.label, "this tab: the program in front · its folder"),
         };
         let lw = renderer.text(&mut f, &elide(text, left_cells), l.term_x, ty, c(colour), Style::Regular, left_cells, None, scale);
         if lw > 0 {
@@ -865,7 +875,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         }
         if total >= clock_cells {
             let cx = l.panel_x - l.term_x - clock_cells as f32 * cw;
-            renderer.text(&mut f, &clock, cx, ty, c(pal::LABEL), Style::Regular, clock_cells, None, scale);
+            renderer.text(&mut f, &clock, cx, ty, c(pal.label), Style::Regular, clock_cells, None, scale);
             hits.tips.push(([cx, top, clock_cells as f32 * cw, l.status_h], "date and time · the time zone follows macOS (settings → date and time)".into()));
         }
     }
@@ -893,16 +903,16 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             let pw = l.panel_w;
             let top = l.tabbar_h;
             let pad = 10.0 * s;
-            f.rect(px, top, pw, l.h - top, rgba(pal::BAR_BG, chrome));
-            f.gradient_rect(px, top, 2.0 * s, l.h - top, 0.0, c(pal::GRADIENT_FROM), grad_to());
+            f.rect(px, top, pw, l.h - top, rgba(pal.surface, chrome));
+            f.gradient_rect(px, top, 2.0 * s, l.h - top, 0.0, c(pal.accent[0]), grad_to());
             let inner_x = px + pad;
             let inner_cells = ((pw - 2.0 * pad) / cw).max(8.0) as usize;
             // Header: title, modes, close.
             let mut y = top + 6.0 * s;
             let gt = Grad { x0: inner_x, x1: inner_x + inner_cells as f32 * cw * 0.6, to: grad_to() };
-            renderer.text(&mut f, &p.title, inner_x, y, c(pal::GRADIENT_FROM), Style::Bold, inner_cells.saturating_sub(4), Some(gt), scale);
+            renderer.text(&mut f, &p.title, inner_x, y, c(pal.accent[0]), Style::Bold, inner_cells.saturating_sub(4), Some(gt), scale);
             let cx = px + pw - pad - cw * 1.5;
-            renderer.text(&mut f, "×", cx, y, c(pal::LABEL), Style::Regular, 1, None, scale);
+            renderer.text(&mut f, "×", cx, y, c(pal.label), Style::Regular, 1, None, scale);
             hits.panel_close = [cx - 4.0 * s, y, cw * 2.0, ch];
             y += ch + 4.0 * s;
             if !p.modes.is_empty() {
@@ -912,19 +922,19 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                     let w = wc as f32 * cw;
                     let on = *m == p.mode;
                     if on {
-                        f.gradient_rect(mx, y, w, ch + 2.0 * s, 7.0 * s, c(pal::GRADIENT_FROM), grad_to());
+                        f.gradient_rect(mx, y, w, ch + 2.0 * s, 7.0 * s, c(pal.accent[0]), grad_to());
                     } else {
-                        f.gradient_border(mx, y, w, ch + 2.0 * s, 7.0 * s, 1.0 * s, c(pal::MUTED), c(pal::MUTED));
+                        f.gradient_border(mx, y, w, ch + 2.0 * s, 7.0 * s, 1.0 * s, c(pal.border), c(pal.border));
                     }
-                    renderer.text(&mut f, m, mx + cw, y + 1.0 * s, if on { c(pal::ON_GRADIENT) } else { c(pal::LABEL) }, Style::Bold, wc, None, scale);
+                    renderer.text(&mut f, m, mx + cw, y + 1.0 * s, if on { c(pal.on_accent) } else { c(pal.label) }, Style::Bold, wc, None, scale);
                     hits.modes.push((p.id.clone(), m.clone(), [mx, y, w, ch + 2.0 * s]));
                     mx += w + 6.0 * s;
                 }
-                renderer.text(&mut f, "⇥ switch", mx + 4.0 * s, y + 1.0 * s, c(pal::MUTED), Style::Italic, 10, None, scale);
+                renderer.text(&mut f, "⇥ switch", mx + 4.0 * s, y + 1.0 * s, c(pal.hint), Style::Italic, 10, None, scale);
                 y += ch + 8.0 * s;
             }
             if !p.status.is_empty() {
-                renderer.text(&mut f, &elide(&p.status, inner_cells), inner_x, y, c(pal::ACCENT_GOLD), Style::Italic, inner_cells, None, scale);
+                renderer.text(&mut f, &elide(&p.status, inner_cells), inner_x, y, c(pal.warning), Style::Italic, inner_cells, None, scale);
                 y += ch + 4.0 * s;
             }
             let header_bottom = y;
@@ -947,18 +957,18 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                 let ih = input_lines as f32 * ch + 10.0 * s;
                 let iy = l.h - ih - pad;
                 let focused = win.focus == Focus::Panel && win.handle.is_key();
-                f.round_rect(px + pad - 4.0 * s, iy, pw - 2.0 * pad + 8.0 * s, ih, 8.0 * s, c(pal::BG));
+                f.round_rect(px + pad - 4.0 * s, iy, pw - 2.0 * pad + 8.0 * s, ih, 8.0 * s, c(pal.background));
                 if focused || p.input_secret {
-                    f.gradient_border(px + pad - 4.0 * s, iy, pw - 2.0 * pad + 8.0 * s, ih, 8.0 * s, if p.input_secret { 2.0 * s } else { 1.5 * s }, c(pal::GRADIENT_FROM), grad_to());
+                    f.gradient_border(px + pad - 4.0 * s, iy, pw - 2.0 * pad + 8.0 * s, ih, 8.0 * s, if p.input_secret { 2.0 * s } else { 1.5 * s }, c(pal.accent[0]), grad_to());
                 } else {
-                    f.gradient_border(px + pad - 4.0 * s, iy, pw - 2.0 * pad + 8.0 * s, ih, 8.0 * s, 1.0 * s, c(pal::MUTED), c(pal::MUTED));
+                    f.gradient_border(px + pad - 4.0 * s, iy, pw - 2.0 * pad + 8.0 * s, ih, 8.0 * s, 1.0 * s, c(pal.border), c(pal.border));
                 }
                 hits.panel_input = [px, iy, pw, ih];
                 let text_y = iy + 5.0 * s;
                 let input_x = inner_x + cw * 0.5;
                 if p.input.is_empty() && p.preedit.is_empty() {
                     let ph = if p.input_secret { "hidden input — enter to submit" } else { "message · enter to send · esc → terminal" };
-                    renderer.text(&mut f, ph, input_x, text_y, rgba(pal::LABEL, 0.6), Style::Italic, inner_cells - 1, None, scale);
+                    renderer.text(&mut f, ph, input_x, text_y, c(pal.hint), Style::Italic, inner_cells - 1, None, scale);
                 }
                 {
                     // Keep the caret's line in view.
@@ -976,23 +986,23 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                                 let pre: String = line.chars().take(la - lstart).collect();
                                 let mid: String = line.chars().skip(la - lstart).take(lb - la).collect();
                                 let sx = input_x + str_width(&pre) as f32 * cw;
-                                f.rect(sx, ly, (str_width(&mid) as f32 * cw).max(cw * 0.5), ch, c(pal::SELECT_BG));
+                                f.rect(sx, ly, (str_width(&mid) as f32 * cw).max(cw * 0.5), ch, c(pal.selection));
                             }
                         }
                         if p.input_secret {
-                            renderer.text(&mut f, line, input_x, ly, c(pal::GRADIENT_FROM), Style::Bold, inner_cells, Some(g), scale);
+                            renderer.text(&mut f, line, input_x, ly, c(pal.accent[0]), Style::Bold, inner_cells, Some(g), scale);
                         } else {
-                            renderer.text(&mut f, line, input_x, ly, c(pal::FG), Style::Regular, inner_cells, None, scale);
+                            renderer.text(&mut f, line, input_x, ly, c(pal.foreground), Style::Regular, inner_cells, None, scale);
                         }
                     }
                     let (kx, ky) = (input_x + caret_col as f32 * cw, text_y + (caret_line - first) as f32 * ch);
                     if focused {
-                        f.rect(kx, ky, 2.0 * s, ch, c(pal::CURSOR));
+                        f.rect(kx, ky, 2.0 * s, ch, c(pal.cursor));
                         hits_ime(&mut hits, kx, ky, cw, ch);
                     }
                     if !p.preedit.is_empty() {
                         let pw_cells = str_width(&p.preedit) as f32;
-                        f.gradient_rect(kx - pw_cells * cw, ky + ch - 2.0 * s, (pw_cells * cw).max(cw), 2.0 * s, 0.0, c(pal::GRADIENT_FROM), grad_to());
+                        f.gradient_rect(kx - pw_cells * cw, ky + ch - 2.0 * s, (pw_cells * cw).max(cw), 2.0 * s, 0.0, c(pal.accent[0]), grad_to());
                     }
                     hits.panel_lines = if p.preedit.is_empty() { laid.clone() } else { crate::textfield::layout(&shown_input, field_cells) };
                     hits.panel_first_line = first;
@@ -1010,7 +1020,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                     match row {
                         PRow::Text(color, style, text, grad, code) => {
                             if *code {
-                                f.rect(inner_x - 2.0 * s, ly, inner_cells as f32 * cw + 4.0 * s, ch, c(pal::BG));
+                                f.rect(inner_x - 2.0 * s, ly, inner_cells as f32 * cw + 4.0 * s, ch, c(pal.background));
                                 renderer.text(&mut f, text, inner_x + cw, ly, *color, *style, inner_cells, None, scale);
                             } else {
                                 renderer.text(&mut f, text, inner_x, ly, *color, *style, inner_cells, *grad, scale);
@@ -1021,8 +1031,8 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                             for (aid, label) in acts {
                                 let wc = str_width(label) + 2;
                                 let w = wc as f32 * cw;
-                                f.gradient_rect(ax, ly, w, ch, 6.0 * s, rgba(pal::GRADIENT_FROM, 0.9), rgba(pal::GRADIENT_TO, 0.9));
-                                renderer.text(&mut f, label, ax + cw, ly, c(pal::ON_GRADIENT), Style::Bold, wc, None, scale);
+                                f.gradient_rect(ax, ly, w, ch, 6.0 * s, rgba(pal.accent[0], 0.9), rgba(pal.accent[1], 0.9));
+                                renderer.text(&mut f, label, ax + cw, ly, c(pal.on_accent), Style::Bold, wc, None, scale);
                                 hits.actions.push((p.id.clone(), *mid, aid.clone(), [ax, ly, w, ch]));
                                 ax += w + 6.0 * s;
                             }
@@ -1032,28 +1042,28 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                             if fits {
                                 renderer.push_image(&mut f, img.key, &img.cg, inner_x, ly + 2.0 * s, *dw, *dh);
                             } else {
-                                renderer.text(&mut f, &format!("▣ {} ↓", img.alt), inner_x, ly, c(pal::MUTED), Style::Italic, inner_cells, None, scale);
+                                renderer.text(&mut f, &format!("▣ {} ↓", img.alt), inner_x, ly, c(pal.hint), Style::Italic, inner_cells, None, scale);
                             }
                         }
                         PRow::ImageCont => {
                             if first_cut {
                                 first_cut = false;
-                                renderer.text(&mut f, "▣ image ↑", inner_x, ly, c(pal::MUTED), Style::Italic, inner_cells, None, scale);
+                                renderer.text(&mut f, "▣ image ↑", inner_x, ly, c(pal.hint), Style::Italic, inner_cells, None, scale);
                             }
                         }
                         PRow::Progress(v, label) => {
                             let bw = inner_cells as f32 * cw * 0.6;
                             let bh = (ch * 0.45).round();
                             let by = ly + (ch - bh) / 2.0;
-                            f.round_rect(inner_x, by, bw, bh, bh / 2.0, c(pal::CUR_LINE_BG));
+                            f.round_rect(inner_x, by, bw, bh, bh / 2.0, c(pal.raised));
                             if *v > 0.0 {
-                                f.gradient_rect(inner_x, by, (bw * v).max(bh), bh, bh / 2.0, c(pal::GRADIENT_FROM), grad_to());
+                                f.gradient_rect(inner_x, by, (bw * v).max(bh), bh, bh / 2.0, c(pal.accent[0]), grad_to());
                             }
                             let text = if label.is_empty() { format!("{:.0}%", v * 100.0) } else { format!("{label} · {:.0}%", v * 100.0) };
-                            renderer.text(&mut f, &text, inner_x + bw + cw, ly, c(pal::LABEL), Style::Regular, inner_cells.saturating_sub((bw / cw) as usize + 1), None, scale);
+                            renderer.text(&mut f, &text, inner_x + bw + cw, ly, c(pal.label), Style::Regular, inner_cells.saturating_sub((bw / cw) as usize + 1), None, scale);
                         }
                         PRow::Divider => {
-                            f.gradient_rect(inner_x, ly + ch / 2.0, inner_cells as f32 * cw, 1.0 * s, 0.0, rgba(pal::GRADIENT_FROM, 0.5), rgba(pal::GRADIENT_TO, 0.5));
+                            f.gradient_rect(inner_x, ly + ch / 2.0, inner_cells as f32 * cw, 1.0 * s, 0.0, rgba(pal.accent[0], 0.5), rgba(pal.accent[1], 0.5));
                         }
                         PRow::Blank => {}
                     }
@@ -1062,7 +1072,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
             // The resize handle on the panel's left edge.
             hits.panel_edge = [px - 4.0 * s, top, 8.0 * s, l.h - top];
             if win.edge_hover || win.panel_resize.is_some() {
-                f.gradient_rect(px - 1.0 * s, top, 4.0 * s, l.h - top, 0.0, c(pal::GRADIENT_FROM), grad_to());
+                f.gradient_rect(px - 1.0 * s, top, 4.0 * s, l.h - top, 0.0, c(pal.accent[0]), grad_to());
             }
         }
     }
@@ -1083,39 +1093,39 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         let fit = ((l.h - l.status_h - 8.0 * s - py - under_field - 2.0 * pad) / row_h).floor().max(1.0) as usize;
         let shown = items.len().min(8).min(fit);
         let ph = under_field + if shown > 0 { shown as f32 * row_h + 2.0 * pad } else if ps.message.is_some() { pad } else { 0.0 };
-        f.round_rect(px, py, pw, ph, 2.0 * s, rgba(PANEL, 0.97));
-        f.gradient_border(px, py, pw, ph, 2.0 * s, line, rgba(WHITE, 0.14), rgba(WHITE, 0.14));
+        f.round_rect(px, py, pw, ph, 2.0 * s, rgba(pal.panel, 0.97));
+        f.gradient_border(px, py, pw, ph, 2.0 * s, line, rgba(pal.overlay, 0.14), rgba(pal.overlay, 0.14));
         hits.palette = [px, py, pw, ph];
         // The field: what's typed, the caret, and how to leave.
         let tx = px + 12.0 * s;
         let esc_w = renderer.ui_width("esc", UiWeight::Regular, scale).ceil();
-        renderer.ui_text(&mut f, "esc", px + pw - 12.0 * s - esc_w, py, field_h, esc_w + 1.0, c(DIM), UiWeight::Regular, scale);
+        renderer.ui_text(&mut f, "esc", px + pw - 12.0 * s - esc_w, py, field_h, esc_w + 1.0, c(pal.hint), UiWeight::Regular, scale);
         let room = (pw - 36.0 * s - esc_w).max(0.0);
         let typed_w = renderer.ui_width(&ps.text, UiWeight::Regular, scale).min(room);
-        renderer.ui_text(&mut f, &ps.text, tx, py, field_h, room, c(pal::FG), UiWeight::Regular, scale);
+        renderer.ui_text(&mut f, &ps.text, tx, py, field_h, room, c(pal.foreground), UiWeight::Regular, scale);
         // IME composition (한글 / かな) after it, underlined.
         let pre_w = renderer.ui_width(&ps.preedit, UiWeight::Regular, scale).min(room - typed_w);
         if !ps.preedit.is_empty() {
-            renderer.ui_text(&mut f, &ps.preedit, tx + typed_w, py, field_h, room - typed_w, c(pal::FG), UiWeight::Regular, scale);
-            f.rect(tx + typed_w, py + field_h - 10.0 * s, pre_w.max(4.0 * s), line, c(pal::FG));
+            renderer.ui_text(&mut f, &ps.preedit, tx + typed_w, py, field_h, room - typed_w, c(pal.foreground), UiWeight::Regular, scale);
+            f.rect(tx + typed_w, py + field_h - 10.0 * s, pre_w.max(4.0 * s), line, c(pal.foreground));
         }
         let caret_x = tx + typed_w + pre_w;
         let caret_h = 16.0 * s;
-        f.rect(caret_x, py + ((field_h - caret_h) / 2.0).round(), 2.0 * s, caret_h, c(pal::CURSOR));
+        f.rect(caret_x, py + ((field_h - caret_h) / 2.0).round(), 2.0 * s, caret_h, c(pal.cursor));
         if ps.text.is_empty() && ps.preedit.is_empty() {
-            renderer.ui_text(&mut f, "type a command", caret_x + 8.0 * s, py, field_h, room - 8.0 * s, c(DIM), UiWeight::Regular, scale);
+            renderer.ui_text(&mut f, "type a command", caret_x + 8.0 * s, py, field_h, room - 8.0 * s, c(pal.hint), UiWeight::Regular, scale);
         }
         hits_ime(&mut hits, caret_x, py + (field_h - ch) / 2.0, cw, ch);
         let mut y = py + field_h;
         if shown > 0 || ps.message.is_some() {
-            f.rect(px + line, y - line, pw - 2.0 * line, line, rgba(WHITE, 0.09));
+            f.rect(px + line, y - line, pw - 2.0 * line, line, rgba(pal.overlay, 0.09));
         }
         // What is wrong with the line, right under the field.
         if let Some(msg) = &ps.message {
             let (mx, mw) = (px + pad, pw - 2.0 * pad);
-            f.round_rect(mx, y + pad, mw, msg_h, 2.0 * s, c(pal::CUR_LINE_BG));
-            f.rect(mx, y + pad, 3.0 * s, msg_h, c(pal::ERROR));
-            renderer.ui_text(&mut f, msg, mx + 12.0 * s, y + pad, msg_h, mw - 20.0 * s, c(pal::FG), UiWeight::Regular, scale);
+            f.round_rect(mx, y + pad, mw, msg_h, 2.0 * s, c(pal.raised));
+            f.rect(mx, y + pad, 3.0 * s, msg_h, c(pal.error));
+            renderer.ui_text(&mut f, msg, mx + 12.0 * s, y + pad, msg_h, mw - 20.0 * s, c(pal.foreground), UiWeight::Regular, scale);
             hits.tips.push(([mx, y + pad, mw, msg_h], msg.clone()));
             y += msg_h + pad;
         }
@@ -1127,14 +1137,14 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
                 let row = [px + pad, y + pad + k as f32 * row_h, pw - 2.0 * pad, row_h];
                 let on = first + k == sel;
                 if on {
-                    f.round_rect(row[0], row[1], row[2], row[3], 2.0 * s, rgba(pal::SELECT_BG, 0.72));
+                    f.round_rect(row[0], row[1], row[2], row[3], 2.0 * s, rgba(pal.selection, 0.72));
                 }
                 let keys_w = if cmd.keys.is_empty() { 0.0 } else { renderer.ui_width(&cmd.keys, UiWeight::Regular, scale).ceil() };
                 if keys_w > 0.0 {
-                    renderer.ui_text(&mut f, &cmd.keys, row[0] + row[2] - 8.0 * s - keys_w, row[1], row_h, keys_w + 1.0, c(if on { pal::FG } else { pal::LABEL }), UiWeight::Regular, scale);
+                    renderer.ui_text(&mut f, &cmd.keys, row[0] + row[2] - 8.0 * s - keys_w, row[1], row_h, keys_w + 1.0, c(if on { pal.foreground } else { pal.label }), UiWeight::Regular, scale);
                 }
                 let title_w = row[2] - 16.0 * s - if keys_w > 0.0 { keys_w + 12.0 * s } else { 0.0 };
-                renderer.ui_text(&mut f, &cmd.title, row[0] + 8.0 * s, row[1], row_h, title_w.max(0.0), c(pal::FG), UiWeight::Regular, scale);
+                renderer.ui_text(&mut f, &cmd.title, row[0] + 8.0 * s, row[1], row_h, title_w.max(0.0), c(pal.foreground), UiWeight::Regular, scale);
                 hits.palette_rows.push((first + k, row));
                 hits.tips.push((row, if cmd.keys.is_empty() { cmd.title.clone() } else { format!("{} · {}", cmd.title, cmd.keys) }));
             }
@@ -1147,10 +1157,10 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
         question_bar(renderer, &mut f, &mut hits, &l, q, &words, scale);
     }
 
-    // A see-through window has no other edge: a hairline of light.
+    // A see-through window has no other edge: a hairline.
     if tint < 1.0 {
         let t = (1.0 * s).max(1.0);
-        let edge = rgba(WHITE, 0.08);
+        let edge = rgba(pal.overlay, 0.08);
         f.rect(0.0, 0.0, l.w, t, edge);
         f.rect(0.0, l.h - t, l.w, t, edge);
         f.rect(0.0, t, t, l.h - 2.0 * t, edge);
@@ -1184,6 +1194,7 @@ fn frame(app: &mut App, wid: &str, whole: bool) -> bool {
 /// multi-line text box and its two append buttons (app.rs `pad_append`).
 #[allow(clippy::too_many_arguments)]
 fn draw_pads(renderer: &mut crate::render::Renderer, f: &mut Frame, hits: &mut Hits, p: &Panel, l: &Layout, top: f32, focused: bool, scale: f64) {
+    let pal = pal::current();
     const ALL: &str = "append all to terminal";
     const SEL: &str = "append selection to terminal";
     let s = scale as f32;
@@ -1207,23 +1218,23 @@ fn draw_pads(renderer: &mut crate::render::Renderer, f: &mut Frame, hits: &mut H
         let (text, cursor, anchor) = p.pad_view(i);
         // Label row.
         let label = if d.secret { format!("🔒 {}", d.label) } else { d.label.clone() };
-        let (lc, ls) = if active { (c(pal::GRADIENT_FROM), Style::Bold) } else { (c(pal::LABEL), Style::Regular) };
+        let (lc, ls) = if active { (c(pal.accent[0]), Style::Bold) } else { (c(pal.label), Style::Regular) };
         let lw = renderer.text(f, &label, inner_x, y0, lc, ls, inner_cells, None, scale);
         if active && n > 1 {
-            renderer.text(f, "⇥ next", inner_x + (lw as f32 + 2.0) * cw, y0, c(pal::MUTED), Style::Italic, 8, None, scale);
+            renderer.text(f, "⇥ next", inner_x + (lw as f32 + 2.0) * cw, y0, c(pal.hint), Style::Italic, 8, None, scale);
         }
         // The box.
         let by = y0 + ch + 4.0 * s;
         let bh = (y0 + slot - btns_h - 6.0 * s - by).max(ch + 10.0 * s);
         let rows = (((bh - 10.0 * s) / ch).floor() as usize).max(1);
         let (bx, bw) = (px + pad - 4.0 * s, pw - 2.0 * pad + 8.0 * s);
-        f.round_rect(bx, by, bw, bh, 8.0 * s, c(pal::BG));
+        f.round_rect(bx, by, bw, bh, 8.0 * s, c(pal.background));
         if has_focus {
-            f.gradient_border(bx, by, bw, bh, 8.0 * s, if d.secret { 2.0 * s } else { 1.5 * s }, c(pal::GRADIENT_FROM), grad_to());
+            f.gradient_border(bx, by, bw, bh, 8.0 * s, if d.secret { 2.0 * s } else { 1.5 * s }, c(pal.accent[0]), grad_to());
         } else if d.secret {
-            f.gradient_border(bx, by, bw, bh, 8.0 * s, 1.0 * s, rgba(pal::GRADIENT_FROM, 0.55), rgba(pal::GRADIENT_TO, 0.55));
+            f.gradient_border(bx, by, bw, bh, 8.0 * s, 1.0 * s, rgba(pal.accent[0], 0.55), rgba(pal.accent[1], 0.55));
         } else {
-            f.gradient_border(bx, by, bw, bh, 8.0 * s, 1.0 * s, c(pal::MUTED), c(pal::MUTED));
+            f.gradient_border(bx, by, bw, bh, 8.0 * s, 1.0 * s, c(pal.border), c(pal.border));
         }
         let mask = |t: &str| -> String { t.chars().map(|ch| if ch == '\n' { '\n' } else { '●' }).collect() };
         let shown = if d.secret { mask(text) } else { text.to_string() };
@@ -1252,7 +1263,7 @@ fn draw_pads(renderer: &mut crate::render::Renderer, f: &mut Frame, hits: &mut H
         let text_x = inner_x + cw * 0.5;
         if text.is_empty() && preedit.is_empty() {
             let ph = if d.secret { "hidden · never shown or copied" } else { "text to keep at hand" };
-            renderer.text(f, ph, text_x, text_y, rgba(pal::LABEL, 0.6), Style::Italic, field_cells, None, scale);
+            renderer.text(f, ph, text_x, text_y, c(pal.hint), Style::Italic, field_cells, None, scale);
         }
         let sel = anchor.filter(|a| *a != cursor && preedit.is_empty()).map(|a| (a.min(cursor), a.max(cursor)));
         let g = Grad { x0: text_x, x1: text_x + inner_cells as f32 * cw, to: grad_to() };
@@ -1266,29 +1277,29 @@ fn draw_pads(renderer: &mut crate::render::Renderer, f: &mut Frame, hits: &mut H
                 let sx = text_x + str_width(&pre) as f32 * cw;
                 if la < lb {
                     let mid: String = line.chars().skip(la - lstart).take(lb - la).collect();
-                    f.rect(sx, ly, str_width(&mid) as f32 * cw, ch, c(pal::SELECT_BG));
+                    f.rect(sx, ly, str_width(&mid) as f32 * cw, ch, c(pal.selection));
                 }
                 // The line break itself is selected.
                 let ends_in_newline = laid.get(k + 1).is_some_and(|(next, _)| *next == end + 1);
                 if ends_in_newline && a <= end && b > end {
-                    f.rect(text_x + str_width(line) as f32 * cw, ly, cw * 0.5, ch, c(pal::SELECT_BG));
+                    f.rect(text_x + str_width(line) as f32 * cw, ly, cw * 0.5, ch, c(pal.selection));
                 }
             }
             if d.secret {
-                renderer.text(f, line, text_x, ly, c(pal::GRADIENT_FROM), Style::Bold, field_cells + 1, Some(g), scale);
+                renderer.text(f, line, text_x, ly, c(pal.accent[0]), Style::Bold, field_cells + 1, Some(g), scale);
             } else {
-                renderer.text(f, line, text_x, ly, c(pal::FG), Style::Regular, field_cells + 1, None, scale);
+                renderer.text(f, line, text_x, ly, c(pal.foreground), Style::Regular, field_cells + 1, None, scale);
             }
         }
         if caret_line >= first && caret_line < first + rows {
             let (kx, ky) = (text_x + caret_col as f32 * cw, text_y + (caret_line - first) as f32 * ch);
             if has_focus {
-                f.rect(kx, ky, 2.0 * s, ch, c(pal::CURSOR));
+                f.rect(kx, ky, 2.0 * s, ch, c(pal.cursor));
                 hits_ime(hits, kx, ky, cw, ch);
             }
             if !preedit.is_empty() {
                 let pw_cells = str_width(&preedit) as f32;
-                f.gradient_rect(kx - pw_cells * cw, ky + ch - 2.0 * s, (pw_cells * cw).max(cw), 2.0 * s, 0.0, c(pal::GRADIENT_FROM), grad_to());
+                f.gradient_rect(kx - pw_cells * cw, ky + ch - 2.0 * s, (pw_cells * cw).max(cw), 2.0 * s, 0.0, c(pal.accent[0]), grad_to());
             }
         }
         // Scrollbar when the text is taller than the box.
@@ -1296,7 +1307,7 @@ fn draw_pads(renderer: &mut crate::render::Renderer, f: &mut Frame, hits: &mut H
             let track = bh - 10.0 * s;
             let th = (track * rows as f32 / laid.len() as f32).max(ch * 0.75);
             let ty = by + 5.0 * s + (track - th) * first as f32 / (laid.len() - rows) as f32;
-            f.round_rect(bx + bw - 5.0 * s, ty, 3.0 * s, th, 1.5 * s, rgba(pal::LABEL, 0.5));
+            f.round_rect(bx + bw - 5.0 * s, ty, 3.0 * s, th, 1.5 * s, rgba(pal.label, 0.5));
         }
         let lines = if preedit.is_empty() { laid } else { crate::textfield::layout(&shown, field_cells) };
         hits.pads.push(PadHit { rect: [bx, by, bw, bh], lines, first, origin: (text_x, text_y), rows });
@@ -1311,11 +1322,11 @@ fn draw_pads(renderer: &mut crate::render::Renderer, f: &mut Frame, hits: &mut H
             }
             let enabled = if all { !text.is_empty() } else { sel.is_some() };
             if enabled {
-                f.gradient_rect(x, y, w, btn_h, 7.0 * s, rgba(pal::GRADIENT_FROM, 0.9), rgba(pal::GRADIENT_TO, 0.9));
-                renderer.text(f, label, x + cw, y + 2.0 * s, c(pal::ON_GRADIENT), Style::Bold, str_width(label), None, scale);
+                f.gradient_rect(x, y, w, btn_h, 7.0 * s, rgba(pal.accent[0], 0.9), rgba(pal.accent[1], 0.9));
+                renderer.text(f, label, x + cw, y + 2.0 * s, c(pal.on_accent), Style::Bold, str_width(label), None, scale);
             } else {
-                f.gradient_border(x, y, w, btn_h, 7.0 * s, 1.0 * s, c(pal::MUTED), c(pal::MUTED));
-                renderer.text(f, label, x + cw, y + 2.0 * s, c(pal::MUTED), Style::Regular, str_width(label), None, scale);
+                f.gradient_border(x, y, w, btn_h, 7.0 * s, 1.0 * s, c(pal.border), c(pal.border));
+                renderer.text(f, label, x + cw, y + 2.0 * s, c(pal.border), Style::Regular, str_width(label), None, scale);
             }
             hits.pad_buttons.push((p.id.clone(), i, all, [x, y, w, btn_h]));
             x += w + 6.0 * s;
@@ -1331,6 +1342,7 @@ fn hits_ime(h: &mut Hits, x: f32, y: f32, w: f32, hh: f32) {
 /// [clear line, send anyway].
 #[allow(clippy::too_many_arguments)]
 fn secret_banner(r: &mut crate::render::Renderer, f: &mut Frame, l: &Layout, cursor_py: f32, cursor_row: usize, msg: &str, scale: f64) -> [[f32; 4]; 2] {
+    let pal = pal::current();
     let s = scale as f32;
     let ch = l.cell_h;
     let bh = (ch + 4.0 * s).max(26.0 * s);
@@ -1339,42 +1351,43 @@ fn secret_banner(r: &mut crate::render::Renderer, f: &mut Frame, l: &Layout, cur
     let by = if below { cursor_py + ch + 4.0 * s } else { cursor_py - bh - 4.0 * s };
     let w = l.cols as f32 * l.cell_w;
     let (top, bottom) = if below { (cursor_py + ch, by + bh + 2.0 * s) } else { (by, cursor_py) };
-    f.rect(l.term_x, top, w, bottom - top, c(pal::BG));
-    f.round_rect(l.term_x, by, w, bh, 2.0 * s, c(ALERT_BG));
+    f.rect(l.term_x, top, w, bottom - top, c(pal.background));
+    f.round_rect(l.term_x, by, w, bh, 2.0 * s, c(pal.alert));
     let btn_h = bh - 4.0 * s;
     let send_w = (r.ui_width("send anyway", UiWeight::Regular, scale) + 20.0 * s).ceil();
     let clear_w = (r.ui_width("clear line", UiWeight::Semibold, scale) + 20.0 * s).ceil();
     let sx = l.term_x + w - 4.0 * s - send_w;
     let cx = sx - 8.0 * s - clear_w;
-    r.ui_text(f, msg, l.term_x + 8.0 * s, by, bh, (cx - l.term_x - 16.0 * s).max(0.0), c(pal::FG), UiWeight::Regular, scale);
-    let clear = crate::settings_page::filled_button(r, f, "clear line", cx, by + 2.0 * s, btn_h, scale, pal::FG, pal::ON_GRADIENT);
-    let send = crate::settings_page::outline_button(r, f, "send anyway", sx, by + 2.0 * s, btn_h, scale, pal::FG, pal::FG);
+    r.ui_text(f, msg, l.term_x + 8.0 * s, by, bh, (cx - l.term_x - 16.0 * s).max(0.0), c(pal.foreground), UiWeight::Regular, scale);
+    let clear = crate::settings_page::filled_button(r, f, "clear line", cx, by + 2.0 * s, btn_h, scale);
+    let send = crate::settings_page::outline_button(r, f, "send anyway", sx, by + 2.0 * s, btn_h, scale, pal.foreground, pal.foreground);
     [clear, send]
 }
 
 /// One notice: its text, an action button if it has one, and ×.
 fn notice_row(r: &mut crate::render::Renderer, f: &mut Frame, hits: &mut Hits, n: &crate::notices::Notice, rect: [f32; 4], scale: f64) {
+    let pal = pal::current();
     let s = scale as f32;
     let [x, y, w, h] = rect;
-    f.round_rect(x, y, w, h, 2.0 * s, c(pal::CUR_LINE_BG));
-    f.gradient_border(x, y, w, h, 2.0 * s, (1.0 * s).max(1.0), c(LINE), c(LINE));
-    f.rect(x, y, 3.0 * s, h, c(pal::ERROR));
+    f.round_rect(x, y, w, h, 2.0 * s, c(pal.raised));
+    f.gradient_border(x, y, w, h, 2.0 * s, (1.0 * s).max(1.0), c(pal.line), c(pal.line));
+    f.rect(x, y, 3.0 * s, h, c(pal.error));
     let bh = 24.0 * s;
     let by = y + (h - bh) / 2.0;
     let close = [x + w - 4.0 * s - bh, by, bh, bh];
     let xw = r.ui_width("×", UiWeight::Regular, scale);
-    r.ui_text(f, "×", close[0] + (bh - xw) / 2.0, by, bh, bh, c(pal::LABEL), UiWeight::Regular, scale);
+    r.ui_text(f, "×", close[0] + (bh - xw) / 2.0, by, bh, bh, c(pal.label), UiWeight::Regular, scale);
     hits.notices.push((n.id, false, close));
     hits.tips.push((close, "dismiss".into()));
     let mut right = close[0] - 6.0 * s;
     if let Some(a) = &n.action {
         let bw = (r.ui_width(a.label(), UiWeight::Regular, scale) + 20.0 * s).ceil();
-        let b = crate::settings_page::outline_button(r, f, a.label(), right - bw, by, bh, scale, pal::FG, pal::MUTED);
+        let b = crate::settings_page::outline_button(r, f, a.label(), right - bw, by, bh, scale, pal.foreground, pal.border);
         hits.notices.push((n.id, true, b));
         hits.tips.push((b, a.tooltip()));
         right = b[0] - 8.0 * s;
     }
-    r.ui_text(f, &n.text, x + 12.0 * s, y, h, (right - x - 16.0 * s).max(0.0), c(pal::FG), UiWeight::Regular, scale);
+    r.ui_text(f, &n.text, x + 12.0 * s, y, h, (right - x - 16.0 * s).max(0.0), c(pal.foreground), UiWeight::Regular, scale);
 }
 
 #[cfg(test)]

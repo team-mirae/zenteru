@@ -46,7 +46,7 @@ fn grad_at(x: f32, y: f32, w: f32, h: f32) -> Rgb {
     let (dx, dy) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
     let proj = |px: f32, py: f32| px * dx + py * dy;
     let (lo, hi) = (proj(0.0, 0.0), proj(w, h));
-    pal::gradient((proj(x, y) - lo) / (hi - lo))
+    pal::current().gradient((proj(x, y) - lo) / (hi - lo))
 }
 
 fn fg(c: Rgb) -> String {
@@ -91,22 +91,23 @@ pub struct Info {
 
 /// The full splash as terminal output (CRLF line ends, colours reset).
 pub fn render(info: &Info) -> String {
+    let pal = pal::current();
     let art = art();
-    let label = |k: &str| format!("{}{k:<8}\x1b[0m", fg(pal::GRADIENT_FROM.lerp(pal::GRADIENT_TO, 0.5)));
-    let muted = fg(pal::LABEL);
+    let label = |k: &str| format!("{}{k:<8}\x1b[0m", fg(pal.gradient(0.5)));
+    let muted = fg(pal.label);
     let mut right: Vec<String> = Vec::new();
     // zenteru, in the gradient, letter by letter.
     let name = "zenteru";
     let mut title = String::from("\x1b[1m");
     for (i, ch) in name.chars().enumerate() {
-        title.push_str(&fg(pal::gradient(i as f32 / (name.len() - 1) as f32)));
+        title.push_str(&fg(pal.gradient(i as f32 / (name.len() - 1) as f32)));
         title.push(ch);
     }
     title.push_str("\x1b[0m");
     right.push(title);
     right.push(format!("{muted}version {}\x1b[0m", info.version));
     right.push(format!("{muted}젠테루 · ゼンテール\x1b[0m"));
-    right.push(format!("{}{}\x1b[0m", fg(pal::MUTED), "─".repeat(24)));
+    right.push(format!("{}{}\x1b[0m", fg(pal.border), "─".repeat(24)));
     // Asked of the system itself: this runs on the main thread before the
     // first window shows, no place to start sw_vers and hostname and wait.
     let os = crate::platform::os_version().map(|v| format!("macos {v} ({})", std::env::consts::ARCH));
@@ -129,14 +130,14 @@ pub fn render(info: &Info) -> String {
     // Palette strip.
     let mut strip = String::new();
     for i in 0..8u8 {
-        strip.push_str(&format!("{}   ", bg(pal::ANSI[i as usize])));
+        strip.push_str(&format!("{}   ", bg(pal.ansi[i as usize])));
     }
     strip.push_str("\x1b[0m");
     right.push(String::new());
     right.push(strip);
     let mut strip2 = String::new();
     for i in 8..16u8 {
-        strip2.push_str(&format!("{}   ", bg(pal::ANSI[i as usize])));
+        strip2.push_str(&format!("{}   ", bg(pal.ansi[i as usize])));
     }
     strip2.push_str("\x1b[0m");
     right.push(strip2);

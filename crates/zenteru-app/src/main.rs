@@ -24,6 +24,7 @@ mod platform;
 mod render;
 mod sudo_auth;
 mod textfield;
+mod themes;
 mod ui;
 mod update;
 mod view;
@@ -33,7 +34,10 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("sudo-auth") => std::process::exit(sudo_auth::run(&args[1..])),
         Some("update") => std::process::exit(update::run(&args[1..])),
-        Some("info" | "version") => print!("{}", splash::render(&splash::cli_info())),
+        Some("info" | "version") => {
+            themes::use_saved();
+            print!("{}", splash::render(&splash::cli_info()));
+        }
         Some("--version" | "-V") => {
             println!("{} {}", zenteru_text::brand::full_name(), zenteru_text::brand::VERSION);
         }

@@ -1,0 +1,41 @@
+{
+  "zenteru_theme": 1,
+  "name": "okibi",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#171412",
+    "foreground": "#f9deb4",
+    "accent": [
+      "#c3ac9d",
+      "#a5958a"
+    ],
+    "surface": "#211d1b",
+    "raised": "#2c2724",
+    "line": "#37312d",
+    "border": "#736961",
+    "label": "#cfbb9d",
+    "alert": "#782023",
+    "selection": "#763d1f",
+    "cursor": "#f88034",
+    "bar_text": "#fff3dd",
+    "fullwidth_space": "#563b1c"
+  },
+  "ansi": [
+    "#2a2623",
+    "#ef7769",
+    "#aed087",
+    "#f3ba54",
+    "#839dcc",
+    "#da98b8",
+    "#84bfb8",
+    "#f9deb4",
+    "#938472",
+    "#f7998d",
+    "#b7e591",
+    "#ffcc6c",
+    "#9fb4d8",
+    "#e8b4cd",
+    "#a7d3cd",
+    "#fcf4e5"
+  ]
+}

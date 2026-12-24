@@ -1,0 +1,44 @@
+{
+  "zenteru_theme": 1,
+  "name": "takbon",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#0a0a0b",
+    "foreground": "#e4e1da",
+    "accent": [
+      "#f44640",
+      "#f44640"
+    ],
+    "surface": "#15171a",
+    "raised": "#1f2125",
+    "panel": "#111215",
+    "line": "#2e3136",
+    "border": "#74777f",
+    "label": "#b9bbc1",
+    "hint": "#9b9ea6",
+    "bar_text": "#efe4de",
+    "error": "#fb8b7f",
+    "alert": "#9f0000",
+    "selection": "#434851",
+    "fullwidth_space": "#1f314f",
+    "on_accent": "#000000"
+  },
+  "ansi": [
+    "#1f2125",
+    "#e56e63",
+    "#98d49a",
+    "#ddba7a",
+    "#76a0df",
+    "#c18cb6",
+    "#81bdc2",
+    "#e4e1da",
+    "#787b83",
+    "#f78276",
+    "#b5e9b7",
+    "#f0d29b",
+    "#92b6ed",
+    "#d3a4c9",
+    "#9fd1d6",
+    "#f6f5f2"
+  ]
+}

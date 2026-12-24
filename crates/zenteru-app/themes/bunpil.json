@@ -1,0 +1,39 @@
+{
+  "zenteru_theme": 1,
+  "name": "bunpil",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#181c1a",
+    "foreground": "#eff1ec",
+    "accent": [
+      "#c6cfca",
+      "#858f8b"
+    ],
+    "label": "#ced2cd",
+    "bar_text": "#ffffff",
+    "alert": "#7a2c25",
+    "selection": "#4f5a56",
+    "cursor": "#f3d86c",
+    "fullwidth_space": "#4f451c",
+    "on_accent": "#000000",
+    "warning": "#f3ad66"
+  },
+  "ansi": [
+    "#303634",
+    "#f58579",
+    "#a0dfa9",
+    "#f1e199",
+    "#7ea7e6",
+    "#cda0cd",
+    "#8bc3c7",
+    "#eff1ec",
+    "#878d8a",
+    "#ff9387",
+    "#b7ecbf",
+    "#fbea9e",
+    "#93b7ed",
+    "#d9b3d9",
+    "#a2d1d5",
+    "#ffffff"
+  ]
+}

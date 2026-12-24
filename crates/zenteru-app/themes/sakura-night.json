@@ -1,0 +1,47 @@
+{
+  "zenteru_theme": 1,
+  "name": "sakura night",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#0f0e13",
+    "foreground": "#e0dbf0",
+    "accent": [
+      "#ff79b0",
+      "#8278ff"
+    ],
+    "surface": "#1e1c2c",
+    "raised": "#262338",
+    "panel": "#16141f",
+    "line": "#2e2a40",
+    "border": "#5c577c",
+    "label": "#b9b4d4",
+    "hint": "#9c97bd",
+    "bar_text": "#ece8f7",
+    "on_accent": "#161220",
+    "warning": "#ffcd7d",
+    "info": "#78e1cd",
+    "error": "#ff6e78",
+    "alert": "#5a1f2a",
+    "selection": "#56468c",
+    "cursor": "#ffa0c8",
+    "fullwidth_space": "#302e3c"
+  },
+  "ansi": [
+    "#262338",
+    "#ff6e78",
+    "#78e1a5",
+    "#ffcd7d",
+    "#8296ff",
+    "#ff79b0",
+    "#78e1cd",
+    "#e0dbf0",
+    "#5c577c",
+    "#ff919b",
+    "#a0f0c3",
+    "#ffe1a5",
+    "#a5b4ff",
+    "#ffa0c8",
+    "#a5f0e1",
+    "#ffffff"
+  ]
+}

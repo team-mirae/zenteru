@@ -1472,8 +1472,7 @@ impl Terminal {
                     let (Some(i), Some(spec)) = (pair.first().and_then(|i| i.parse::<u8>().ok()), pair.get(1)) else { continue };
                     if *spec == "?" {
                         let c = self.palette[i as usize].unwrap_or_else(|| {
-                            let p = zenteru_text::palette::ansi256(i);
-                            (p.0, p.1, p.2)
+                            rgb3(zenteru_text::palette::current().ansi256(i))
                         });
                         let r = format!("\x1b]4;{i};{}\x1b\\", rgb_spec(c));
                         self.respond(&r);
@@ -1521,10 +1520,11 @@ impl Terminal {
             "10" | "11" | "12" => {
                 let which = num.parse::<u8>().unwrap();
                 if rest == "?" {
+                    let theme = zenteru_text::palette::current();
                     let c = match which {
-                        10 => self.fg_override.unwrap_or(rgb3(zenteru_text::palette::FG)),
-                        11 => self.bg_override.unwrap_or(rgb3(zenteru_text::palette::BG)),
-                        _ => self.cursor_color.unwrap_or(rgb3(zenteru_text::palette::CURSOR)),
+                        10 => self.fg_override.unwrap_or(rgb3(theme.foreground)),
+                        11 => self.bg_override.unwrap_or(rgb3(theme.background)),
+                        _ => self.cursor_color.unwrap_or(rgb3(theme.cursor)),
                     };
                     let r = format!("\x1b]{which};{}\x1b\\", rgb_spec(c));
                     self.respond(&r);

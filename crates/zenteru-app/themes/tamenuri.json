@@ -1,0 +1,43 @@
+{
+  "zenteru_theme": 1,
+  "name": "tamenuri",
+  "author": "team-mirae",
+  "colors": {
+    "background": "#180f0d",
+    "foreground": "#e8dfd0",
+    "accent": [
+      "#ed613a",
+      "#c07b38"
+    ],
+    "surface": "#271915",
+    "raised": "#34211d",
+    "line": "#3e2a25",
+    "border": "#795e55",
+    "label": "#c8b8ab",
+    "hint": "#aa988b",
+    "on_accent": "#090403",
+    "alert": "#7c1c26",
+    "selection": "#6a3a2b",
+    "cursor": "#ed613a",
+    "error": "#fb9991",
+    "fullwidth_space": "#1e3946"
+  },
+  "ansi": [
+    "#2e1f1c",
+    "#f4756e",
+    "#98d69c",
+    "#e4b958",
+    "#76a2d8",
+    "#d793c1",
+    "#7bc5d1",
+    "#e8dfd0",
+    "#917d72",
+    "#fb9991",
+    "#bae9bd",
+    "#f4d37f",
+    "#96b9e2",
+    "#e5b1d3",
+    "#a2dae2",
+    "#f7f3eb"
+  ]
+}

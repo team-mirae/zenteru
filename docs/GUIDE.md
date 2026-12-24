@@ -439,6 +439,10 @@ working on zenteru itself.
   `PATH`; `ZENTERU_PYTHON` names one. The Python that comes with Apple's
   command line tools may be older.
 - **One plugin misbehaves.** Settings → user plugins → `open logs`.
+- **Moving the mouse types codes like `35;56;23M`.** A program that wanted the
+  mouse ended without letting go of it, such as one in an ssh connection that
+  dropped. In zsh and bash zenteru lets go of it at the next prompt; in other
+  shells, or at the far end of ssh, run `reset`.
 - **Prompt jumps, local files by name or setenvvar do nothing.** They need the
   shell integration, which loads by itself in zsh and bash, though not in
   other shells or at the far end of ssh.

@@ -27,7 +27,7 @@ pub enum MouseMode {
     Motion,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Modes {
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -1168,7 +1168,33 @@ impl Terminal {
             self.top = 0;
             self.bottom = self.rows - 1;
             self.modes.origin = false;
+            self.modes.autowrap = true;
+            self.modes.reverse_video = false;
         }
+    }
+
+    /// The command has ended and the shell is back. What a program turns on
+    /// for its own input and drawing ends with it, also when it had no
+    /// chance to turn it off (killed, an ssh connection that dropped while
+    /// the Mac slept): left on, every move of the mouse is typed into the
+    /// shell as escape codes, and the cursor stays hidden. The shell turns on
+    /// what it wants itself (`?2004`, `?1`) once it reads the next line.
+    /// Matters of taste that a command may have been run to set stay: the
+    /// cursor's shape and blinking, line wrap.
+    fn drop_program_modes(&mut self) {
+        let m = &mut self.modes;
+        m.mouse = MouseMode::Off;
+        m.mouse_sgr = false;
+        m.focus_events = false;
+        m.app_cursor = false;
+        m.app_keypad = false;
+        m.bracketed_paste = false;
+        m.sync_output = false;
+        m.insert = false;
+        m.newline = false;
+        m.cursor_visible = true;
+        self.charsets = Default::default();
+        self.gl = 0;
     }
 
     fn reset(&mut self) {
@@ -1607,6 +1633,12 @@ impl Terminal {
     fn shell_mark(&mut self, rest: &str) {
         let mut parts = rest.split(';');
         let kind = parts.next().unwrap_or("");
+        // The command is over: at its D, or at the prompt after it when the
+        // shell sends no D. Not at every A: a shell may send that again when
+        // it redraws its prompt, with modes of its own on by then.
+        if kind == "D" || kind == "A" && self.prompt.phase == PromptPhase::Running {
+            self.drop_program_modes();
+        }
         if kind == "A" {
             self.abandon_alt();
         }
@@ -2831,6 +2863,31 @@ mod tests {
         t.feed(b"\x1b[?1049h\x1b[2;3r\x1b[Hdead");
         t.feed(b"\x1b]133;A\x07$ a\r\nb\r\nc\r\nd");
         assert_eq!(lines(&t), ["$ a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_dead_programs_modes_end_with_it() {
+        const PROGRAM: &[u8] = b"\x1b[?1049h\x1b[?1h\x1b=\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?2026h\x1b[?25l\x1b[?7l\x1b[?5h\x1b[4h\x1b[20h\x1b(0";
+        // Killed, or its ssh connection dropped: nothing is turned off. The
+        // shell says so with D and A, or with A alone.
+        for end in ["\x1b]133;D;255\x07\x1b]133;A\x07$ ", "\x1b]133;A\x07$ "] {
+            let mut t = term(12, 4, "\x1b]133;A\x07$ \x1b]133;B\x07ssh h\r\n\x1b]133;C\x07");
+            t.feed(PROGRAM);
+            assert_eq!(t.modes.mouse, MouseMode::Motion);
+            t.feed(end.as_bytes());
+            assert_eq!(t.modes, Modes::default());
+            t.feed(b"q");
+            assert_eq!(lines(&t)[1], "$ q");
+            // What the shell turns on for its command line stays, also when
+            // it marks its prompt again.
+            t.feed(b"\x1b[?2004h\x1b[?1h\x1b]133;B\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+            assert!(t.modes.bracketed_paste && t.modes.app_cursor);
+        }
+        // A command run to change these keeps its effect.
+        let mut t = term(12, 4, "\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;C\x07\x1b[?7l\x1b[5 q\x1b[?12l");
+        t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert!(!t.modes.autowrap && !t.modes.cursor_blink);
+        assert_eq!(t.modes.cursor_style, 5);
     }
 
     #[test]

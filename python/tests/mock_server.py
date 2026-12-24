@@ -101,6 +101,7 @@ class MockServer:
             "tty": f"/dev/ttys{len(self.sessions):03d}",
             "alt_screen": False,
             "password_mode": False,
+            "busy": False,
             "lines": ["Last login: today", "$ "],
             "cursor": {"x": 2, "y": 1},
             "sent": [],
@@ -413,11 +414,14 @@ class MockServer:
         return {}
 
     def m_tab_close(self, c: _Client, p: dict) -> dict:
-        self._tab(p["tab_id"])
+        tab = self._tab(p["tab_id"])
+        # zenteru asks the user when something runs there: here they keep it.
+        if not p.get("force") and any(self.sessions[s]["busy"] for s in tab["sessions"]):
+            return {"closed": False}
         for sid in self._close_tab(p["tab_id"]):
             self._later("terminate_session", {"session_id": sid})
         self._later("layout", {})
-        return {}
+        return {"closed": True}
 
     def m_tab_move(self, c: _Client, p: dict) -> dict:
         t = self._tab(p["tab_id"])
@@ -500,7 +504,7 @@ class MockServer:
 
     def m_session_close(self, c: _Client, p: dict) -> dict:
         s = self._session(p["session_id"])
-        return self.m_tab_close(c, {"tab_id": s["tab_id"]})
+        return self.m_tab_close(c, {"tab_id": s["tab_id"], "force": p.get("force")})
 
     def m_session_set_variable(self, c: _Client, p: dict) -> dict:
         s = self._session(p["session_id"])

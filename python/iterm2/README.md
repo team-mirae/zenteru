@@ -24,7 +24,7 @@ run unchanged.
 | Tab | `sessions`, `current_session`, `async_activate`, `async_select`, `async_close`, `async_set_title`, `async_move` |
 | Session | `async_send_text`, `async_inject`, `async_get_screen_contents`, `async_get_contents`, `async_get_line_info`, `async_get_selection_text`, `async_get_variable`, `async_set_variable`, `async_activate`, `async_close`, `grid_size`, `name` |
 | Prompt | `async_get_last_prompt`, `Prompt` (with zenteru's shell integration) |
-| Monitors | `ScreenStreamer`, `PromptMonitor`, `NewSessionMonitor`, `SessionTerminationMonitor`, `LayoutChangeMonitor`, `FocusMonitor`, `VariableMonitor` (session scope), `EachSessionOnceMonitor` |
+| Monitors | `ScreenStreamer`, `KeystrokeMonitor`, `PromptMonitor`, `NewSessionMonitor`, `SessionTerminationMonitor`, `LayoutChangeMonitor`, `FocusMonitor`, `VariableMonitor` (session scope), `EachSessionOnceMonitor` |
 | Functions | `@iterm2.RPC` and `Reference`, which other plugins call with `rpc.call` |
 | Dialogs | `Alert` (returns 1000 + the button's index) |
 
@@ -34,17 +34,17 @@ run unchanged.
 |---|---|
 | `Session.async_split_pane` | There are no split panes: it opens a new tab in the same window and returns its session |
 | `Session.async_set_name` | Sets the tab's title, since a tab has one session |
-| `Window.async_close` | Closes the window's tabs one by one |
+| `Tab.async_close`, `Session.async_close` | Without `force`, ask only while something runs there. If the user keeps the tab they return `False` instead of raising. |
+| `Window.async_close` | Closes the window's tabs one by one, and stops at the first one the user keeps |
+| `TitleProviderRPC` | Names every tab as soon as it registers: there are no profiles to choose it in |
 | `TextInputAlert` | Asks in a temporary side panel |
 | `PolyModalAlert` | Shows the buttons only, without checkboxes, combo boxes or text fields |
-| `KeystrokeMonitor` | Reports the characters. Modifiers and key codes are empty for now. |
 | `Transaction` | Does nothing |
 
 **Accepted, without effect.** Each is logged once as unsupported.
 
 | API | Instead |
 |---|---|
-| `TitleProviderRPC` (registers without a warning, but zenteru doesn't call it yet) | `tab.async_set_title` |
 | `StatusBarComponent`, `StatusBarRPC`, knobs | `zenteru.Panel`, or `zenteru.ui.async_notify` |
 | `ContextMenuProviderRPC` | `zenteru.Command` |
 | `Profile`, `LocalWriteOnlyProfile`, `async_set_profile_properties`, `async_get_profile`, `Color` | – |
@@ -72,6 +72,6 @@ broadcast domains, hotkey windows, preferences, colour presets, `MainMenu`,
    command. Pass `as_user=True` if they should.
 
 Then change `import iterm2` to `import zenteru`. Most names are the same, and
-you gain `Panel`, `Command`, `DropHandler`, `PasswordModeMonitor` and
-`session.env`. The [table of equivalents](../../docs/PYTHON_API.md#porting-from-iterm2)
+you gain `Panel`, `Command`, `DropHandler`, `TitleProvider`,
+`PasswordModeMonitor` and `session.env`. The [table of equivalents](../../docs/PYTHON_API.md#porting-from-iterm2)
 has the rest.

@@ -66,10 +66,14 @@ class Window:
     async def async_activate(self) -> None:
         await self.connection.async_call("window.activate", {"window_id": self.window_id})
 
-    async def async_close(self, force: bool = False) -> None:
-        """Close every tab in the window (zenteru has no window.close)."""
+    async def async_close(self, force: bool = False) -> bool:
+        """Close the window's tabs one by one (zenteru has no window.close).
+        Without ``force`` the user is asked about each in which something
+        runs; the first one they keep ends it. Returns whether all closed."""
         for tab in list(self._tabs):
-            await tab.async_close(force=force)
+            if not await tab.async_close(force=force):
+                return False
+        return True
 
     async def async_create_tab(
         self,

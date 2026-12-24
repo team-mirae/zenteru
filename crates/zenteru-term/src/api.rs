@@ -590,6 +590,8 @@ fn serve(id: ConnId, conn: Arc<Conn>, sh: Arc<Shared>, tx: SyncSender<Incoming>)
                 let handler = params.get("handler").as_str().unwrap_or("");
                 sh.regs.lock().unwrap().retain(|r| !(r.conn == id && r.handler == handler));
                 reply(Ok(Json::obj()));
+                // As above: the menus, and the titles a provider gave.
+                post(Incoming::Request { conn: id, id: Json::Null, method: "_registered".into(), params: Json::Null });
             }
             _ => post(Incoming::Request { conn: id, id: rid, method, params }),
         }
@@ -918,14 +920,17 @@ mod tests {
         // A handler registered: the app lists it in its menus.
         c.call(r#"{"id":2,"method":"rpc.register","params":{"handler":"h","kind":"command"}}"#);
         assert!(matches!(announced(2, "a registration"), Incoming::Request { method, .. } if method == "_registered"));
+        // And no longer lists it once it is gone.
+        c.call(r#"{"id":3,"method":"rpc.unregister","params":{"handler":"h"}}"#);
+        assert!(matches!(announced(3, "the end of a registration"), Incoming::Request { method, .. } if method == "_registered"));
         // The answer to a call of the app's.
         let id = srv.call(conn, "h", Json::obj());
         assert_eq!(c.recv().unwrap().get("id").as_str(), Some(id.as_str()));
         c.send(&format!(r#"{{"id":"{id}","result":{{}}}}"#));
-        assert!(matches!(announced(3, "an answer"), Incoming::Response { .. }));
+        assert!(matches!(announced(4, "an answer"), Incoming::Response { .. }));
         // The connection going away.
         drop(c);
-        assert!(matches!(announced(4, "a closed connection"), Incoming::Closed(gone) if gone == conn));
+        assert!(matches!(announced(5, "a closed connection"), Incoming::Closed(gone) if gone == conn));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

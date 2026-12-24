@@ -172,8 +172,10 @@ class Session:
         """Select this session, its tab and its window."""
         await self._call("session.activate")
 
-    async def async_close(self, force: bool = False) -> None:
-        await self._call("session.close", force=bool(force))
+    async def async_close(self, force: bool = False) -> bool:
+        """Close the session's tab, like :meth:`Tab.async_close`."""
+        r = await self._call("session.close", force=bool(force))
+        return bool((r or {}).get("closed", True))
 
     # -- variables -------------------------------------------------------
 

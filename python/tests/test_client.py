@@ -205,8 +205,26 @@ class ModelTests(ServerTestCase):
     async def test_close_session(self) -> None:
         app = await zenteru.async_get_app(self.conn)
         await app.current_window.async_create_tab()
-        await app.get_session_by_id("s2").async_close()
+        self.assertTrue(await app.get_session_by_id("s2").async_close())
         await self.until(lambda: app.get_session_by_id("s2") is None)
+
+    async def test_closing_what_the_user_keeps(self) -> None:
+        app = await zenteru.async_get_app(self.conn)
+        window = app.current_window
+        await window.async_create_tab()
+        await window.async_create_tab()
+        await self.until(lambda: len(window.tabs) == 3)
+        self.server.sessions["s2"]["busy"] = True
+        self.assertFalse(await app.get_tab_by_id("t2").async_close())
+        self.assertFalse(await app.get_session_by_id("s2").async_close())
+        self.assertEqual(self.server.last_call("session.close"), {"session_id": "s2", "force": False})
+        # A window: the first tab the user keeps ends it.
+        order = [t.tab_id for t in window.tabs]
+        self.assertFalse(await window.async_close())
+        self.assertEqual(sorted(self.server.tabs), sorted(order[order.index("t2"):]))
+        await self.until(lambda: len(window.tabs) == len(self.server.tabs))
+        self.assertTrue(await window.async_close(force=True))
+        self.assertEqual(self.server.tabs, {})
 
 
 class MonitorTests(ServerTestCase):
@@ -226,6 +244,9 @@ class MonitorTests(ServerTestCase):
             self.assertEqual(ks.characters, "a")
             self.assertEqual(ks.modifiers, [zenteru.Modifier.CONTROL, zenteru.Modifier.SHIFT])
             self.assertEqual(ks.keycode, 0)
+            # A paste: no key.
+            await self.server.emit("keystroke", {"session_id": "s1", "characters": "a", "modifiers": [], "key_code": None})
+            self.assertIsNone((await asyncio.wait_for(mon.async_get(), 2)).keycode)
 
     async def test_prompt_monitor_modes(self) -> None:
         Mode = zenteru.PromptMonitor.Mode

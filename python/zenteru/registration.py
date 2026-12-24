@@ -476,7 +476,8 @@ class DropHandler(_Registration):
 
 @dataclass
 class TitleRequest:
-    """What a title provider receives."""
+    """What a title provider receives: the title the session has without it,
+    its folder, and the program in the foreground."""
 
     connection: "Connection"
     session_id: Optional[str]
@@ -489,8 +490,10 @@ TitleCallback = Callable[[TitleRequest], Awaitable[Optional[str]]]
 
 
 class TitleProvider(_Registration):
-    """Compute tab/session titles. ``handler(request)`` returns a string,
-    or None to keep zenteru's own title."""
+    """Give tabs their titles. ``handler(request)`` is called for every
+    session, and again when its own title, folder or program changes. It
+    returns a string, or None to leave it to the next provider and at last
+    to zenteru. A title set with ``tab.async_set_title`` comes first."""
 
     kind = "title_provider"
 
@@ -520,5 +523,4 @@ def title_context(args: dict) -> dict[str, Any]:
         "session.name": args.get("title"),
         "session.path": args.get("cwd"),
         "session.jobName": args.get("command"),
-        "session.lastCommand": args.get("command"),
     }

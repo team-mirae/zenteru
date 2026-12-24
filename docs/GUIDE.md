@@ -112,6 +112,7 @@ says what it does, and its shortcut.
 | Left ⌘W | closes | closes |
 | Right ⌘W | closes | asks in the tab |
 | A tab's ×, a middle click, `close` in its menu | closes | asks in the tab |
+| A plugin closing a tab | closes | asks in the tab, unless the plugin forces it |
 | Closing several tabs from the menu, a window's red button | closes | asks once, in a bar under the tabs |
 | ⌘Q | asks in every window | asks in every window |
 | Both ⌘ held, with W or Q | goes ahead | goes ahead |

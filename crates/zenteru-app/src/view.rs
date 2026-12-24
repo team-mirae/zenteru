@@ -1060,6 +1060,14 @@ impl TermView {
     }
 
     fn on_key_down(&self, event: &NSEvent) {
+        // What this sends, through the input method too, it typed.
+        let press = crate::keystroke::Press { code: event.keyCode(), flags: event.modifierFlags().bits() as u64 };
+        with_app(|a| a.pressed = Some(press));
+        self.key_pressed(event);
+        with_app(|a| a.pressed = None);
+    }
+
+    fn key_pressed(&self, event: &NSEvent) {
         *self.ivars().last_event.borrow_mut() = Some(event.retain());
         let (key, mods) = translate(event);
         let has_marked = !self.ivars().marked.borrow().is_empty();

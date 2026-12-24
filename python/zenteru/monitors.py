@@ -148,7 +148,8 @@ class Keystroke:
 
     characters: str
     modifiers: list[Modifier]
-    keycode: int
+    #: macOS virtual key code; None for text no key press typed (a paste).
+    keycode: Optional[int]
     session_id: Optional[str] = None
 
     @property
@@ -169,10 +170,11 @@ class KeystrokeMonitor(_Monitor):
 
     async def async_get(self) -> Keystroke:
         d = await self._async_next()
+        code = d.get("key_code")
         return Keystroke(
             characters=d.get("characters", ""),
             modifiers=parse_modifiers(d.get("modifiers")),
-            keycode=int(d.get("key_code", 0) or 0),
+            keycode=None if code is None else int(code),
             session_id=d.get("session_id"),
         )
 

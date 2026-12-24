@@ -16,6 +16,7 @@ use zenteru_term::term::{Event, MouseMode, PromptPhase};
 use zenteru_text::secret::{SecretMemory, prompt_asks_for_secret};
 
 use crate::glass::Shade;
+use crate::keystroke::Press;
 use crate::platform;
 use crate::render::Renderer;
 use crate::settings::Glass;
@@ -38,6 +39,10 @@ pub const BELL_SHOWN: Duration = Duration::from_millis(1200);
 /// after it. The tty's modes change without an event to say so: a
 /// password prompt turns echo off, and on again once it has its line.
 const SETTLE: [Duration; 4] = [Duration::from_millis(16), Duration::from_millis(66), Duration::from_millis(250), Duration::from_secs(1)];
+
+/// Title providers hear of a program once it has been in the foreground this
+/// long: the shell runs little helpers around every command line.
+const JOB_SETTLED: Duration = Duration::from_millis(50);
 
 /// A program that brackets a repaint (synchronized output, mode 2026) is
 /// not drawn in the middle of it, unless the repaint takes longer than
@@ -308,6 +313,13 @@ pub struct Sess {
     pub window_id: String,
     pub tab_id: String,
     pub title: String,
+    /// The title a plugin's title provider gave it.
+    pub provided: Option<String>,
+    /// What the title providers were last asked about.
+    title_asked: Option<TitleFacts>,
+    /// Another program than they were asked about has the foreground, since
+    /// when (`JOB_SETTLED`).
+    new_job: Option<(Option<String>, Instant)>,
     pub pwd: crate::password::Field,
     /// The prompt asks for a secret but the tty echoes: warn. Where the
     /// cursor was (line, column) before anything was typed.
@@ -328,7 +340,8 @@ pub struct Sess {
     pub preedit: String,
     pub menu: Option<CompletionMenu>,
     pub comp_pending: Option<(String, Instant)>,
-    pub queued: Vec<Vec<u8>>,
+    /// Typed while a completion is awaited, and the keys that typed it.
+    pub queued: Vec<(Vec<u8>, Option<Press>)>,
     /// Something was typed on the current line (since Enter / ⌃C / ⌃U).
     pub line_typed: bool,
     /// Rough length of what's been typed on the line (backspace counts down).
@@ -348,7 +361,25 @@ pub struct Sess {
     pub notify_gate: platform::NotifyGate,
 }
 
+/// What a title provider goes by.
+#[derive(Clone, PartialEq, Eq)]
+struct TitleFacts {
+    /// The title without a provider.
+    title: String,
+    cwd: Option<String>,
+    /// The program in the foreground.
+    command: Option<String>,
+}
+
 impl Sess {
+    /// Its title without a provider: the program's, or the job running in it.
+    pub fn own_title(&self) -> String {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        self.s.job_name().filter(|j| !j.is_empty()).unwrap_or_else(|| "zenteru".into())
+    }
+
     /// Something other than an idle shell runs in it.
     pub fn busy(&self) -> bool {
         !self.s.is_shell_foreground()
@@ -434,6 +465,8 @@ enum PendingCall {
     Completion { session: String },
     Drop { session: String, items: Json, source: String, rest: Vec<String> },
     Command,
+    /// A title provider's title for a session, and who to ask next.
+    Title { session: String, rest: Vec<String> },
     /// `rpc.call` from another plugin: relay the answer.
     Relay { conn: ConnId, id: Json },
 }
@@ -451,6 +484,14 @@ struct CallWait {
 }
 
 pub struct App {
+    /// The key press being handled, if one is (`keystroke` events).
+    pub pressed: Option<Press>,
+    /// The title providers there were at the last look (`ask_titles`);
+    /// none when that no longer counts.
+    title_providers: Option<Vec<(ConnId, String)>>,
+    /// Requests to close a tab that wait for the user's answer in it: who
+    /// asked, the request's id, the tab.
+    closing: Vec<(ConnId, Json, String)>,
     pub renderer: Renderer,
     /// Minutes since the epoch at the last status-bar clock draw.
     last_minute: i64,
@@ -656,6 +697,9 @@ impl App {
             stirred: true,
             settle: (Instant::now(), 0),
             latin: None,
+            pressed: None,
+            title_providers: Some(Vec::new()),
+            closing: Vec::new(),
         }
     }
 
@@ -781,6 +825,9 @@ impl App {
                 window_id: wid.to_string(),
                 tab_id: tid.clone(),
                 title: String::new(),
+                provided: None,
+                title_asked: None,
+                new_job: None,
                 pwd: Default::default(),
                 echoed: None,
                 raw_pw: false,
@@ -1178,6 +1225,9 @@ impl App {
             if let Some(b) = s.bell {
                 by(b + BELL_SHOWN);
             }
+            if let Some((_, since)) = &s.new_job {
+                by(*since + JOB_SETTLED);
+            }
         }
         if !self.screen_emit_due.is_empty() {
             by(self.last_screen_emit + Duration::from_millis(34));
@@ -1194,6 +1244,8 @@ impl App {
         self.service();
         self.poll_sessions();
         self.expire_waits();
+        self.ask_titles();
+        self.answer_closes();
         self.run_first_lines(now);
         // The status bar clock: redraw when the minute turns.
         let (_, minute) = crate::clock::now();
@@ -1765,6 +1817,33 @@ impl App {
         }
     }
 
+    /// Close a tab for a plugin: with `force` at once, else as its × does.
+    /// When the tab asks, the reply waits for the answer (`answer_closes`).
+    fn close_for(&mut self, conn: ConnId, id: &Json, tid: &str, force: bool) -> Option<Result<Json, (&'static str, String)>> {
+        if force {
+            self.close_tab(tid);
+        } else {
+            self.close_tab_or_ask(tid);
+        }
+        if self.find_tab(tid).is_some() {
+            self.closing.push((conn, id.clone(), tid.to_string()));
+            return None;
+        }
+        Some(Ok(Json::obj().with("closed", true)))
+    }
+
+    /// Reply to the plugins whose tab has closed since, or no longer asks.
+    fn answer_closes(&mut self) {
+        let (waiting, answered): (Vec<_>, Vec<_>) = std::mem::take(&mut self.closing).into_iter().partition(|(_, _, tid)| self.close_guard.tab() == Some(tid) && self.find_tab(tid).is_some());
+        self.closing = waiting;
+        for (conn, id, tid) in answered {
+            let closed = self.find_tab(&tid).is_none();
+            if let Some(api) = &self.api {
+                api.reply(conn, &id, Ok(Json::obj().with("closed", closed)));
+            }
+        }
+    }
+
     /// The chosen glass, or solid where the blur behind a window can't be
     /// had.
     pub fn glass_here(&self) -> Glass {
@@ -2303,7 +2382,7 @@ impl App {
         self.sync_password_mode(sid);
         let Some(s) = self.sessions.get_mut(sid) else { return };
         if s.comp_pending.is_some() {
-            s.queued.push(bytes.to_vec());
+            s.queued.push((bytes.to_vec(), self.pressed));
             return;
         }
         s.selection = None;
@@ -2354,11 +2433,7 @@ impl App {
             // off since (sudo has just printed its prompt), and the first
             // keys of a password never reach a keystroke monitor.
             if !s.pwd.active && api.has_subscribers("keystroke") {
-                api.emit(
-                    "keystroke",
-                    Some(sid),
-                    Json::obj().with("session_id", sid).with("characters", String::from_utf8_lossy(bytes).into_owned()).with("modifiers", Json::Arr(vec![])).with("key_code", 0),
-                );
+                api.emit("keystroke", Some(sid), crate::keystroke::event(sid, bytes, self.pressed));
             }
         }
         s.s.write(bytes);
@@ -2473,9 +2548,12 @@ impl App {
             _ => self.passthrough_tab(sid, had_preedit),
         }
         let queued = self.sessions.get_mut(sid).map(|s| std::mem::take(&mut s.queued)).unwrap_or_default();
-        for q in queued {
-            self.send_user(sid, &q);
+        let pressed = self.pressed;
+        for (bytes, press) in queued {
+            self.pressed = press;
+            self.send_user(sid, &bytes);
         }
+        self.pressed = pressed;
         self.mark_session_dirty(sid);
     }
 
@@ -2867,6 +2945,92 @@ impl App {
         );
     }
 
+    /// Ask the title providers about every session whose own title, folder
+    /// or program isn't what they were last asked about. A session has one
+    /// question out at a time: what changes meanwhile is asked about when
+    /// the answer is there.
+    fn ask_titles(&mut self) {
+        let Some(api) = &self.api else { return };
+        let providers: Vec<(ConnId, String)> = api.registrations("title_provider").into_iter().map(|r| (r.conn, r.handler)).collect();
+        if self.title_providers.as_ref() != Some(&providers) {
+            // Others answer from now on: what was asked before is void.
+            self.calls.retain(|id, c| {
+                let void = matches!(c.kind, PendingCall::Title { .. });
+                if void {
+                    api.forget(id);
+                }
+                !void
+            });
+            self.sessions.values_mut().for_each(|s| (s.title_asked, s.new_job) = (None, None));
+            self.title_providers = Some(providers.clone());
+            if providers.is_empty() {
+                let sids: Vec<String> = self.sessions.keys().cloned().collect();
+                sids.iter().for_each(|sid| self.provide_title(sid, None));
+            }
+        }
+        if providers.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut ask = Vec::new();
+        for (sid, s) in &mut self.sessions {
+            if self.calls.values().any(|c| matches!(&c.kind, PendingCall::Title { session, .. } if session == sid)) {
+                s.new_job = None;
+                continue;
+            }
+            let command = s.s.job_name();
+            if s.title_asked.as_ref().is_some_and(|f| f.command != command) {
+                if s.new_job.as_ref().is_none_or(|(job, _)| *job != command) {
+                    s.new_job = Some((command, now));
+                    continue;
+                }
+                if s.new_job.as_ref().is_some_and(|(_, since)| *since + JOB_SETTLED > now) {
+                    continue;
+                }
+            }
+            s.new_job = None;
+            let facts = TitleFacts { title: s.own_title(), cwd: s.s.cwd(), command };
+            if s.title_asked.as_ref() != Some(&facts) {
+                s.title_asked = Some(facts);
+                ask.push(sid.clone());
+            }
+        }
+        let handlers: Vec<String> = providers.into_iter().map(|(_, h)| h).collect();
+        for sid in ask {
+            self.try_title(&sid, handlers.clone());
+        }
+    }
+
+    /// Ask the next title provider in `rest`; after the last one the session
+    /// has its own title.
+    fn try_title(&mut self, sid: &str, mut rest: Vec<String>) {
+        let Some(facts) = self.sessions.get(sid).and_then(|s| s.title_asked.clone()) else { return };
+        let Some(api) = &self.api else { return };
+        while !rest.is_empty() {
+            let handler = rest.remove(0);
+            let Some(reg) = api.registration(&handler) else { continue };
+            let args = Json::obj().with("session_id", sid).with("title", facts.title).with("cwd", facts.cwd).with("command", facts.command);
+            let id = api.call(reg.conn, &handler, args);
+            let timeout = reg.params.get("timeout_ms").as_i64().unwrap_or(5000).clamp(100, 15000) as u64;
+            self.calls.insert(id, CallWait { kind: PendingCall::Title { session: sid.to_string(), rest }, deadline: Instant::now() + Duration::from_millis(timeout) });
+            return;
+        }
+        self.provide_title(sid, None);
+    }
+
+    /// The title a provider gave a session; none or a blank one leaves it
+    /// its own.
+    fn provide_title(&mut self, sid: &str, title: Option<&str>) {
+        let title = title.map(|t| t.replace(char::is_control, " ").trim().to_string()).filter(|t| !t.is_empty());
+        let Some(s) = self.sessions.get_mut(sid).filter(|s| s.provided != title) else { return };
+        s.provided = title;
+        let wid = s.window_id.clone();
+        if let Some(w) = self.win(&wid) {
+            w.dirty = true;
+        }
+        self.emit("layout", None, Json::obj());
+    }
+
     fn call_done(&mut self, id: &str, result: Result<Json, Json>) {
         let Some(c) = self.calls.remove(id) else { return };
         let v = result.unwrap_or(Json::Null);
@@ -2878,6 +3042,10 @@ impl App {
                     self.send_user(&session, t.as_bytes());
                 }
                 None => self.try_drop(&session, items, &source, rest),
+            },
+            PendingCall::Title { session, rest } => match v.get("title").as_str() {
+                Some(t) => self.provide_title(&session, Some(t)),
+                None => self.try_title(&session, rest),
             },
             PendingCall::Command => {}
             PendingCall::Relay { conn, id } => {
@@ -3414,10 +3582,11 @@ impl App {
         if let Some(w) = self.win(wid) {
             if let Some(pid) = w.panel.clone() {
                 w.focus = Focus::Terminal;
-                if let Some(p) = self.panels.get_mut(&pid) {
-                    p.visible = false;
-                }
+                let shown = self.panels.get_mut(&pid).is_some_and(|p| std::mem::take(&mut p.visible));
                 self.relayout(wid);
+                if shown {
+                    self.emit_panel(&pid, Json::obj().with("type", "hidden"));
+                }
             }
         }
     }
@@ -3514,7 +3683,8 @@ impl App {
     fn poll_api(&mut self) {
         let Some(api) = &self.api else { return };
         let incoming = api.poll();
-        if !incoming.is_empty() {
+        let any = !incoming.is_empty();
+        if any {
             self.stirred = true;
             // Requests go by password mode (send_text, get_screen).
             let sids: Vec<String> = self.sessions.keys().cloned().collect();
@@ -3526,6 +3696,10 @@ impl App {
             match inc {
                 Incoming::Request { conn, id, method, params } => {
                     if method == "_registered" {
+                        // Registered again, a title provider is a new one.
+                        if params.get("kind").as_str() == Some("title_provider") {
+                            self.title_providers = None;
+                        }
                         crate::view::refresh_plugin_menu();
                         continue;
                     }
@@ -3538,6 +3712,7 @@ impl App {
                 }
                 Incoming::Response { id, result, .. } => self.call_done(&id, result),
                 Incoming::Closed(conn) => {
+                    self.closing.retain(|c| c.0 != conn);
                     let gone: Vec<String> = self.panels.iter().filter(|(_, p)| p.conn == conn).map(|(k, _)| k.clone()).collect();
                     for pid in gone {
                         self.destroy_panel(&pid);
@@ -3545,6 +3720,10 @@ impl App {
                     crate::view::refresh_plugin_menu();
                 }
             }
+        }
+        if any {
+            self.ask_titles();
+            self.answer_closes();
         }
     }
 
@@ -3589,7 +3768,7 @@ impl App {
             .iter()
             .map(|t| {
                 let title = t.title.clone().unwrap_or_else(|| match t.session() {
-                    Some(sid) => self.sessions.get(sid).map(|s| s.title.clone()).unwrap_or_default(),
+                    Some(sid) => self.sessions.get(sid).map(|s| s.provided.clone().unwrap_or_else(|| s.title.clone())).unwrap_or_default(),
                     None => "settings".to_string(),
                 });
                 Json::obj()
@@ -3670,7 +3849,7 @@ impl App {
                 }
                 match method {
                     "tab.activate" => self.activate_tab(&tid),
-                    "tab.close" => self.close_tab(&tid),
+                    "tab.close" => return self.close_for(conn, id, &tid, p.get("force").as_bool().unwrap_or(false)),
                     "tab.set_title" => {
                         let (wi, ti) = self.find_tab(&tid).unwrap();
                         self.windows[wi].tabs[ti].title = p.get("title").as_str().map(String::from);
@@ -3788,8 +3967,7 @@ impl App {
             "session.close" => {
                 let s = sess!();
                 let tid = self.sessions[&s].tab_id.clone();
-                self.close_tab(&tid);
-                empty()
+                self.close_for(conn, id, &tid, p.get("force").as_bool().unwrap_or(false))
             }
             "session.set_variable" => {
                 let s = sess!();

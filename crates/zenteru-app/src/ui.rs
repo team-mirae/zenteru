@@ -30,7 +30,8 @@ const BAR_ACCENT: f32 = 0.36;
 /// menu's own ground.
 pub const MENU_CHOSEN: f32 = 0.85;
 
-/// A tab's title: its own, the program's, or the job running in it.
+/// A tab's title: its own, a title provider's, the program's, or the job
+/// running in it.
 pub fn tab_title(tab: &Tab, sessions: &std::collections::HashMap<String, Sess>) -> String {
     if let Some(t) = tab.title.clone().filter(|t| !t.is_empty()) {
         return t;
@@ -38,10 +39,7 @@ pub fn tab_title(tab: &Tab, sessions: &std::collections::HashMap<String, Sess>) 
     let Some(ss) = tab.session().and_then(|sid| sessions.get(sid)) else {
         return if tab.is_settings() { "settings".into() } else { "zenteru".into() };
     };
-    if !ss.title.is_empty() {
-        return ss.title.clone();
-    }
-    ss.s.job_name().filter(|j| !j.is_empty()).unwrap_or_else(|| "zenteru".into())
+    ss.provided.clone().unwrap_or_else(|| ss.own_title())
 }
 
 fn c(rgb: Rgb) -> Rgba {

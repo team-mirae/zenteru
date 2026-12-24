@@ -11,6 +11,7 @@ mod commands;
 mod font;
 mod glass;
 mod blocks;
+mod keystroke;
 mod settings;
 mod settings_page;
 mod splash;

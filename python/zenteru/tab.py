@@ -58,8 +58,12 @@ class Tab:
 
     async_select = async_activate  # iTerm2 name
 
-    async def async_close(self, force: bool = False) -> None:
-        await self.connection.async_call("tab.close", {"tab_id": self.tab_id, "force": bool(force)})
+    async def async_close(self, force: bool = False) -> bool:
+        """Close the tab. While something runs in it the user is asked first,
+        and this waits for the answer; ``force`` closes it at once. Returns
+        whether it closed."""
+        r = await self.connection.async_call("tab.close", {"tab_id": self.tab_id, "force": bool(force)})
+        return bool((r or {}).get("closed", True))
 
     async def async_set_title(self, title: Optional[str]) -> None:
         """Set a fixed title; ``None`` restores the automatic title."""

@@ -123,9 +123,9 @@ several.
 | `window.activate` | `{window_id}` | `{}` |
 | `tab.create` | `{window_id?, command?, cwd?, index?}` | `{tab_id, session_id}` |
 | `tab.activate` | `{tab_id}` | `{}` |
-| `tab.close` | `{tab_id}` | `{}`. Closes at once, whatever runs in it. |
+| `tab.close` | `{tab_id, force?: bool = false}` | `{closed: bool}`. See [closing](#closing). |
 | `tab.move` | `{tab_id, window_id?, index}` | `{}`. Without `window_id` it stays in its window; `"new"` gives it a window of its own. |
-| `tab.set_title` | `{tab_id, title\|null}` | `{}`. `null` goes back to the automatic title. |
+| `tab.set_title` | `{tab_id, title\|null}` | `{}`. `null` goes back to the automatic title: a [title provider](#title_provider)'s, the program's, or the name of the job. |
 
 ```
 Window  = {window_id, frame: {x, y, w, h}, current_tab_id, tabs: [Tab]}
@@ -138,6 +138,15 @@ Session = {session_id, title, cols, rows, pid, cwd|null, tty, alt_screen: bool,
 `frame` is in points, measured as AppKit does from the bottom left of the main
 screen. A tab has one session. The settings tab has none (`current_session_id: null`,
 `sessions: []`), and commands run while it is active get `session_id: null`.
+
+### Closing
+
+`tab.close` and `session.close` do what the tab's × does. An idle shell closes at
+once. When something else runs there, the tab asks the user, and the response
+waits for the answer: `{closed: true}`, or `{closed: false}` if they keep it. One
+thing is asked at a time, and another question counts as keeping this one.
+
+With `force: true` the tab closes at once, whatever runs in it.
 
 ## Sessions
 
@@ -185,7 +194,7 @@ The variables are `session.id`, `session.name`, `session.cols`,
 | `session.send_text` | `text, as_user?: bool = false` | Writes `text` to the pty as if typed. Refused with `unsupported` while a password is being asked for, unless `as_user` is set. With `as_user: false` the [setenvvar store](#setenvvar-store) doesn't apply to the command. |
 | `session.inject` | `data` | Shows `data` as if the program had printed it |
 | `session.activate` | – | Selects its tab |
-| `session.close` | – | Closes its tab at once, whatever runs in it |
+| `session.close` | `force?: bool = false` | Closes its tab and returns `{closed: bool}`. See [closing](#closing). |
 | `session.set_variable` | `name, value` | Sets a `user.*` variable; others are read-only |
 | `session.env.set` | `name, value` | Puts a variable in the setenvvar store |
 | `session.env.unset` | `name` | Removes it |
@@ -228,7 +237,7 @@ To leave plugins' commands out, zenteru touches
 | `terminate_session` | `{session_id}` |
 | `screen_update` | `{session_id}`, at most 30 times a second. Fetch the screen with `session.get_screen`. |
 | `prompt` | `{session_id, state, command\|null, exit_status\|null, cwd\|null}` |
-| `keystroke` | `{session_id, characters, modifiers, key_code}`. `characters` is what was sent to the program, escape sequences included. `modifiers` is always `[]` and `key_code` `0` for now. Never sent while a password is being asked for. |
+| `keystroke` | `{session_id, characters, modifiers, key_code}`. `characters` is what was sent to the program, escape sequences included. `modifiers` has any of `"control"`, `"option"`, `"command"`, `"shift"`, `"function"` and `"numpad"`. `key_code` is the macOS virtual key code, or `null` for text that no key press typed, such as a paste (`0` is the A key). Never sent while a password is being asked for. |
 | `focus` | `{tab_id, session_id, active: true}` when a tab is selected; `{window_id, active}` when a window gains or loses focus |
 | `layout` | `{}`: any change of windows, tabs or a session's title. Several changes may arrive as one event. |
 | `variable` | `{session_id, name, value}` |
@@ -257,7 +266,7 @@ connection.
 | [`drop_handler`](#drop_handler) | Files or images are dropped or pasted | `timeout_ms`, 100 to 15000, by default 5000 |
 | [`completion_provider`](#tab-completion-and-ime-providers) | Tab is pressed at the prompt | `timeout_ms`, 50 to 400, by default 400 |
 | `function` | Another plugin uses `rpc.call` | 30 s |
-| `title_provider` | Never, for now. It can be registered, but zenteru doesn't call it yet: use `tab.set_title`. | – |
+| [`title_provider`](#title_provider) | A session's title, folder or program changes | `timeout_ms`, 100 to 15000, by default 5000 |
 
 Answer commands and agent calls at once, and do the work in the background.
 
@@ -314,6 +323,25 @@ that as `$'a\x0arm -rf ~\x0a'`.
 Dropped *text* doesn't come here. It is pasted, in brackets when the program
 asked for them.
 
+### title_provider
+
+Gives tabs their titles. It is called for every session when it registers, and
+again whenever one of these changes:
+
+```
+args = {session_id,
+        title,         # the title without a provider
+        cwd|null,
+        command|null}  # the program in the foreground: "zsh", "vim"
+```
+
+Return `{title}`, or `null` to leave it to the next provider and at last to
+zenteru. A title set with `tab.set_title` comes first.
+
+A session has one call out at a time, and changes meanwhile are asked about
+afterwards. A program counts once it has run for 50 ms. When the provider
+unregisters or disconnects, its titles go too.
+
 ### rpc.call
 
 Calls a `function` of another plugin and relays its result. It also runs
@@ -351,7 +379,7 @@ Subscribe with `{kind: "panel"}`. Every event has `panel_id` and a `type`:
 | `input` | `text` | The user pressed Enter in the input box. zenteru doesn't add the text to the transcript; append it yourself if it should show. |
 | `action` | `message_id, action_id` | A message's button was clicked |
 | `mode` | `mode` | The user switched modes |
-| `hidden` | – | The panel was hidden by `panel.hide` or `panel.toggle`. The × that the user clicks hides it too, but sends no event for now. |
+| `hidden` | – | The panel was hidden, by the user's × or by `panel.hide` or `panel.toggle`. It still exists: `panel.show` brings it back. |
 | `closed` | – | The panel is gone. Create a new one next time. |
 
 ### Blocks

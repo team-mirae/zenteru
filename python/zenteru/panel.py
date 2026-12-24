@@ -30,7 +30,8 @@ _HUB_KEY = "zenteru.panel_hub"
 
 @dataclass
 class PanelEvent:
-    """A panel event: ``type`` is ``input``, ``mode``, ``action`` or ``closed``."""
+    """A panel event: ``type`` is ``input``, ``mode``, ``action``, ``hidden``
+    (it can be shown again) or ``closed`` (it is gone)."""
 
     panel_id: str
     type: str
@@ -248,7 +249,8 @@ class Panel:
 
     def on(self, event_type: str, callback: PanelCallback) -> None:
         """Call ``callback(event)`` for each event of ``event_type``
-        (``input``, ``mode``, ``action``, ``closed`` or ``*`` for all)."""
+        (``input``, ``mode``, ``action``, ``hidden``, ``closed`` or ``*`` for
+        all)."""
         self._callbacks.setdefault(event_type, []).append(callback)
 
     def on_input(self, callback: PanelCallback) -> None:

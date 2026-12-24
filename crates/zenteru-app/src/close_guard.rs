@@ -12,6 +12,8 @@
 //! - a window's red button: the same, `close this window? … [close] [keep]`
 //! - ⌘Q (either ⌘): a bar under the tabs in every window asks
 //!   `quit zenteru? … [quit] [keep open]`
+//! - a plugin closing a tab: like its ×, or at once with `force`. The plugin
+//!   hears whether it closed
 //! - both ⌘ held with W or Q: at once
 //! - ⌘-click on a script: a bar under the tabs asks
 //!   `run <script>? <what will be typed> [run] [don't run]`

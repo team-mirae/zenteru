@@ -1,21 +1,29 @@
 # Themes
 
 Settings (⌘,) → theme has a card for every theme, drawn in its own colours.
-A click, or Tab and the arrow keys, chooses one: every window changes at
-once, and the choice is saved. Nine come with zenteru: sakura night, takbon,
-kachi iro, okibi, bisaek, tamenuri and bunpil are dark, noerok and usuzumi
-light. The rest of this page is for writing one.
+Click one, or choose with Tab and the arrow keys: every window changes at once,
+and the choice is saved.
 
-A theme is one JSON file. `import a file…` (or dropping the file on the
-settings page) copies it to the themes folder,
-`~/Library/Application Support/zenteru/themes`, and chooses it (of several
-files at once it chooses none). You can also put files there yourself, and
-edit them there: zenteru reads the folder again whenever one of its windows
-comes to the front. Deleting a file removes its theme.
+| | Themes that come with zenteru |
+|---|---|
+| Dark | sakura night (the default), takbon, kachi iro, okibi, bisaek, tamenuri, bunpil |
+| Light | noerok, usuzumi |
+
+## Add your own
+
+A theme is one JSON file. Choose `import a file…` on the settings page, or drop
+the file there. zenteru copies it to its themes folder,
+`~/Library/Application Support/zenteru/themes`, and switches to it. Import
+several at once and it copies them all, and switches to none.
+
+You can also put files in that folder yourself, and edit them there. zenteru
+reads it again whenever one of its windows comes to the front, so you see a
+change by saving the file and switching back. Deleting a file removes its
+theme.
 
 ## The file
 
-This is a whole theme:
+This is a complete theme:
 
 ```json
 {
@@ -71,31 +79,43 @@ background, that far on its way to the foreground.
 | `cursor` | the cursor | the accent's left end |
 | `fullwidth_space` | the mark that makes 全角スペース visible | 15 % |
 
-A name that isn't in this table is ignored, and the import says which it
-was: a slip, or a colour only a newer zenteru has. Files stay usable both
-ways.
+### When something in a file is wrong
 
-A theme can't be used when a required colour is missing, a colour isn't
-written `#rrggbb`, there aren't 16 in `ansi`, or the text has less than 3:1
-contrast with its ground (whoever chose it couldn't read the settings page
-to choose another). The message names the file and what is wrong with it.
-If that happens to the theme in use, windows are drawn in sakura night and a
-notice says why, until the file is right again.
+A name in `colors` that isn't in the table above is ignored, and the import
+says which it was:
+a slip, or a colour that only a newer zenteru has. So files work in older and
+newer versions alike.
 
-Programs can ask for the colours (OSC 4, 10, 11, 12) and get those of the
-theme in use. One that brings colours of its own, made for a dark ground, is
-hard to read in a light theme until it is told: in Claude Code, `/theme` →
+A theme can't be used when
+
+- a required colour is missing,
+- a colour isn't written `#rrggbb`,
+- `ansi` doesn't have 16 colours, or
+- the text has less than 3:1 contrast with its ground. Whoever chose it
+  couldn't read the settings page to choose another.
+
+The message names the file and what is wrong with it. If this happens to the
+theme in use, windows are drawn in sakura night, and a notice says why, until
+the file is right again.
+
+### Programs that bring their own colours
+
+Programs can ask for the colours (OSC 4, 10, 11 and 12) and get those of the
+theme in use. One that brings its own, made for a dark ground, is hard to read
+in a light theme until you tell it. In Claude Code, `/theme` →
 `Auto (match terminal)` goes by the theme's ground.
 
-## What the built-in themes are measured by
+## What makes a good theme
 
-The themes that come with zenteru are files like any other, in
-`crates/zenteru-app/themes`. A test holds each of them to the numbers below
-(`cargo test -p zenteru-app themes`; the arithmetic is in `src/themes.rs`).
-The first 32 come from the design audit of 0.1.37, the last four from the
-review of the themes that followed sakura night. They are good targets for any
-theme. Ratios are WCAG contrast. *ΔE* is the distance in OKLab. "Any backdrop"
-is black, white and the greys between them behind the window.
+The built-in themes are files like any other, in `crates/zenteru-app/themes`,
+and a test holds each of them to the 36 measurements below. They are good
+targets for yours, too.
+
+- Ratios are WCAG contrast. *ΔE* is the distance in OKLab.
+- "Any backdrop" is black, white and the greys between them, behind the window.
+- "Every glass" is each choice of settings → window.
+- The first 32 come from the design audit of 0.1.37, the last four from the
+  review of the themes that followed sakura night.
 
 | vector | what is measured | at least |
 |---|---|---|
@@ -140,5 +160,9 @@ bright-black-solid (2.85), bright-black-glass (1.75), border (2.85),
 accent-vs-error (0.074), hues (0.055), menu-row (4.26) and zenkaku-glass
 (0.020). The test knows those seven; any other theme has to meet them all.
 
-To add one: put its file in `crates/zenteru-app/themes`, named after the
-theme, and a line for it in `BUILT_IN` (`src/themes.rs`).
+## Build one in
+
+1. Put its file in `crates/zenteru-app/themes`, named after the theme.
+2. Add a line for it to `BUILT_IN` in `crates/zenteru-app/src/themes.rs`.
+3. Run `cargo test -p zenteru-app themes`. The arithmetic behind the
+   measurements is in the same file.

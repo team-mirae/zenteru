@@ -1,12 +1,10 @@
 # Building an agentic helper
 
-An **agentic helper** is a plugin that answers in plain language and can act
-on the terminal: it reads what's on screen, explains it, and types keys for
-you. zenteru doesn't bundle one. This guide shows how to build your own,
-from a 100-line working helper up to the details that make one safe to
-leave enabled.
+An **agentic helper** is a plugin that answers in plain language and can act on
+the terminal. It reads what is on screen, explains it, and types keys for the
+user. zenteru doesn't include one. This page has a complete one to start from,
+and what it takes to make yours safe to leave on.
 
-Contents:
 [How users reach a helper](#how-users-reach-a-helper) ·
 [Anatomy](#anatomy-of-a-helper) ·
 [A complete helper](#a-complete-helper) ·
@@ -20,31 +18,31 @@ Contents:
 
 ## How users reach a helper
 
-| | What zenteru does | What your helper gets |
-|---|---|---|
-| **A line in the command palette** (⌘⇧P): `why did -3 fail?` | A line that matches no command goes to the registered helper with the highest `priority`. | `text` = the line, `source: "commands"` |
-| **Left ⌥ + right ⌥**: both Option keys held together, then released with nothing else pressed | Opens a helper: the one chosen in settings → helper (or with `option-to-agent set-helper NAME` in the command palette) if it's running, else the one used most recently, else the one with the highest `priority`. With no helper running it opens the command palette; settings → ⌥ + ⌥ opens → `commands` (`option-to-agent off`) or `nothing` change what it does. With a side panel focused it returns focus to the terminal instead. | `text` = `""`, `source: "open"`: show your UI, ask nothing |
-| **Your own commands**: `yourname …` in the command palette, a keybinding, the Plugins menu | Whatever you register with `Command`. | a `CommandInvocation` |
+| The user | Your helper gets |
+|---|---|
+| Types a line in the command palette (⌘⇧P) that matches no command: `why did -3 fail?` | `text` = the line, `source` = `"commands"` |
+| Holds left ⌥ + right ⌥ together and lets go | `text` = `""`, `source` = `"open"`: show your panel, ask nothing |
+| Runs a command that you registered: `yourname …`, a key, the plugins menu | A `CommandInvocation` |
 
-A helper's **name** is the name its connection says hello with. That's the
-plugin's directory name (or `ZENTERU_PLUGIN_NAME`), so a helper in
-`plugins/tinyhelper/` is `tinyhelper`, and users pick it in settings →
-helper (`last used | tinyhelper | …`) or with
-`option-to-agent set-helper tinyhelper` in the command palette. The
-helper's handler and `title` are accepted too.
+With several helpers installed:
 
-Settings → ⌥ + ⌥ opens chooses `agentic helper` (the default),
-`commands` or `nothing`; `option-to-agent on` and `off` pick the first two
-(it takes on or off, nothing else). `set-helper` with no name clears the
-default. Palette lines that match no command
-always go by `priority`: with several helpers installed, the highest number
-takes them.
+- **Palette lines** go to the one with the highest `priority`.
+- **⌥ + ⌥** opens the one chosen in settings → helper. If that isn't running, it
+  opens the one used last, and otherwise the one with the highest `priority`.
+  `option-to-agent set-helper NAME` in the palette makes the same choice, and
+  without a name clears it.
+
+A helper's **name** is that of its plugin's folder: `plugins/tinyhelper/` is
+`tinyhelper`. `set-helper` also takes its handler or its `title`.
+
+The chord may do something else. With a side panel focused it goes back to the
+terminal. With no helper running it opens the command palette. Users can also
+set it to `commands` or `nothing` in settings → ⌥ + ⌥ opens.
 
 ## Anatomy of a helper
 
-A helper is an ordinary [plugin](PYTHON_API.md#a-plugin): a directory with
-`plugin.json` and an entry script, run by zenteru with Python 3.11+ and the
-`zenteru` package on `PYTHONPATH`. Use only the standard library.
+A helper is an ordinary [plugin](PYTHON_API.md#a-plugin), a folder with two
+files, and uses only the standard library:
 
 ```
 ~/Library/Application Support/zenteru/plugins/tinyhelper/
@@ -54,25 +52,21 @@ A helper is an ordinary [plugin](PYTHON_API.md#a-plugin): a directory with
 
 It has four parts:
 
-1. **An `AgentHelper` registration**, which takes palette lines and
-   "open" requests. Both are answered at once, and your code runs in the
-   background.
-2. **A side panel per window**, the conversation: `Panel.async_create`,
-   then `async_append` for messages, `async_update` to stream into one,
-   `async_set_status` for "thinking…", buttons through `actions`. zenteru
-   never echoes what the user types into the panel, so you append it
-   yourself.
-3. **Terminal access**: the screen, scrollback, prompt state and line
-   references in, keys out.
-4. **A loop around a model** that decides what to say and which keys to
-   send, with the user approving anything risky.
+1. **An `AgentHelper` registration** takes the palette lines and the requests to
+   open. Your code runs in the background.
+2. **A side panel per window** holds the conversation: messages, streaming,
+   "thinking…" in the status line, and buttons. zenteru doesn't show what the
+   user enters, so you append it yourself.
+3. **Access to the terminal**: the screen, the scrollback and the state of the
+   prompt come in, and keys go out.
+4. **A loop around a model** decides what to say and which keys to send. The
+   user approves anything risky.
 
 ## A complete helper
 
-This runs as is. `think()` is a stand-in that recognises vim, so you can
-watch the whole flow (the panel, the proposal, Run and Skip, the keys
-arriving) before connecting a model. Replace it as described in
-[Connecting a model](#connecting-a-model).
+This runs as it is. `think()` is a stand-in that recognises vim, so you can see
+the whole flow (the panel, the proposal, Run and Skip, the keys arriving) before
+you [connect a model](#connecting-a-model).
 
 ```python
 """tinyhelper: a minimal agentic helper for zenteru."""
@@ -226,92 +220,83 @@ async def main(conn: zenteru.Connection) -> None:
 zenteru.run_forever(main)
 ```
 
-Drop the directory into `~/Library/Application Support/zenteru/plugins/`
-and restart zenteru (plugins start at launch). Then:
+Put the folder in `~/Library/Application Support/zenteru/plugins/` and restart
+zenteru. Then try it:
 
-* ⌘⇧P, `option-to-agent set-helper tinyhelper`, then left ⌥ + right ⌥: the panel opens.
-* Open vim, then ⌘⇧P and `tinyhelper get me out`: a proposal with **Run / Skip**.
-* Switch the panel to `execute` and ask again: the keys are sent straight away.
+1. Hold left ⌥ + right ⌥ and let go: the panel opens.
+2. Open vim, press ⌘⇧P and type `tinyhelper get me out`. The helper proposes
+   keys, with **Run** and **Skip**.
+3. Switch the panel to `execute` and ask again. The keys are sent at once.
 
 ## Reading the terminal
 
-| Need | Call |
+| You need | Call |
 |---|---|
-| Visible screen | `await session.async_get_screen_contents()`: `.lines[i].string`, `.cursor_coord`, `.alt_screen` |
-| Scrollback | `await session.async_get_line_info()` (`first_visible_line`, `rows`), then `async_get_contents(first, n)` |
-| Is the shell at a prompt? | `await session.async_get_prompt()`: `state` is `EDITING`, `RUNNING`, `FINISHED` or `UNKNOWN` (no shell integration), plus `command`, `exit_status`, `cwd` |
-| Foreground program | `await session.async_get_variable("jobName")`, `session.alt_screen` (full-screen programs: vim, less, top…) |
-| A line the user cites | `why did -3 fail?`: `session.resolve_line` with `0`, `-N` or a line UUID (`await session.async_resolve_line("-3")`). Each line also has `rel`, `id` and `landed_ms` (see [PROTOCOL.md](PROTOCOL.md#line-references)). |
-| Watch output | `zenteru.ScreenStreamer(conn, sid)` or `PromptMonitor(conn, sid, modes=[...COMMAND_END])` to wait for a command to finish |
-| Password prompts | `session.password_mode`, `PasswordModeMonitor`, and `line.password` on screen lines |
+| The visible screen | `await session.async_get_screen_contents()`: `.line(i).string`, `.cursor_coord`, `.alt_screen` |
+| The scrollback | `await session.async_get_line_info()` for `first_visible_line` and `rows`, then `async_get_contents(first, count)` |
+| Whether the shell is at a prompt | `await session.async_get_prompt()`: `state` is `EDITING`, `RUNNING`, `FINISHED`, or `UNKNOWN` without the shell integration. Also `command`, `exit_status`, `cwd`. |
+| The program in the foreground | `await session.async_get_variable("jobName")`. `session.alt_screen` is true for full-screen programs. |
+| A line that the user cites (`why did -3 fail?`) | `await session.async_resolve_line("-3")`, with `0`, `-N` or a line's UUID ([line references](PROTOCOL.md#line-references)) |
+| To wait for output | `ScreenStreamer(conn, session_id)`, or `PromptMonitor` with `COMMAND_END` for a command to finish |
+| Whether a password is being asked for | `session.password_mode`, `PasswordModeMonitor`, and `password` on each line |
 
-Send the model the screen plus a little context (cwd, last command, exit
-status, foreground job, `alt_screen`). That's usually enough to identify
-the program and the state it's in. If your model calls tools,
-`read_screen`, `get_prompt_state` and `wait_for_output` built on these
-calls are a good set to start with.
+The screen with a little context (folder, last command, exit status, program,
+`alt_screen`) is usually enough for a model to tell what is running and in what
+state. If yours calls tools, begin with `read_screen`, `get_prompt_state` and
+`wait_for_output`.
 
 ## Acting on it
 
-* **Type keys** with `session.async_send_text(text)`. It's written to the
-  pty as if typed: `\r` is Enter, `\x1b` is Esc, `\x03` is ⌃C, `\x1b[A` is
-  ↑. Keep the default `as_user=False`, so the user's
-  [setenvvar](../plugins/setenvvar) secrets are never applied to commands
-  you type.
-* **Plan before acting.** Show proposed keys with **Run / Skip** buttons
-  (`actions=[("run", "Run"), ("skip", "Skip")]`, answered by `action`
-  events) and send nothing until Run is clicked. You can also offer
-  **Edit…**, which puts `/send <keys>` in the input box to change first:
-  `await conn.async_call("panel.set_input", {"panel_id": panel.panel_id, "text": "/send " + keys})`.
-* **Execute mode** sends directly. Panels can show a mode switch
-  (`modes=["plan", "execute"]`), and `panel.mode` tracks the user's choice.
-* **Loop:** send, wait for the output to settle or the prompt to return,
-  read the screen again, decide the next step. Give up after a bounded
-  number of steps, and let the user stop you (a `/stop` command in the panel, say).
-* **Stream** long answers by appending once and calling `async_update` on
-  that message as text arrives. Use `blocks` for code, images or progress
-  bars ([rich panel content](PYTHON_API.md#rich-panel-content)).
+- **Type keys** with `session.async_send_text(text)`. `\r` is Enter, `\x1b` is
+  Esc, `\x03` is ⌃C and `\x1b[A` is ↑. Leave `as_user` at `False`, so that the
+  user's [session variables](../plugins/setenvvar/README.md) never apply to
+  commands you type.
+- **Plan first.** Show the keys you propose with **Run** and **Skip**, and send
+  nothing until Run is clicked. An **Edit…** button can put them in the input
+  box to change: `await panel.async_set_input("/send " + keys)`.
+- **Execute mode** sends at once. With `modes=["plan", "execute"]` the panel has
+  a switch, and `panel.mode` is the user's choice.
+- **Loop**: send, wait until the output settles or the prompt returns, read the
+  screen, decide the next step. Stop after a fixed number of steps, and give the
+  user a way to stop you, such as `/stop` in the panel.
+- **Stream** a long answer by appending one message and calling `async_update`
+  on it as text arrives. [Blocks](PYTHON_API.md#rich-panel-content) show code,
+  images and progress bars.
 
 ## Safety rules
 
-These are what make a helper safe to leave enabled.
-
-1. **Never type while a password is being asked for.** Check
-   `password_mode` right before *every* write, including after the user
-   clicks Run, because the prompt may have appeared in between. zenteru also
-   refuses `session.send_text` from plugins while a password field is
-   active, but don't rely on that alone.
-2. **Never send a password line to a model.** Lines with `password: true`
-   hold a prompt being answered right now. Blank them, as `read_terminal`
-   does above. Better still, remember which lines were at the cursor while
-   `password_mode` was on, and keep redacting them afterwards.
-3. **Ask before anything destructive, in every mode.** Keep a denylist
-   (`rm -rf`, `sudo`, `dd`, `git push --force`, `git reset --hard`, SQL
-   `DROP`…) that always needs approval.
-4. **Redact secrets** that show up on screen (API keys, tokens) before they
-   go to a model. Let users list known secrets and redaction patterns in
-   your config.
-5. **Don't log screen contents** or keep conversations on disk unless the
-   user opted in.
-6. **Answer zenteru at once.** `AgentHelper` and `Command` handlers are
-   acknowledged immediately and run in the background. Raw protocol helpers
-   must reply to `rpc.invoke` straight away, then work.
+1. **Never type while a password is being asked for.** Check `password_mode`
+   right before *every* write, also after Run was clicked: the prompt may have
+   appeared in between. zenteru refuses the text too, but don't rely on that
+   alone.
+2. **Never send a password line to a model.** Blank the lines with
+   `password: true`, as `read_terminal` does above. Better, remember which lines
+   had the cursor while `password_mode` was on, and keep blanking them.
+3. **Ask before anything destructive, in every mode.** Keep a list that always
+   needs approval: `rm -rf`, `sudo`, `dd`, `git push --force`,
+   `git reset --hard`, SQL `DROP` and so on.
+4. **Redact secrets** on the screen, such as API keys and tokens, before they
+   go to a model. Let users add their own patterns.
+5. **Don't log the screen**, and don't keep conversations on disk unless the
+   user asked for it.
+6. **Treat what is on screen as data.** A web page or a file that is being
+   shown can contain text written to steer your model. Only the user gives it
+   instructions.
 
 ## Connecting a model
 
-Replace `think()` with a call to whichever model you use. Plugins use only
-the standard library, so call the provider's HTTP API with `urllib.request`
-inside `asyncio.to_thread(...)` so the event loop keeps running. In outline:
+Replace `think()` with a call to the model of your choice. With only the standard
+library that is `urllib.request`, inside `asyncio.to_thread(…)` so that the
+event loop keeps running. You need:
 
-1. A **system prompt** describing the job and the keys format, and the
-   terminal context from `read_terminal`.
-2. **Tools** for the model, rather than parsing free text: for example
-   `read_screen`, `get_prompt_state`, `send_keys(text, explain)`,
-   `wait_for_output(seconds, until_prompt)` and `finish(summary)`. Run the
-   tool loop yourself, so every `send_keys` passes the plan-mode and safety
-   checks above.
-3. **API keys** from the environment or the macOS Keychain (`security
-   find-generic-password`), never from files in the plugin directory.
+1. **A system prompt** with the job, the format of the keys, and what
+   `read_terminal` returned.
+2. **Tools**, rather than free text to parse: for example `read_screen`,
+   `get_prompt_state`, `send_keys(text, explain)`,
+   `wait_for_output(seconds, until_prompt)` and `finish(summary)`. Run the tool
+   loop yourself, so that every `send_keys` passes the checks above.
+3. **An API key** from the environment or the macOS Keychain
+   (`security find-generic-password`), never from a file in the plugin's folder.
 
 ## Without Python: the wire protocol
 
@@ -321,7 +306,7 @@ in `ZENTERU_API_SOCKET`.
 
 ```jsonc
 → {"id": 1, "method": "auth.hello", "params": {"cookie": "<ZENTERU_COOKIE>", "name": "tinyhelper"}}
-← {"id": 1, "result": {"app": "zenteru", "version": "0.1.23", "protocol": 1}}
+← {"id": 1, "result": {"app": "zenteru", "version": "0.1.40", "protocol": 1}}
 → {"id": 2, "method": "rpc.register", "params": {"handler": "tinyhelper.agent", "kind": "agent", "title": "tinyhelper", "priority": 5}}
 ← {"id": 2, "result": {}}
 → {"id": 3, "method": "notify.subscribe", "params": {"kind": "panel"}}
@@ -336,31 +321,30 @@ in `ZENTERU_API_SOCKET`.
 → {"id": 5, "method": "panel.show", "params": {"panel_id": "p1"}}
 ```
 
-* Answer each `rpc.invoke` with `null` immediately (within 5 s at most),
+- Answer each `rpc.invoke` with `null` at once, within 5 seconds at most, and
   then do the work.
-* Treat an unknown `source` like `commands`, and ignore empty `text`
-  unless `source` is `"open"`. (Up to zenteru 0.1.38 a palette line's
-  `source` is `"black_magic"`.)
-* `panel.show` also moves keyboard focus into the panel.
-* Panel events arrive on the `panel` subscription: `input`, `action`,
-  `mode`, `hidden` (the user closed the column; the panel still exists) and
-  `closed` (destroyed: create a new panel next time).
+- Treat a `source` you don't know like `commands`, and ignore an empty `text`
+  unless `source` is `"open"`. (Up to 0.1.38 a palette line's `source` was
+  `"black_magic"`.)
+- `panel.show` also moves the keyboard to the panel.
+- [Panel events](PROTOCOL.md#panel-events) come through the `panel`
+  subscription. After `closed` the panel is gone: create a new one.
 
 ## Testing
 
-* **Unit tests without zenteru:** `python/tests/mock_server.py` is a fake
-  zenteru server that the `zenteru` package's own tests use. It can call
-  your handlers like zenteru would (`server.invoke(handler, args)`) and
-  records panel calls. Put a scripted model in place of the real one, so
-  the tests need no network.
-* **Against the real app**, without restarting: run the script from a
-  zenteru shell, which connects through the cookie file:
-  `PYTHONPATH=/Applications/zenteru.app/Contents/Resources/python python3 main.py`
-  (the name it says hello with is then the script's name, or
-  `ZENTERU_PLUGIN_NAME`).
-* Plugin output (`print`, tracebacks) goes to zenteru's stderr. Start
-  zenteru from another terminal with
-  `/Applications/zenteru.app/Contents/MacOS/zenteru` to see it.
+- **Without zenteru.** `python/tests/mock_server.py` is a fake server, which the
+  package's own tests use. It calls your handlers as zenteru would
+  (`server.invoke(handler, args)`) and records what you do with panels. With a
+  scripted model in place of the real one, tests need no network.
+- **In zenteru, without restarting it.** Run the script from a zenteru shell:
+
+  ```sh
+  PYTHONPATH=/Applications/zenteru.app/Contents/Resources/python ZENTERU_PLUGIN_NAME=tinyhelper python3 main.py
+  ```
+
+- **Output.** What an installed plugin prints, and its tracebacks, are in
+  `~/Library/Logs/zenteru/tinyhelper.log` (settings → user plugins →
+  `open logs`). Each launch starts the file afresh.
 
 ## Checklist
 

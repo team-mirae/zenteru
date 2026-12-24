@@ -1,12 +1,25 @@
-# zenteru Python API
+# The Python API
 
-Plugins and scripts talk to zenteru through the `zenteru` package
-(`python/zenteru`, standard library only, Python 3.11+, asyncio). The wire
-protocol is in [PROTOCOL.md](PROTOCOL.md). The API mirrors iTerm2's Python
-API, and `import iterm2` resolves to a compatibility shim
-([python/iterm2/README.md](../python/iterm2/README.md)).
+Plugins and scripts talk to zenteru through the `zenteru` package: asyncio,
+standard library only, Python 3.11 or later. It comes with the app, so there is
+nothing to install.
 
-## Running code
+It is modelled on iTerm2's Python API. A script that says `import iterm2` gets
+[a shim](../python/iterm2/README.md) and often runs unchanged.
+
+[A script](#a-script) ·
+[A plugin](#a-plugin) ·
+[Commands](#commands) ·
+[Panels](#panels) ·
+[Files and images](#files-and-images) ·
+[Watching](#watching) ·
+[Reference](#reference) ·
+[Porting from iTerm2](#porting-from-iterm2) ·
+[Details worth knowing](#details-worth-knowing)
+
+## A script
+
+A script runs once, from a zenteru shell:
 
 ```python
 import zenteru
@@ -16,148 +29,120 @@ async def main(connection: zenteru.Connection):
     session = app.current_window.current_tab.current_session
     await session.async_send_text("echo hello\n")
 
-zenteru.run_until_complete(main)   # one-shot script
-# zenteru.run_forever(main)        # plugin: keep handlers alive until zenteru quits
+zenteru.run_until_complete(main)
 ```
 
-The connection uses `ZENTERU_API_SOCKET` / `ZENTERU_COOKIE` (set for
-plugins), falling back to `$TMPDIR/zenteru-$UID/api.sock` and the `cookie`
-file next to the socket (so scripts run by hand from a zenteru shell work).
-Without an absolute `TMPDIR` the fallback is the per-user temporary
-directory of macOS, as in zenteru itself, never `/tmp`. Before it sends
-the cookie the client checks who is behind the socket: a server running
-as another user is refused (`AuthenticationError`).
-`run_forever` returns when zenteru closes the connection or on
-SIGTERM/SIGINT/SIGHUP (after cancelling `main`, so `finally` blocks run).
+```sh
+PYTHONPATH=/Applications/zenteru.app/Contents/Resources/python python3 hello.py
+```
+
+It finds zenteru through `ZENTERU_API_SOCKET` and the cookie file beside that
+socket. In a process that zenteru didn't start, it looks in the default place.
+Before sending the cookie it checks that the server runs as the same user, and
+raises `AuthenticationError` if not.
 
 ## A plugin
 
-`~/Library/Application Support/zenteru/plugins/hello/plugin.json`:
+A plugin runs for as long as zenteru does. It is a folder in
+`~/Library/Application Support/zenteru/plugins/` with two files. This one is
+`hello/`:
+
+`plugin.json`
+
 ```json
 {"name": "hello", "title": "Hello", "entry": "main.py", "autostart": true}
 ```
-`main.py`:
+
+`main.py`
+
 ```python
+import shlex
+
 import zenteru
 
 async def say_hello(inv: zenteru.CommandInvocation):
     session = await inv.async_get_session()
     panel = await zenteru.Panel.async_create(inv.connection, "Hello", window_id=inv.window_id)
     await panel.async_show()
-    name = await panel.async_prompt("What's your name?")   # None if the panel is closed
+    name = await panel.async_prompt("What's your name?")   # None if the panel is gone
     if name:
         await panel.async_append("assistant", f"Hello, {name}!")
-        await session.async_send_text(f"echo hello {name}\n")
-
-async def short_cwd(req: zenteru.TitleRequest):
-    return f"{req.command} · {(req.cwd or '').rsplit('/', 1)[-1]}"
+        if session:   # None when the settings tab is active
+            await session.async_send_text(f"echo hello {shlex.quote(name)}\n")
 
 async def main(connection):
     await zenteru.Command("Say hello…", say_hello, identifier="hello.say",
-                          keybinding="cmd+shift+h").async_register(connection)
-    await zenteru.TitleProvider(short_cwd, "hello.title", "Command · dir").async_register(connection)
-    async with zenteru.PromptMonitor(connection, None,   # None = every session
-            modes=[zenteru.PromptMonitor.Mode.COMMAND_END]) as mon:
+                          name="hello", keybinding="cmd+shift+h").async_register(connection)
+    mode = zenteru.PromptMonitor.Mode.COMMAND_END
+    async with zenteru.PromptMonitor(connection, None, modes=[mode]) as monitor:   # None: every session
         while True:
-            _mode, status = await mon.async_get()
+            _mode, status = await monitor.async_get()
             if status:
                 await zenteru.ui.async_notify(connection, "Command failed", f"exit {status}")
 
 zenteru.run_forever(main)
 ```
 
-Bundled examples: [`plugins/setenvvar`](../plugins/setenvvar) (palette
-commands + panel input) and [`plugins/fileholder`](../plugins/fileholder)
-(drop handler).
+Restart zenteru and press ⌘⇧H, or type `hello` in the command palette. What the
+plugin prints, and its tracebacks, go to `~/Library/Logs/zenteru/hello.log`
+(settings → user plugins → `open logs`).
 
-## API overview
+`run_forever` returns when zenteru closes the connection or the plugin gets a
+signal to stop. It cancels `main` first, so `finally` blocks run.
 
-| Area | API |
-|---|---|
-| Connection | `Connection.async_create(socket_path=None, cookie=None, name=None)`, `async_call(method, params)`, `async_subscribe(kind, cb, session_id=None)`, `async_close()`, `async_wait_closed()` |
-| App | `await async_get_app(conn)` → `App`: `windows`, `current_window`, `get_session_by_id`, `get_tab_by_id`, `get_window_by_id`, `get_window_for_tab`, `all_sessions`, `async_refresh()`. Updates itself on layout notifications; objects keep identity. |
-| Window | `window_id`, `frame`, `tabs`, `current_tab`, `async_activate()`, `async_create_tab(command=, cwd=, index=)`, `Window.async_create(conn, command=, cwd=)`, `async_close()` |
-| Tab | `tab_id`, `title`, `sessions`, `current_session`, `window`, `async_activate()`, `async_close(force=)`, `async_set_title(title or None)`, `async_move(index, window=None or Window or "new")` |
-| Session | `session_id`, `title`, `cols`, `rows`, `pid`, `cwd`, `tty`, `alt_screen`, `password_mode`, `async_send_text(text, as_user=False)`, `async_inject(data)`, `async_get_screen_contents()`, `async_get_contents(first, n)`, `async_get_line_info()`, `async_get_selection_text()`, `async_get_prompt()`, `async_get/set_variable(name)`, `async_activate()`, `async_close()` |
-| Env store | `session.env.async_set/async_unset/async_list` (or `session.async_set_env` …) — names only are readable |
-| Screen | `ScreenContents.number_of_lines`, `.line(i).string`, `.line(i).hard_eol`, `.cursor_coord`, `.first_line`, `.string` |
-| Monitors (`async with`) | `ScreenStreamer(conn, sid)`, `KeystrokeMonitor(conn, session=None)`, `PromptMonitor(conn, sid, modes=)`, `NewSessionMonitor`, `SessionTerminationMonitor`, `FocusMonitor` (`async_get_next_update`), `VariableMonitor(conn, VariableScopes.SESSION, name, sid)`, `LayoutChangeMonitor`, `PasswordModeMonitor(conn, session=None)`; helper `EachSessionOnceMonitor.async_foreach_session_create_task(app, fn)` |
-| Registrations | `@zenteru.RPC` + `Reference("path?")` → `fn.async_register(conn)`; `Command(title, handler, identifier=, keybinding=)`; `AgentHelper(handler, identifier, title=, priority=, on_open=)` (an agentic helper: [AGENTIC_HELPERS.md](AGENTIC_HELPERS.md)); `DropHandler(handler, identifier)` (return `str` to type, `None` to decline); `TitleProvider(handler, identifier, display_name)`; `async_invoke_function(conn, name, args)` |
-| Panels | `Panel.async_create(conn, title, window_id=, modes=, mode=, kind="chat"\|"scratchpad", pads=)`, `async_set_input(text, secret=, pad=)`, `async_show/hide/toggle/clear/destroy`, `async_append(role, text, actions=)` → message id, `async_update(mid, text=, actions=)`, `async_set_status`, `async_set_mode`, events via `on("input"/"action"/"mode"/"closed"/"*", cb)`, `async for ev in panel.events()`, `async_wait_event(types)`, `async_prompt(question, actions=)` |
-| UI / misc | `zenteru.ui.async_notify(conn, title, body)`, `zenteru.ui.async_alert(conn, title, body, buttons)` → index, `zenteru.Alert`, `zenteru.app.async_transient_dir(conn)`, `zenteru.clipboard.async_get_text/async_set_text` |
-| Errors | `RPCError(code, message)`, `AuthenticationError`, `ConnectionClosed`, `UnsupportedError` |
+The bundled plugins are examples too:
+[holdmytext](../plugins/holdmytext/main.py) is the shortest,
+[fileholder](../plugins/fileholder/main.py) handles drops, and
+[setenvvar](../plugins/setenvvar/main.py) asks for input in a panel.
 
-Command handlers are acknowledged immediately and run in the background
-(the palette's return value is ignored anyway), so they can wait for panel
-input. Drop handlers and title providers must answer within their
-`timeout_ms` (default 5 s).
+## Commands
 
-## Porting from iTerm2
+```python
+zenteru.Command(title, handler, identifier=, name=, keybinding=, timeout_ms=)
+```
 
-Most scripts run as-is with `import iterm2`. To go native, replace
-`iterm2` with `zenteru`:
+A command is in the palette and the plugins menu under its `title`. `name` is a
+short name for the palette, where arguments can follow it: with
+`name="deploy"`, `deploy staging` calls the handler with `inv.line` set to
+`"staging"` and `inv.argv` to `["staging"]`.
 
-| iTerm2 | zenteru |
-|---|---|
-| `iterm2.run_until_complete(main)` / `run_forever` | same |
-| `iterm2.async_get_app(conn)` | same |
-| `app.current_terminal_window` | same (alias `current_window`) |
-| `window.async_create_tab(profile=…)` | `window.async_create_tab(command=…, cwd=…)` (no profiles) |
-| `session.async_split_pane()` | `window.async_create_tab()` (no split panes; the shim does this for you) |
-| `session.async_send_text(t)` | same; `as_user=True` to apply session env vars |
-| `session.async_get_screen_contents()` | same |
-| `session.async_get_variable("path")` | same; wire name `session.path` |
-| `session.async_set_name(n)` | `tab.async_set_title(n)` |
-| `iterm2.ScreenStreamer` / `KeystrokeMonitor` / `PromptMonitor` / `VariableMonitor` / `FocusMonitor` / `NewSessionMonitor` / `SessionTerminationMonitor` / `LayoutChangeMonitor` | same names |
-| `@iterm2.RPC` + `iterm2.Reference` | `@zenteru.RPC` + `zenteru.Reference` |
-| `@iterm2.TitleProviderRPC` | `zenteru.TitleProvider(handler, id, name)` (the shim keeps the decorator) |
-| `iterm2.ContextMenuProviderRPC`, key-bound scripts | `zenteru.Command(title, handler, keybinding=…)` |
-| `iterm2.StatusBarComponent` | `zenteru.Panel` (side panel with status line) — status bar unsupported |
-| `iterm2.Alert(...).async_run()` (1000+index) | `zenteru.ui.async_alert(...)` (0-based index) |
-| `iterm2.TextInputAlert` | `panel.async_prompt(question)` |
-| Profiles, colors, arrangements, broadcast, tmux | not available |
-| `ITERM_SESSION_ID` | `ZENTERU_SESSION_ID` |
+The handler also gets `inv.session_id`, `inv.window_id`, `inv.tab_id` and
+`inv.from_palette`. It runs in the background, so it can take its time and wait
+for the user.
 
-## Protocol notes for implementers
+An `AgentHelper` gets the palette lines that match no command. See
+[Building an agentic helper](AGENTIC_HELPERS.md).
 
-Choices the Python side makes where PROTOCOL.md is silent:
+## Panels
 
-* The server writes the `notify.subscribe` / `panel.create` response
-  **before** any event for that subscription/panel. (The client also
-  buffers early events for unknown subscription ids, up to 256.)
-* One `panel` subscription per connection receives events for all panels
-  created on that connection; the client routes them by `panel_id`.
-* Panel **input is not echoed** into the transcript by zenteru; the plugin
-  appends whatever it wants shown (setenvvar shows only `NAME=•••`).
-  Suggested addition: a masked input mode (e.g. `panel.set_input {secret:
-  true}`) so values are not visible while typed.
-* `type:"closed"` means the user closed the panel; the plugin then treats
-  the panel as gone and creates a new one on next use.
-* `message_id` is opaque (the mock uses integers).
-* `rpc.invoke` for `command` handlers is answered immediately with `null`;
-  the handler keeps running in the plugin.
-* Server-initiated `ping` (if ever sent) is answered with `{}`; unknown
-  server methods get an `unsupported` error.
-* `keystroke.modifiers` strings are matched case-insensitively against
-  `control|ctrl`, `option|alt|opt`, `command|cmd`, `shift`,
-  `function|fn`, `numpad`.
-* `focus` events: a data object with `session_id` means that session became
-  active (if `active`); only `tab_id` → tab selected; only `window_id` →
-  window key/resigned; none of them → application active/inactive.
-* `prompt` events: `editing` → PROMPT, `running` → COMMAND_START,
-  `finished` → COMMAND_END.
-* `drop_handler` images arrive inline as base64, so lines can be large; the
-  client accepts lines up to 512 MiB. Prefer `public.png` for pasted
-  screenshots (fileholder converts TIFF with `sips` as a fallback).
-* `auth.hello` `name` is `ZENTERU_PLUGIN_NAME` if set, else the plugin
-  directory (for `main.py`) or script name.
-* `session.get_variable` with an unknown name is expected to return
-  `not_found`; the client maps that to `None`.
+A panel is a column at the right of a window, with a transcript, buttons and an
+input box.
 
+```python
+panel = await zenteru.Panel.async_create(connection, "My plugin", modes=["plan", "execute"], mode="plan")
+await panel.async_show()                                  # also moves the keyboard there
 
-## Rich panel content
+mid = await panel.async_append("assistant", "Delete it?", actions=[("yes", "Delete"), ("no", "Keep")])
+await panel.async_update(mid, text="Deleted.", actions=[])   # change a message in place
 
-Panels show more than text. Pass `blocks` to `async_append` / `async_update`:
+answer = await panel.async_prompt("Which branch?")        # the next line entered
+await panel.async_set_input("draft", secret=False)        # fill the input box; secret=True shows ●
+
+panel.on_input(callback)                                  # or on_action, on_mode, on_closed
+async for event in panel.events(): ...                    # or all of them in one place
+```
+
+- **Input isn't shown by itself.** zenteru doesn't add what the user enters to
+  the transcript. Append what should be seen.
+- **`closed` means gone**: the panel was destroyed. Create a new one next time.
+  The × only hides a panel, and doesn't send an event for now.
+- **`kind="scratchpad"`** makes a panel of text areas instead, for text that
+  the user keeps at hand. Plugins never see what is in a secret one.
+  [More](PROTOCOL.md#scratchpads)
+
+### Rich panel content
+
+Messages can have `blocks` below their text:
 
 ```python
 from zenteru import blocks as B
@@ -170,9 +155,102 @@ mid = await panel.async_append("system", blocks=[
     B.Code("print('hello')"),
     B.Progress(0.42, "uploading"),
 ])
-await panel.async_update(mid, blocks=[...])     # replace in place (previews)
-await panel.async_set_width(520)                 # points; users can drag the edge too
+await panel.async_update(mid, blocks=[B.Progress(1.0, "done")])   # replaces them
 ```
 
-`B.Image.from_bytes(data)` sends image bytes inline instead of a path.
-Colors: `"#rrggbb"`, `"gradient"` (zencode) or `"muted"`.
+`B.Image.from_bytes(data)` sends the image itself. An image's largest size is in
+cells. A colour is `"#rrggbb"`, `"gradient"` (the theme's accent) or `"muted"`.
+
+## Files and images
+
+A `DropHandler` is asked when something is dropped on a session, or pasted while
+the clipboard holds a file or an image:
+
+```python
+async def on_drop(event: zenteru.DropEvent):
+    for item in event.items:
+        if item.kind == "data" and item.uti == "public.png":
+            return shlex.quote(save(item.data)) + " "   # typed into the session
+    return None                                         # not ours: ask the next handler
+
+await zenteru.DropHandler(on_drop, "myplugin.drop").async_register(connection)
+```
+
+It has `timeout_ms` to answer, 5 seconds unless you say otherwise. For files that
+should go when zenteru does, use the directory from
+`await zenteru.async_transient_dir(connection)`.
+
+## Watching
+
+Monitors are used with `async with`, and `async_get()` waits for the next event:
+
+| Monitor | Reports |
+|---|---|
+| `ScreenStreamer(conn, session_id)` | The screen, when it changes |
+| `PromptMonitor(conn, session_id, modes=)` | Prompts; with `modes` also `COMMAND_START` and `COMMAND_END` |
+| `KeystrokeMonitor(conn, session=None)` | What is typed, never passwords. Modifiers and key codes are empty for now. |
+| `PasswordModeMonitor(conn, session=None)` | A password being asked for |
+| `FocusMonitor(conn)` | Focus, with `async_get_next_update()` |
+| `NewSessionMonitor`, `SessionTerminationMonitor`, `LayoutChangeMonitor` | Sessions, tabs and windows |
+| `VariableMonitor(conn, VariableScopes.SESSION, name, session_id)` | A session's variable |
+
+`EachSessionOnceMonitor.async_foreach_session_create_task(app, fn)` runs `fn`
+for every session, those opened later included.
+
+## Reference
+
+| Object | What it has |
+|---|---|
+| `Connection` | `async_create(socket_path=, cookie=, name=)`, `async_call(method, params)` for any [method of the protocol](PROTOCOL.md), `async_subscribe(kind, callback, session_id=)`, `async_close()`, `async_wait_closed()` |
+| `App`, from `async_get_app(conn)` | `windows`, `current_window`, `all_sessions`, `get_session_by_id`, `get_tab_by_id`, `get_window_by_id`, `get_window_for_tab`, `async_refresh()`. It follows changes by itself, and its objects stay the same ones. |
+| `Window` | `window_id`, `frame`, `tabs`, `current_tab`, `async_activate()`, `async_create_tab(command=, cwd=, index=)`, `async_close()`, `Window.async_create(conn, command=, cwd=)` |
+| `Tab` | `tab_id`, `title`, `sessions`, `current_session`, `window`, `async_activate()`, `async_set_title(title or None)`, `async_move(index, window=)` (a `Window`, or `"new"`), `async_close()` |
+| `Session`: about it | `session_id`, `title`, `cols`, `rows`, `pid`, `cwd`, `tty`, `alt_screen`, `password_mode`, `async_refresh()` |
+| `Session`: reading | `async_get_screen_contents()`, `async_get_contents(first, count)`, `async_get_line_info()`, `async_resolve_line(ref)`, `async_get_selection_text()`, `async_get_prompt()`, `async_get_variable(name)` |
+| `Session`: acting | `async_send_text(text, as_user=False)`, `async_inject(data)`, `async_set_variable(name, value)`, `async_activate()`, `async_close()` |
+| `Session.env` | `async_set(name, value)`, `async_unset(name)`, `async_list()` (names only): [variables for one session](../plugins/setenvvar/README.md) |
+| `ScreenContents` | `number_of_lines`, `line(i)` with `.string`, `.hard_eol` and `.password`, `cursor_coord`, `first_line`, `string` |
+| `Panel` | `async_create(conn, title, window_id=, modes=, mode=, kind=, pads=)`, `async_show`, `async_hide`, `async_toggle`, `async_append(role, text, actions=, blocks=)`, `async_update(id, text=, actions=, blocks=)`, `async_clear`, `async_set_status`, `async_set_mode`, `async_set_input(text, secret=, pad=)`, `async_set_width(points)`, `async_prompt(question, actions=)`, `async_wait_event(types)`, `events()`, `on(type, callback)`, `async_destroy` |
+| `zenteru.ui` | `async_notify(conn, title, body)`; `async_alert(conn, title, body, buttons)`, which returns the button's index |
+| `zenteru.clipboard` | `async_get_text(conn)`, `async_set_text(conn, text)` |
+| Functions for other plugins | `@zenteru.RPC` with `Reference("path?")` as a parameter's default, then `await fn.async_register(conn)`. Called with `async_invoke_function(conn, name, args)`. |
+| Errors | `RPCError` (`code`, `message`), `AuthenticationError`, `ConnectionClosed`, `UnsupportedError` |
+
+`TitleProvider` can be registered, but zenteru doesn't call it yet. Use
+`tab.async_set_title`.
+
+## Porting from iTerm2
+
+Try a script unchanged first. To go native, replace `iterm2` with `zenteru`.
+`run_until_complete`, `run_forever`, `async_get_app`,
+`app.current_terminal_window`, `async_send_text`, `async_get_screen_contents`,
+`@RPC`, `Reference` and the monitors keep their names. The rest:
+
+| iTerm2 | zenteru |
+|---|---|
+| `window.async_create_tab(profile=…)` | `window.async_create_tab(command=…, cwd=…)` |
+| `session.async_split_pane()` | `window.async_create_tab()`: there are no split panes |
+| `session.async_set_name(name)` | `tab.async_set_title(name)` |
+| `session.async_get_variable("path")` | The same; the protocol calls it `session.path` |
+| `Alert(…).async_run()`, 1000 + index | `zenteru.ui.async_alert(…)`, the index itself |
+| `TextInputAlert` | `panel.async_prompt(question)` |
+| `ContextMenuProviderRPC`, scripts bound to keys | `zenteru.Command(title, handler, keybinding=…)` |
+| `StatusBarComponent` | `zenteru.Panel`, which has a status line |
+| `@TitleProviderRPC` | `tab.async_set_title(title)` |
+| `ITERM_SESSION_ID` | `ZENTERU_SESSION_ID` |
+| Profiles, colours, arrangements, broadcast, tmux | Not available |
+
+## Details worth knowing
+
+- **`async_send_text` types as a plugin.** Session variables don't apply to the
+  command unless you pass `as_user=True`. While a password is being asked for,
+  zenteru refuses the text with `RPCError` `unsupported`.
+- **Closing doesn't ask.** `tab.async_close()` and `session.async_close()` end
+  what is running, with or without `force`.
+- **A variable that isn't set** is `None`.
+- **Focus updates** say what changed: `active_session_changed`,
+  `selected_tab_changed`, `window_changed` or `application_active`.
+- **A plugin's name** is its folder's, or a script's file name, unless
+  `ZENTERU_PLUGIN_NAME` is set.
+- **Images arrive inline** as base64, so a pasted screenshot is one long line.
+  The client takes lines up to 512 MiB.

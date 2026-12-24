@@ -1,48 +1,42 @@
-# setenvvar — per-session environment variables
+# setenvvar: environment variables for one session
 
-Adds three command palette (⌘⇧P) entries:
+Set a variable for one tab, for as long as the tab is open. The commands you
+type there get it, and it stays out of your prompt, your history and
+everything else.
+
+In the command palette (⌘⇧P):
 
 | Command | What it does |
 |---|---|
-| **set session env var…** | Opens the "session env vars" side panel and asks for `NAME=value`. |
-| **unset session env var…** | Lists the names set in the session as buttons; click one or type a name. |
-| **list session env vars** | Shows the names set in the session. Values are never shown. |
+| `set session env var…` | Opens a side panel that asks for `NAME=value` |
+| `unset session env var…` | Shows the session's names as buttons: click one, or type a name |
+| `list session env vars` | Shows the names, never the values |
 
-## Where the variables apply
+You can write `export NAME=value` too, and put the value in quotes:
+`TOKEN="a b"` sets `a b`. A name has letters, digits and `_`, and doesn't start
+with a digit or with `ZENTERU_`. An empty line cancels.
 
-Variables are stored in zenteru's private per-session env store
-(`$ZENTERU_SESSION_DIR/env`, mode 0600, deleted when the session ends).
-zenteru's shell integration (`shell/zenteru.zsh`, `shell/zenteru.bash`)
-exports them just before each command line **you** run and unsets them
-again before the next prompt. So for the rest of the session they apply to:
+## Where a variable applies
 
-* ✅ every command line you type (or paste) in that session
+| | Sees it |
+|---|---|
+| Commands you type or paste in that session | yes |
+| Your prompt, its hooks, and completion functions | no |
+| Shell history (the value is never part of a command line) | no |
+| Commands sent by plugins, unless they ask for it with `as_user=True` | no |
+| Other tabs and windows | no |
 
-and never to:
+The variables are in a private file of the session, readable only by you and
+deleted when the session ends. The shell integration sets them just before each
+command line you run, and unsets them before the next prompt. Without the
+integration, which loads by itself in zsh and bash, they have no effect.
+[How it works](../../docs/PROTOCOL.md#setenvvar-store).
 
-* ❌ the shell's own environment at the prompt (`env` typed at the prompt
-  runs as a user command and *does* see them; your prompt hooks, `PS1`
-  substitutions and completion functions do not),
-* ❌ shell history — the value is not part of any command line,
-* ❌ commands sent by plugins (`session.async_send_text(..., as_user=False)`,
-  the default for plugins),
-* ❌ other sessions, tabs or windows.
-
-Shell integration is required; without it the variables have no effect.
+`env` typed at the prompt does show them, because it is a command you typed.
 
 ## Privacy
 
-* The panel transcript shows only the variable name (`NAME=•••`), never the value.
-* The plugin never logs the value and cannot read values back
-  (`session.env.list` returns names only).
-* Error messages from zenteru are scrubbed of the value before display.
-
-Note: the panel input box itself is a normal text field, so the value is
-visible while you type it (see the protocol notes in `docs/PYTHON_API.md`).
-
-## Input format
-
-`NAME=value`, optionally prefixed with `export `. One layer of matching
-quotes around the value is removed (`TOKEN="a b"` → `a b`). Names must match
-`[A-Za-z_][A-Za-z0-9_]*`; names starting with `ZENTERU_` are refused. An
-empty line cancels.
+- **The value is visible while you type it**, because the panel's input box is
+  an ordinary one. After Enter the panel shows only `NAME=•••`.
+- The plugin doesn't log values, and can't read them back: zenteru only gives
+  out names. It also removes the value from error messages before showing them.

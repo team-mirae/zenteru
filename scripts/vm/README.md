@@ -1,14 +1,18 @@
 # zvm: zenteru in a disposable macOS VM
 
-`scripts/vm/zvm` runs zenteru end to end inside a throwaway macOS VM
-([Tart](https://github.com/cirruslabs/tart)) and lets an agent drive it and
-look at real pixels. Use it instead of launching zenteru on the host: a
-second zenteru on the host clobbers the live one's API socket, cookie and
-logs, and an agent's shell may not capture the host screen anyway.
+`scripts/vm/zvm` runs zenteru in a throwaway macOS VM
+([Tart](https://github.com/cirruslabs/tart)), types into it, and takes
+screenshots of the result. It is made for coding agents, and works as well by
+hand.
 
-Requirements: Apple Silicon, `brew install cirruslabs/cli/tart`, Rust, and
-about 40 GB of disk for the base image (each clone is copy-on-write and
-costs almost nothing until it diverges).
+Use it instead of starting a second zenteru on your Mac. That one would
+[take over](../../docs/DEVELOPMENT.md#running-a-second-copy) the socket, the
+cookie and the logs of the one you work in, and an agent's shell may not be
+allowed to capture your screen anyway. zvm touches none of them.
+
+You need Apple silicon, Rust, `brew install cirruslabs/cli/tart`, and about
+40 GB of disk for the base image. Clones are copy-on-write and cost almost
+nothing until they change.
 
 ## The loop
 
@@ -27,16 +31,19 @@ $Z screenshot /tmp/shot.png     # the VM's whole screen, as a PNG on the host
 $Z destroy                      # throw the VM away
 ```
 
-Typical timings on an M6 Mac mini: `up` 25 s, `deploy` 10 s with a warm
-cargo cache, `launch` 3 s, `screenshot` 3 s, `destroy` 2 s; clone to first
-screenshot about 50 s. After changing code, `deploy && launch` again; there
-is no need to recreate the VM. `up --fresh` destroys and re-clones.
+After changing code, `deploy` and `launch` again: the VM can stay.
+`up --fresh` starts over with a new one.
 
-Every command is quiet on success and prints `zvm: …` to stderr with exit
-status 1 on failure. `--json` (before the command) prints one JSON object
-for `up`, `deploy`, `launch`, `screenshot`, `status`, `api` and `golden`.
-`--vm NAME` (or `$ZVM_NAME`) picks the VM, so several agents can each use
-their own; macOS allows at most **two macOS VMs running at once** on a host.
+On an M6 Mac mini `up` takes 25 s, `deploy` 10 s with a warm cargo cache,
+`launch` and `screenshot` 3 s each, and `destroy` 2 s: about 50 s from nothing
+to the first screenshot.
+
+- **Output.** A command is quiet when it succeeds. When it fails it prints
+  `zvm: …` on stderr and exits with 1. `--json`, before the command, prints a
+  JSON object for `up`, `deploy`, `launch`, `screenshot`, `status`, `api` and
+  `golden`.
+- **Several VMs.** `--vm NAME` or `$ZVM_NAME` picks one, so that agents can each
+  have their own. macOS runs at most **two macOS VMs at once** on a host.
 
 ## Commands
 
@@ -86,28 +93,29 @@ $Z type --send 'python3 /tmp/tui.py 30 0.05'$'\n'  # 30 repaints a second, 5% of
 $Z exec python3 - 10 < scripts/vm/perf.py
 ```
 
-`ticks_per_s` is how often the main loop ran, `frames_per_s` how many
-frames it built, `build_ms` / `render_ms` / `drawable_ms` the main
-thread's time per frame (queueing it, the renderer, and of that the wait
-for a drawable), `idle_wakeups_per_s` the kernel's count for the process,
-`output_to_frame_ms` the time from a program's output arriving to the
-frame that shows it being committed (`output_to_glass_ms`: to that frame
-being on screen, by the drawable's presentedTime).
-The VM's GPU is paravirtualised: trust the counts and the CPU times, not
-GPU timings. The display comes up at 1920×1080; `up --display 3840x2160`
-plus a mode switch inside the VM gives a 4K screen at 1x.
+| Rate | What it means |
+|---|---|
+| `ticks_per_s` | How often the main loop ran |
+| `frames_per_s` | How many frames it built |
+| `build_ms`, `render_ms` | The main thread's time per frame: queueing it, and the renderer |
+| `drawable_ms` | The part of `render_ms` spent waiting for a drawable |
+| `idle_wakeups_per_s` | The kernel's count for the process |
+| `output_to_frame_ms` | From a program's output arriving to its frame being committed |
+| `output_to_glass_ms` | The same, to that frame being on screen (the drawable's presentedTime) |
 
-`redraw_check.py` is the other half: it walks zenteru through typing, the
-palette, tabs, a background tab's title and bell, settings, zooming, a
-password prompt, a selection, hovering, a synchronized update, a paste, a
-notice with a button, a burst of notifications, a clicked script's
-question and side panels (its own and a plugin's), and prints a
-fingerprint of the window after each step. Run it once as is and
-once with `ZENTERU_HEARTBEAT=1` (the main loop then ticks all the time
-instead of only when something asks); equal output means no step was
-waiting for a tick nobody asked for. The file's header has the commands.
+The VM's GPU is paravirtualised: trust the counts and the CPU times, not GPU
+timings. For a 4K screen at 1x use `up --display 3840x2160`, and switch the mode
+inside the VM if it comes up smaller.
 
-## How it works, and what to know
+`redraw_check.py` finds missing redraws. It walks zenteru through typing, the
+palette, tabs, settings, a password prompt, a selection, notices, side panels
+and more, and prints a fingerprint of the window after each step. Run it once
+as it is and once with `ZENTERU_HEARTBEAT=1`, which makes the main loop tick all
+the time instead of only when something asks. If the outputs are equal, no step
+was waiting for a tick that nobody asked for. The commands are at the top of
+the file.
+
+## How it works
 
 - **Commands run through the Tart Guest Agent** (`tart exec`), which every
   Cirrus image ships with: no ssh keys, no IP lookups. `guest.py` is piped
@@ -127,8 +135,7 @@ waiting for a tick nobody asked for. The file's header has the commands.
   image, so clones boot to a clean desktop.
 - **Display.** 1280×800 at 1x by default (`golden --display`, or
   `up --display` for one clone). Screenshot pixels equal screen points.
-- **Don't run `tart list` while a VM is booting** (tart 2.41): it makes the
-  boot fail with "Internal Virtualization error". zvm polls with
-  `tart exec` instead; `zvm status` uses `tart list`, so avoid it during `up`.
+- **Don't run `tart list` or `zvm status` while a VM is booting** (tart 2.41).
+  It makes the boot fail with "Internal Virtualization error". zvm itself polls
+  with `tart exec`.
 - **Logs** of `tart run` itself are in `~/.local/state/zvm/<vm>.log`.
-- Nothing here touches the host's zenteru, its socket or `dist/`.
